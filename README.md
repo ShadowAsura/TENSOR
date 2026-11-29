@@ -42,6 +42,31 @@ Every design tolerates lost messages and crashed nodes:
   job twice, and the first run to finish counts. Jobs held by a crashed
   scheduler are lost (reported, not yet retried).
 
+## Membership
+
+Membership decides which nodes are in the cluster. Every design can run it
+statically or dynamically:
+
+| Membership | Designs | How it works |
+| --- | --- | --- |
+| `static` (default) | all | A fixed node list and layout, as in the legacy code. Job heartbeats detect crashed workers. |
+| `swim` | peer-to-peer | SWIM failure detection: random probes, indirect probes through other members, suspicion that a live node can refute, and updates piggybacked on probes. Nodes join through introducers and can leave gracefully. |
+| `registry` | centralized | Workers register with the coordinator and renew a lease; a lapsed lease marks the worker dead. |
+
+Dynamic membership replaces job heartbeats. When a node dies or leaves,
+schedulers interrupt the jobs running there and give up on requests to it
+at once. Neighborhoods follow the live members:
+
+- With SWIM, the ring is ordered by a hash of each node id.
+- Each node also gets one rendezvous-hashed shortcut.
+- A join or a death moves only the links near that node.
+- Ring forwarding closes around dead nodes, so a node that stays down no
+  longer blocks jobs that must pass it.
+
+Membership is a component (`MembershipRole`), and the neighborhood rule
+is a policy (`TopologyPolicy`), so another protocol, for example a
+consensus-based one, can be swapped in without touching the rest.
+
 ## Layout
 
 | Path | Contents |
@@ -51,7 +76,8 @@ Every design tolerates lost messages and crashed nodes:
 | `torchsched/node.py` | `Node`: routes events to its worker, membership, dissemination and scheduler components |
 | `torchsched/worker.py`, `scheduler.py` | Two-phase reserve and start at workers; queued placement rounds at schedulers |
 | `torchsched/dissemination/` | `centralized`, `gossip`, `periodic`, `sampling` |
-| `torchsched/placement/`, `forwarding/`, `membership/`, `topology.py` | First fit, ring forwarding, static membership, neighborhoods |
+| `torchsched/placement/`, `forwarding/`, `topology.py` | First fit, ring forwarding, neighborhood layouts and policies |
+| `torchsched/membership/` | Static, SWIM, and the centralized registry |
 | `torchsched/clusters.py` | Builds every node of a design, in code or from a JSON config |
 | `torchsched/runtime/` | `sim.py` (deterministic simulator) and `http.py` (FastAPI + httpx) |
 | `experiments/` | Paired comparisons with recorded legacy results, and performance history |
@@ -128,8 +154,13 @@ bytes by message type. Runs are deterministic for a given seed.
   optionally healing later.
 - A loss drops messages by time window, type, sender or receiver,
   optionally at random.
+- A join (`{"node", "at", "gpus"}`) starts a new node, and a leave
+  (`{"node", "at"}`) asks a node to leave gracefully. Both need dynamic
+  membership, and `sim.apply(scenario, build=...)` needs a builder for
+  joining nodes (for example `clusters.peer_node(...)`).
 
-`sim.apply(scenario)` injects a resolved scenario; `sim.crash(...)` and
+`sim.apply(scenario)` injects a resolved scenario; `sim.crash(...)`,
+`sim.add_node(...)`, `sim.leave(...)` and
 `Simulator(losses=..., partitions=...)` do the same piece by piece. Times
 are workload seconds, so the Docker demo runs the same files (examples in
 `deploy/scenarios/`).
@@ -141,6 +172,24 @@ workloads, or to measure what faults cost it, see
 ```sh
 python -m experiments.compare_with_legacy --design periodic --seeds 100
 python -m experiments.faults --design gossip --scenario experiments/scenarios/two-crashes-5s.json
+python -m experiments.faults --design gossip --membership swim \
+    --scenario experiments/scenarios/two-crashes-permanent.json
+```
+
+In code, pass a membership factory instead of fixed neighborhoods:
+
+```python
+from torchsched.topology import StableRing
+
+nodes = clusters.gossip(
+    specs,
+    membership=clusters.swim(topology=StableRing(radius=1, seed=0), introducers=ids[:3], seeds=ids),
+    placement=FirstFit(backfill=True),
+    forwarding=RingForwarding(seed=0),
+    interval=0.5,
+    max_staleness=3.0,
+    retry_interval=0.25,
+)
 ```
 
 ## Deploy
@@ -164,6 +213,20 @@ per-job placements and the traffic. Set `TORCH_DESIGN` to `periodic` or
 `COMPOSE_PROFILES=centralized` so the coordinator starts. Every design
 runs on the same four workers.
 
+`TORCH_MEMBERSHIP` picks membership: `static` (the default), `swim` for
+the peer-to-peer designs, or `registry` for centralized. Pass the same
+value to the demo with `--membership`. With dynamic membership a fifth
+node, `a100-2`, can join; it is in the `joiners` profile, so it starts
+only when a scenario joins it:
+
+```sh
+export TORCH_DESIGN=gossip TORCH_MEMBERSHIP=swim
+docker compose -f deploy/compose.yaml up --build -d
+python -m deploy.demo --cluster deploy/cluster.json --design gossip --membership swim \
+    --scenario deploy/scenarios/join-leave.json
+docker compose -f deploy/compose.yaml --profile joiners down
+```
+
 To inject faults during the demo, give it a scenario file (see Simulate
 above); random crashes are picked with `--seed`:
 
@@ -178,12 +241,13 @@ python -m deploy.demo --cluster deploy/cluster.json --design $TORCH_DESIGN \
   gets a network of its own), so the nodes keep running, and keep running
   their jobs, but cannot reach anyone else. The demo cannot reach them
   either, so in the demo every partition must heal.
+- **Joins** start the joiner's container; **leaves** call `POST /leave`.
 - **Losses** are injected in each node's runtime (`PUT /faults`), with the
   same rules as in the simulator. Packet-level tools such as `tc netem`
   would not do: TCP resends lost packets, so messages arrive late rather
   than not at all, and the network cannot tell message types apart.
 
-Jobs go only to nodes the scenario never crashes or cuts off. The demo
+Jobs go only to nodes the scenario never crashes, cuts off, adds or removes. The demo
 reports interrupted runs, abandoned requests, injected drops, failed sends,
 and the jobs lost with crashed nodes' schedulers, and still fails if any
 other job does not complete. Nodes talk over a fresh connection per
@@ -192,7 +256,8 @@ healed partition, and requests on it fail or hang.
 
 Each node serves `GET /health`, `POST /messages` (node-to-node),
 `POST /jobs`, `GET /jobs` (jobs its scheduler holds), `GET /status`,
-`GET /observations` and `GET /metrics`, and with `--allow-fault-injection`
+`GET /observations`, `GET /metrics` (including its membership view) and
+`POST /leave` (leave gracefully; stopping the process does the same), and with `--allow-fault-injection`
 (set in compose.yaml for the demo) `PUT /faults`. To run a node outside
 Docker:
 

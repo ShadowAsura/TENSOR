@@ -18,6 +18,8 @@ from torchsched.runtime.sim import Simulator
 from torchsched.scenarios import (
     Crash,
     MessageLoss,
+    NodeJoin,
+    NodeLeave,
     Partition,
     RandomCrashes,
     Scenario,
@@ -113,8 +115,39 @@ def test_bad_scenario_files_are_usage_errors(tmp_path):
 def test_examples_name_nodes_in_both_clusters(path):
     scenario = load_scenario(path)
     deployed = json.loads(Path("deploy/cluster.json").read_text())
-    assert scenario.nodes <= {worker["id"] for worker in deployed["workers"]}
-    assert scenario.nodes <= {spec.node_id for spec in cluster(6, 6)}
+    existing = scenario.nodes - scenario.joined
+    assert existing <= {worker["id"] for worker in deployed["workers"]}
+    assert scenario.joined <= {joiner["id"] for joiner in deployed.get("joiners", [])}
+    assert existing <= {spec.node_id for spec in cluster(6, 6)}
+
+
+def test_scenario_parses_joins_and_leaves():
+    scenario = scenario_from_data(
+        {
+            "joins": [{"node": "z", "at": 3, "gpus": [{"gpu_type": "A100", "count": 2, "vram_gb": 80}]}],
+            "leaves": [{"node": "a", "at": 5}, {"node": "z", "at": 9}],
+        }
+    )
+    assert scenario.joins == (NodeJoin(NodeSpec("z", [GpuGroup("A100", 2, 80)]), 3.0),)
+    assert scenario.leaves == (NodeLeave("a", 5.0), NodeLeave("z", 9.0))
+    assert scenario.joined == {"z"}
+    assert scenario.nodes == {"a", "z"}
+    assert scenario.down_at_end() == {"a", "z"}
+    with pytest.raises(ValueError, match="leaves before it joins"):
+        Scenario(joins=(NodeJoin(NodeSpec("z"), 3.0),), leaves=(NodeLeave("z", 2.0),))
+    with pytest.raises(ValueError, match="at most once"):
+        Scenario(leaves=(NodeLeave("a", 1.0), NodeLeave("a", 2.0)))
+    with pytest.raises(ValueError, match="join needs"):
+        scenario_from_data({"joins": [{"node": "z", "at": 1}]})
+
+
+def test_simulator_rejects_joins_without_a_builder_or_of_existing_nodes():
+    sim = simulator()
+    join = NodeJoin(NodeSpec("z", [GpuGroup("A100", 1, 80)]), 1.0)
+    with pytest.raises(ValueError, match="pass build"):
+        sim.apply(Scenario(joins=(join,)))
+    with pytest.raises(ValueError, match="already exist"):
+        sim.apply(Scenario(joins=(NodeJoin(NodeSpec("a"), 1.0),)), build=lambda spec: None)
 
 
 def test_losses_round_trip_through_data():

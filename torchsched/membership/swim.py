@@ -1,0 +1,405 @@
+"""
+SWIM membership with the optimizations listed in section 4 of
+https://www.cs.cornell.edu/projects/Quicksilver/public_pdfs/SWIM.pdf
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
+from types import MappingProxyType
+from typing import ClassVar
+
+from torchsched.interfaces.policies import TopologyPolicy
+from torchsched.node import NodeContext
+from torchsched.types.actions import Action, CancelTimer, Send, SetTimer
+from torchsched.types.events import Boot, Event, Leave, Received, TimerFired
+from torchsched.types.messages import (
+    Ack,
+    Join,
+    JoinReply,
+    MembershipChanged,
+    Ping,
+    PingReq,
+)
+from torchsched.types.models import Member, MemberState, NodeId
+
+
+@dataclass
+class _Probe:
+    target: NodeId
+    seq: str
+    acked: bool = False
+
+
+@dataclass
+class _Relay:
+    requester: NodeId
+    seq: str  # the requester's sequence number
+    target: NodeId
+    tick: int  # when it was created, to forget unanswered relays
+
+
+class SwimMembership:
+    """
+    Every `period` seconds, ping one member, chosen round-robin from a
+    list shuffled each time it is used up (4.3: round-robin probe target selection)
+
+    * No ack within `ping_timeout`: ask `indirect_probes` other members to
+      ping the target for us (`PingReq`).
+    * Still no ack when the period ends: the target is `suspect` (4.2: Suspicion Mechanism).
+      A suspect that does not refute within `suspicion_timeout` is `dead`.
+    * A node that hears itself suspected or declared dead increments its
+      `refute` number and spreads `alive`, which overrides the rumor.
+    * A restarted node has a higher `boot`, which overrides anything said
+      about its earlier life.
+
+    Updates ride on pings, ping requests and acks (4.1: Infection-Style Dissemination Component).
+    Up to `piggyback_limit` of these ride per message, each sent
+    `retransmit_mult * ceil(log2(n + 1))` times, freshest first. A message to a node we hold
+    as suspect or dead also carries our record of it, so it can refute at once.
+
+    Joining: on Boot, the node sends `Join` to its `introducers` every
+    `join_retry` seconds until one replies with its member list. `seeds`
+    are assumed alive from the start (at boot 0, so their real records
+    override them), which gives every node a full view before the first
+    message arrives.
+
+    Healing: every `dead_probe_every` periods, the node also pings one
+    random dead member. If it answers, it refutes, so the two sides of a
+    healed partition find each other again.
+
+    Leaving (the `Leave` event): the node marks itself `left` and spreads
+    it, at once to `indirect_probes` members and then on every message
+    until the runtime stops it.
+
+    TODO: forget dead and departed records after a while (tombstones).
+    """
+
+    name: ClassVar[str] = "membership"
+    accepts: ClassVar[frozenset[type]] = frozenset(
+        {Ping, PingReq, Ack, Join, JoinReply}
+    )
+
+    def __init__(
+        self,
+        ctx: NodeContext,
+        *,
+        topology: TopologyPolicy,
+        introducers: Iterable[NodeId] = (),
+        seeds: Iterable[NodeId] = (),
+        period: float = 0.5,
+        ping_timeout: float = 0.2,
+        indirect_probes: int = 3,
+        suspicion_timeout: float = 1.5,
+        piggyback_limit: int = 8,
+        retransmit_mult: int = 3,
+        join_retry: float = 1.0,
+        dead_probe_every: int = 5,
+    ):
+        if not 0 < ping_timeout < period:
+            raise ValueError("ping_timeout must be positive and shorter than period")
+        if suspicion_timeout <= 0 or join_retry <= 0:
+            raise ValueError("timeouts must be positive")
+        if indirect_probes < 0 or piggyback_limit < 1 or retransmit_mult < 1:
+            raise ValueError("invalid SWIM parameters")
+        if dead_probe_every < 1:
+            raise ValueError("dead_probe_every must be at least 1")
+        self.ctx = ctx
+        self.topology = topology
+        self.introducers = tuple(i for i in introducers if i != ctx.node_id)
+        self.period = period
+        self.ping_timeout = ping_timeout
+        self.indirect_probes = indirect_probes
+        self.suspicion_timeout = suspicion_timeout
+        self.piggyback_limit = piggyback_limit
+        self.retransmit_mult = retransmit_mult
+        self.join_retry = join_retry
+        self.dead_probe_every = dead_probe_every
+
+        me = Member(ctx.node_id, boot=ctx.incarnation, address=ctx.address)
+        self._members: dict[NodeId, Member] = {ctx.node_id: me}
+        for seed in seeds:
+            if seed != ctx.node_id:
+                self._members[seed] = Member(seed, boot=0)
+        self._version = 0
+        self._neighbors_cache: tuple[int, frozenset[NodeId]] | None = None
+        self._broadcasts: dict[NodeId, int] = {}  # node -> sends left for its record
+        self._changed: list[Member] = []  # records changed by the current event
+        self._timers: list[Action] = []  # suspicion timers armed or cancelled by it
+        self._joined = not self.introducers
+        self._tick = 0
+        self._order: list[NodeId] = []
+        self._next = 0
+        self._probe: _Probe | None = None
+        self._relays: dict[str, _Relay] = {}
+        self._suspected: dict[NodeId, tuple[int, int, int]] = (
+            {}
+        )  # node -> key when suspected
+        self._rng = ctx.rng("swim")
+        self._next_seq = 0
+
+    # ==================================================
+    # MembershipRole
+    # ==================================================
+
+    def view(self) -> Mapping[NodeId, Member]:
+        return MappingProxyType(self._members)
+
+    def view_version(self) -> int:
+        return self._version
+
+    def live(self) -> frozenset[NodeId]:
+        return frozenset(node for node, member in self._members.items() if member.live)
+
+    def neighbors(self) -> frozenset[NodeId]:
+        if self._neighbors_cache is None or self._neighbors_cache[0] != self._version:
+            live = self.live() | {self.ctx.node_id}
+            self._neighbors_cache = (
+                self._version,
+                self.topology.neighbors(self.ctx.node_id, live),
+            )
+        return self._neighbors_cache[1]
+
+    # ==================================================
+    # Events
+    # ==================================================
+
+    def handle(self, event: Event, now: float) -> list[Action]:
+        actions = self._dispatch(event)
+        actions += self._timers
+        self._timers = []
+        if self._changed:
+            actions.append(
+                Send(self.ctx.node_id, MembershipChanged(tuple(self._changed)))
+            )
+            self._changed = []
+        return actions
+
+    def _dispatch(self, event: Event) -> list[Action]:
+        match event:
+            case Boot():
+                self._enqueue(self.ctx.node_id)
+                actions: list[Action] = [SetTimer(("tick",), self.period)]
+                return actions + (self._join() if not self._joined else [])
+            case Leave():
+                return self._leave()
+            case TimerFired(("tick",)):
+                return self._on_tick()
+            case TimerFired(("ping-timeout", seq)):
+                return self._ping_timed_out(seq)
+            case TimerFired(("suspect", node_id)):
+                return self._suspicion_expired(node_id)
+            case TimerFired(("join",)):
+                return self._join() if not self._joined else []
+            case Received(sender, Ping(seq, updates)):
+                self._merge(updates)
+                return [self._send(sender, Ack(seq, self.ctx.node_id))]
+            case Received(sender, PingReq(seq, target, updates)):
+                self._merge(updates)
+                relay_seq = self._new_seq()
+                self._relays[relay_seq] = _Relay(sender, seq, target, self._tick)
+                return [self._send(target, Ping(relay_seq))]
+            case Received(_, Ack(seq, target, updates)):
+                self._merge(updates)
+                return self._acked(seq, target)
+            case Received(sender, Join(member)):
+                self._merge((member,))
+                return [Send(sender, JoinReply(tuple(self._members.values())))]
+            case Received(_, JoinReply(members)):
+                self._merge(members)
+                if self._joined:
+                    return []
+                self._joined = True
+                return [CancelTimer(("join",))]
+        return []
+
+    # ==================================================
+    # Probing
+    # ==================================================
+
+    def _on_tick(self) -> list[Action]:
+        actions: list[Action] = [SetTimer(("tick",), self.period)]
+        self._tick += 1
+        # The previous period's probe failed: suspect its target.
+        probe = self._probe
+        if probe is not None and not probe.acked:
+            member = self._members.get(probe.target)
+            if member is not None and member.state is MemberState.ALIVE:
+                self._set(replace(member, state=MemberState.SUSPECT))
+        self._probe = None
+        self._relays = {
+            s: r for s, r in self._relays.items() if r.tick >= self._tick - 1
+        }
+
+        target = self._next_target()
+        if target is not None:
+            seq = self._new_seq()
+            self._probe = _Probe(target, seq)
+            actions.append(self._send(target, Ping(seq)))
+            actions.append(SetTimer(("ping-timeout", seq), self.ping_timeout))
+        if self._tick % self.dead_probe_every == 0:
+            dead = sorted(
+                node
+                for node, member in self._members.items()
+                if member.state is MemberState.DEAD
+            )
+            if dead:
+                # Its ack needs no tracking: if the node is alive, the
+                # refutation it piggybacks brings it back.
+                node = self._rng.choice(dead)
+                actions.append(self._send(node, Ping(self._new_seq())))
+        return actions
+
+    def _next_target(self) -> NodeId | None:
+        """
+        The next live member in a round-robin over a shuffled list.
+        """
+        for _ in range(2):
+            while self._next < len(self._order):
+                node = self._order[self._next]
+                self._next += 1
+                member = self._members.get(node)
+                if member is not None and member.live and node != self.ctx.node_id:
+                    return node
+            self._order = sorted(
+                node
+                for node, member in self._members.items()
+                if member.live and node != self.ctx.node_id
+            )
+            self._rng.shuffle(self._order)
+            self._next = 0
+            if not self._order:
+                return None
+        return None
+
+    def _ping_timed_out(self, seq: str) -> list[Action]:
+        probe = self._probe
+        if probe is None or probe.seq != seq or probe.acked:
+            return []
+        helpers = sorted(
+            node for node in self.live() if node not in (self.ctx.node_id, probe.target)
+        )
+        chosen = self._rng.sample(helpers, min(self.indirect_probes, len(helpers)))
+        return [self._send(helper, PingReq(seq, probe.target)) for helper in chosen]
+
+    def _acked(self, seq: str, target: NodeId) -> list[Action]:
+        relay = self._relays.pop(seq, None)
+        if relay is not None:
+            if relay.target != target:
+                return []
+            return [self._send(relay.requester, Ack(relay.seq, target))]
+        if (
+            self._probe is not None
+            and self._probe.seq == seq
+            and self._probe.target == target
+        ):
+            self._probe.acked = True
+            return [CancelTimer(("ping-timeout", seq))]
+        return []  # late, or from a dead member (its refutation is in the updates)
+
+    def _suspicion_expired(self, node_id: NodeId) -> list[Action]:
+        key = self._suspected.pop(node_id, None)
+        member = self._members.get(node_id)
+        if key is None or member is None or member.key() != key:
+            return []
+        self._set(replace(member, state=MemberState.DEAD))
+        return []
+
+    # ==================================================
+    # Joining and leaving
+    # ==================================================
+
+    def _join(self) -> list[Action]:
+        me = self._members[self.ctx.node_id]
+        actions: list[Action] = [Send(node, Join(me)) for node in self.introducers]
+        actions.append(SetTimer(("join",), self.join_retry))
+        return actions
+
+    def _leave(self) -> list[Action]:
+        me = self._members[self.ctx.node_id]
+        if me.state is MemberState.LEFT:
+            return []
+        self._set(replace(me, state=MemberState.LEFT))
+        actions: list[Action] = []
+        peers = sorted(node for node in self.live() if node != self.ctx.node_id)
+        for peer in self._rng.sample(
+            peers, min(max(self.indirect_probes, 1), len(peers))
+        ):
+            actions.append(self._send(peer, Ping(self._new_seq())))
+        return actions
+
+    # ==================================================
+    # Records
+    # ==================================================
+
+    def _merge(self, updates: Iterable[Member]) -> None:
+        for update in updates:
+            if update.node_id == self.ctx.node_id:
+                self._about_me(update)
+                continue
+            old = self._members.get(update.node_id)
+            if old is not None and update.key() <= old.key():
+                continue
+            if old is not None and update.address is None and old.address is not None:
+                update = replace(update, address=old.address)
+            self._set(update)
+
+    def _about_me(self, update: Member) -> None:
+        me = self._members[self.ctx.node_id]
+        if update.boot != me.boot or update.state is MemberState.ALIVE:
+            return  # about an earlier life, or nothing to refute
+        if me.state is MemberState.LEFT or update.key() <= me.key():
+            return
+        self._set(replace(me, refute=max(me.refute, update.refute) + 1))
+
+    def _set(self, member: Member) -> None:
+        """
+        Store a newer record, spread it, and report it to the scheduler.
+        """
+        node_id = member.node_id
+        self._members[node_id] = member
+        self._version += 1
+        self._enqueue(node_id)
+        self._changed.append(member)
+        if member.state is MemberState.SUSPECT:
+            self._suspected[node_id] = member.key()
+            self._timers.append(SetTimer(("suspect", node_id), self.suspicion_timeout))
+        elif node_id in self._suspected:
+            del self._suspected[node_id]
+            self._timers.append(CancelTimer(("suspect", node_id)))
+
+    def _enqueue(self, node_id: NodeId) -> None:
+        count = sum(1 for member in self._members.values() if member.live)
+        self._broadcasts[node_id] = self.retransmit_mult * max(
+            1, math.ceil(math.log2(count + 1))
+        )
+
+    def _send(self, to: NodeId, msg: Ping | PingReq | Ack) -> Send:
+        return Send(to, replace(msg, updates=self._piggyback(to)))
+
+    def _piggyback(self, to: NodeId) -> tuple[Member, ...]:
+        """
+        Updates for one message: the least-sent first, plus our record of
+        the receiver if we hold it as anything but alive.
+        """
+        chosen: list[Member] = []
+        about_receiver = self._members.get(to)
+        if about_receiver is not None and about_receiver.state is not MemberState.ALIVE:
+            chosen.append(about_receiver)
+        pending = sorted(self._broadcasts.items(), key=lambda item: (-item[1], item[0]))
+        for node_id, _ in pending:
+            if len(chosen) >= self.piggyback_limit:
+                break
+            if node_id == to and about_receiver in chosen:
+                continue
+            chosen.append(self._members[node_id])
+            self._broadcasts[node_id] -= 1
+            if self._broadcasts[node_id] <= 0:
+                del self._broadcasts[node_id]
+        return tuple(chosen)
+
+    def _new_seq(self) -> str:
+        self._next_seq += 1
+        return f"{self.ctx.node_id}:{self.ctx.incarnation}:{self._next_seq}"

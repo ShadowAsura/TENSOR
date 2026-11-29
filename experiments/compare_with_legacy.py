@@ -111,21 +111,34 @@ def cluster(l40_nodes: int, a100_nodes: int) -> list[NodeSpec]:
 def build_nodes(args, seed: int, *, backfill: bool) -> list[Node]:
     """
     The new code's nodes for `args.design`, with ring forwarding.
+
+    With `args.membership == "swim"`, membership is SWIM over a stable ring
+    (or a full mesh), and forwarding follows the live members.
     """
     specs = cluster(args.l40_nodes, args.a100_nodes)
     ids = [spec.node_id for spec in specs]
     shared = dict(
         placement=FirstFit(backfill=backfill),
-        forwarding=RingForwarding(ids),
         retry_interval=args.retry_interval,
         seed=seed,
     )
-    if args.design == "global-gossip":
+    if getattr(args, "membership", "static") == "swim":
+        # Every node starts knowing the configured cluster, as from a config.
+        policy = (
+            topology.FullMesh()
+            if args.design == "global-gossip"
+            else topology.StableRing(radius=args.radius, seed=seed)
+        )
+        shared["membership"] = clusters.swim(topology=policy, introducers=ids[:1], seeds=ids)
+        shared["forwarding"] = RingForwarding(seed=seed)
+    elif args.design == "global-gossip":
         shared["neighborhoods"] = topology.full_mesh(ids)
+        shared["forwarding"] = RingForwarding(ids)
     else:
         shared["neighborhoods"] = topology.ring_with_shortcuts(
             ids, radius=args.radius, seed=seed
         )
+        shared["forwarding"] = RingForwarding(ids)
     if args.design == "sampling":
         nodes = clusters.sampling(specs, sample_size=args.sample_size, **shared)
     else:

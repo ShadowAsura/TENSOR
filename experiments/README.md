@@ -269,5 +269,37 @@ What these show:
 - **A node that stays down breaks the ring.** Ring forwarding keeps handing
   jobs to it and abandoning the handoff, so about 4% of jobs per seed
   never run (completed plus lost is under 100) and the run continues to
-  the time limit. Fixing this needs membership to drop the dead node
-  (SWIM, next on the roadmap).
+  the time limit. Fixing this needs membership to drop the dead node;
+  see SWIM below.
+
+### SWIM membership (`--membership swim`)
+
+`--membership swim` runs the peer-to-peer designs on SWIM membership: a
+stable ring (or a full mesh for global gossip) over the live members,
+ring forwarding that closes around dead nodes, and no job heartbeats.
+Every node starts knowing the configured cluster. The static rows are
+rerun next to the SWIM rows on the same seeds (0–29), so the pairs
+compare directly; static numbers did not change with this commit.
+Columns are as above.
+
+| Design | Faults | Membership | Completed | Lost | Interrupted | Abandoned | Wasted | Delay | Messages |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| gossip | 5% loss | static | 100 | 0 | 0.1 | 0 | 0.3 | +0.45 s (+10%) | 22,906 → 11,588 |
+| | | SWIM | 100 | 0 | 0 | 0.1 | 0 | +0.41 s (+9%) | 25,269 → 14,759 |
+| | 2 crashes, permanent | static | 83.2 | 14.1 | 1.0 | 5,835 | 10.0 | +10.4 s (+240%) | 22,906 → 105,826 |
+| | | SWIM | 86.5 | 13.5 | 0.8 | 33 | 11.8 | +0.59 s (+14%) | 25,269 → 20,309 |
+| sampling | 5% loss | static | 100 | 0 | 0.1 | 0 | 1.2 | +1.37 s (+29%) | 15,086 → 6,155 |
+| | | SWIM | 100 | 0 | 0.1 | 0 | 0.7 | +1.12 s (+24%) | 17,404 → 9,299 |
+| | 2 crashes, permanent | static | 83.1 | 14.2 | 0.8 | 5,077 | 11.1 | +13.9 s (+308%) | 15,086 → 28,685 |
+| | | SWIM | 86.8 | 13.2 | 0.8 | 29 | 10.3 | +0.74 s (+16%) | 17,404 → 13,906 |
+
+- **Permanent crashes no longer break the ring.** With SWIM, completed
+  plus lost is 100: every job that a live scheduler holds runs. The
+  remaining losses are jobs held by crashed schedulers. Abandoned
+  requests fall from thousands to about 30, and the added delay from
+  about 10 s to under 1 s.
+- **Lost messages cause no false deaths or extra interruptions.**
+  Suspicion with refutation, together with indirect probes, absorbs 5%
+  loss.
+- **SWIM costs about 10–15% more messages without faults** (pings and
+  acks, about two per node per period; updates ride on them).

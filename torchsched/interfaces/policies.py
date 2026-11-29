@@ -40,8 +40,9 @@ class ForwardingPolicy(Protocol):
     Choose the next scheduler for a job this node cannot place.
 
     `visited` lists the schedulers that tried the job on its current lap,
-    in order, ending with this node. Returning `None` ends the lap: the job
-    stays here and starts a new lap after the retry timer.
+    in order, ending with this node. `live` is membership's current member
+    set, this node included. Returning `None` ends the lap: the job stays
+    here and starts a new lap after the retry timer.
     """
 
     name: str
@@ -51,4 +52,20 @@ class ForwardingPolicy(Protocol):
         job: Job,
         visited: Sequence[NodeId],
         neighbors: frozenset[NodeId],
+        live: frozenset[NodeId],
     ) -> NodeId | None: ...
+
+
+class TopologyPolicy(Protocol):
+    """
+    Choose a node's neighbors from the live member set.
+
+    Every node applies the same policy to its own view, so nodes whose
+    views agree compute the same symmetric graph. Views may disagree for a
+    while under churn; implementations should then change as few links as
+    possible.
+    """
+
+    name: str
+
+    def neighbors(self, node_id: NodeId, live: frozenset[NodeId]) -> frozenset[NodeId]: ...

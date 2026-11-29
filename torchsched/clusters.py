@@ -15,14 +15,22 @@ from torchsched.dissemination.gossip import GossipDissemination
 from torchsched.dissemination.periodic import PeriodicDissemination
 from torchsched.dissemination.sampling import SamplingDissemination
 from torchsched.forwarding.ring import RingForwarding
-from torchsched.interfaces.component import DisseminationRole
-from torchsched.interfaces.policies import ForwardingPolicy, PlacementPolicy
+from torchsched.interfaces.component import DisseminationRole, MembershipRole
+from torchsched.interfaces.policies import (
+    ForwardingPolicy,
+    PlacementPolicy,
+    TopologyPolicy,
+)
+from torchsched.membership.coordinator import CoordinatorMembership
 from torchsched.membership.static import StaticMembership
+from torchsched.membership.swim import SwimMembership
 from torchsched.node import Node, NodeContext
 from torchsched.placement.first_fit import FirstFit
 from torchsched.scheduler import Scheduler
 from torchsched.types.models import GpuGroup, NodeId, NodeSpec
 from torchsched.worker import Worker
+
+MembershipFactory = Callable[[NodeContext], MembershipRole]
 
 
 def centralized(
@@ -32,42 +40,113 @@ def centralized(
     coordinator: NodeId = "coordinator",
     seed: int = 0,
     lease_seconds: float = 30.0,
+    membership: str = "static",
+    member_lease: float = 3.0,
+    renew_every: float = 1.0,
+    addresses: Mapping[NodeId, str] | None = None,
 ) -> list[Node]:
     """
     One coordinator without GPUs schedules every job; workers report to it.
 
     Submit all jobs to `coordinator`. The coordinator is last in the list,
     so with a deterministic runtime the workers boot (and report) first.
+
+    `membership="static"` fixes the workers, and job heartbeats detect
+    crashes. `membership="registry"` uses `CoordinatorMembership`: workers
+    register with the coordinator and renew a `member_lease` every
+    `renew_every` seconds, which replaces job heartbeats, and new workers
+    can join (see `centralized_worker`).
     """
     if any(spec.node_id == coordinator for spec in workers):
         raise ValueError(f"worker id {coordinator!r} collides with the coordinator")
+    if membership not in ("static", "registry"):
+        raise ValueError(f"unknown centralized membership {membership!r}")
+    registry = membership == "registry"
+    everyone = frozenset({coordinator, *(spec.node_id for spec in workers)})
+    known = dict(addresses or {})
 
-    def worker(spec: NodeSpec, incarnation: int) -> Node:
-        ctx = NodeContext(spec, incarnation=incarnation, seed=seed)
-        return Node(
-            ctx,
-            worker=Worker(ctx, lease_seconds=lease_seconds),
-            membership=StaticMembership(),
-            dissemination=CentralizedDissemination(ctx, coordinator=coordinator),
-        )
+    def member(ctx: NodeContext) -> MembershipRole:
+        if registry:
+            return CoordinatorMembership(
+                ctx, coordinator=coordinator, lease=member_lease, renew_every=renew_every
+            )
+        return StaticMembership(members=everyone)
 
     def coordinator_node(incarnation: int) -> Node:
-        ctx = NodeContext(NodeSpec(coordinator), incarnation=incarnation, seed=seed)
+        ctx = NodeContext(
+            NodeSpec(coordinator), incarnation=incarnation, seed=seed,
+            address=known.get(coordinator),
+        )
         return Node(
             ctx,
-            membership=StaticMembership(),
+            membership=member(ctx),
             dissemination=CentralizedDissemination(ctx, coordinator=coordinator),
-            scheduler=Scheduler(ctx, placement=placement),
+            scheduler=Scheduler(
+                ctx, placement=placement, heartbeat_timeout=None if registry else 3.0
+            ),
         )
 
-    nodes = [_restartable(partial(worker, spec)) for spec in workers]
-    return [*nodes, _restartable(coordinator_node)]
+    build = centralized_worker(
+        coordinator=coordinator,
+        seed=seed,
+        lease_seconds=lease_seconds,
+        membership=member,
+        heartbeats=not registry,
+        addresses=known,
+    )
+    return [*(build(spec) for spec in workers), _restartable(coordinator_node)]
+
+
+def centralized_worker(
+    *,
+    coordinator: NodeId,
+    seed: int,
+    lease_seconds: float,
+    membership: MembershipFactory,
+    heartbeats: bool,
+    addresses: Mapping[NodeId, str] | None = None,
+) -> Callable[[NodeSpec], Node]:
+    """
+    A function that builds one restartable centralized worker from its
+    spec, for example to add a worker partway through a simulation.
+    """
+    known = dict(addresses or {})
+
+    def worker(spec: NodeSpec, incarnation: int) -> Node:
+        ctx = NodeContext(
+            spec, incarnation=incarnation, seed=seed, address=known.get(spec.node_id)
+        )
+        return Node(
+            ctx,
+            worker=Worker(
+                ctx,
+                lease_seconds=lease_seconds,
+                heartbeat_interval=1.0 if heartbeats else None,
+            ),
+            membership=membership(ctx),
+            dissemination=CentralizedDissemination(ctx, coordinator=coordinator),
+        )
+
+    return lambda spec: _restartable(partial(worker, spec))
+
+
+def registry(
+    *, coordinator: NodeId = "coordinator", lease: float = 3.0, renew_every: float = 1.0
+) -> MembershipFactory:
+    """
+    A factory for `CoordinatorMembership`, for `centralized_worker`.
+    """
+    return lambda ctx: CoordinatorMembership(
+        ctx, coordinator=coordinator, lease=lease, renew_every=renew_every
+    )
 
 
 def gossip(
     workers: Sequence[NodeSpec],
     *,
-    neighborhoods: Mapping[NodeId, frozenset[NodeId]],
+    neighborhoods: Mapping[NodeId, frozenset[NodeId]] | None = None,
+    membership: MembershipFactory | None = None,
+    addresses: Mapping[NodeId, str] | None = None,
     placement: PlacementPolicy,
     forwarding: ForwardingPolicy | None,
     interval: float,
@@ -92,6 +171,8 @@ def gossip(
     return _peer_to_peer(
         workers,
         neighborhoods=neighborhoods,
+        membership=membership,
+        addresses=addresses,
         placement=placement,
         forwarding=forwarding,
         retry_interval=retry_interval,
@@ -106,7 +187,9 @@ def gossip(
 def periodic(
     workers: Sequence[NodeSpec],
     *,
-    neighborhoods: Mapping[NodeId, frozenset[NodeId]],
+    neighborhoods: Mapping[NodeId, frozenset[NodeId]] | None = None,
+    membership: MembershipFactory | None = None,
+    addresses: Mapping[NodeId, str] | None = None,
     placement: PlacementPolicy,
     forwarding: ForwardingPolicy | None,
     interval: float,
@@ -122,6 +205,8 @@ def periodic(
     return _peer_to_peer(
         workers,
         neighborhoods=neighborhoods,
+        membership=membership,
+        addresses=addresses,
         placement=placement,
         forwarding=forwarding,
         retry_interval=retry_interval,
@@ -136,7 +221,9 @@ def periodic(
 def sampling(
     workers: Sequence[NodeSpec],
     *,
-    neighborhoods: Mapping[NodeId, frozenset[NodeId]],
+    neighborhoods: Mapping[NodeId, frozenset[NodeId]] | None = None,
+    membership: MembershipFactory | None = None,
+    addresses: Mapping[NodeId, str] | None = None,
     placement: PlacementPolicy,
     forwarding: ForwardingPolicy | None,
     sample_size: int,
@@ -152,6 +239,8 @@ def sampling(
     return _peer_to_peer(
         workers,
         neighborhoods=neighborhoods,
+        membership=membership,
+        addresses=addresses,
         placement=placement,
         forwarding=forwarding,
         retry_interval=retry_interval,
@@ -166,7 +255,9 @@ def sampling(
 def _peer_to_peer(
     workers: Sequence[NodeSpec],
     *,
-    neighborhoods: Mapping[NodeId, frozenset[NodeId]],
+    neighborhoods: Mapping[NodeId, frozenset[NodeId]] | None,
+    membership: MembershipFactory | None,
+    addresses: Mapping[NodeId, str] | None,
     placement: PlacementPolicy,
     forwarding: ForwardingPolicy | None,
     retry_interval: float,
@@ -176,27 +267,100 @@ def _peer_to_peer(
 ) -> list[Node]:
     """
     Every node runs a worker, a scheduler, and the given dissemination.
+
+    Pass exactly one of `neighborhoods` (static membership with a fixed
+    layout) or `membership` (a factory, for example `swim(...)`).
     """
-    missing = {spec.node_id for spec in workers} - set(neighborhoods)
-    if missing:
-        raise ValueError(f"no neighborhood for {sorted(missing)}")
+    if (neighborhoods is None) == (membership is None):
+        raise ValueError("pass exactly one of neighborhoods and membership")
+    if neighborhoods is not None:
+        missing = {spec.node_id for spec in workers} - set(neighborhoods)
+        if missing:
+            raise ValueError(f"no neighborhood for {sorted(missing)}")
+        layout = neighborhoods
+        everyone = frozenset(spec.node_id for spec in workers)
+
+        def membership(ctx: NodeContext) -> MembershipRole:
+            return StaticMembership(layout[ctx.node_id], members=everyone)
+
+        # Static membership knows no failures, so job heartbeats detect them.
+        heartbeats = True
+    else:
+        heartbeats = False
+    build = peer_node(
+        membership=membership,
+        dissemination=dissemination,
+        placement=placement,
+        forwarding=forwarding,
+        retry_interval=retry_interval,
+        seed=seed,
+        lease_seconds=lease_seconds,
+        heartbeats=heartbeats,
+        addresses=addresses,
+    )
+    return [build(spec) for spec in workers]
+
+
+def peer_node(
+    *,
+    membership: MembershipFactory,
+    dissemination: Callable[[NodeContext], DisseminationRole],
+    placement: PlacementPolicy,
+    forwarding: ForwardingPolicy | None,
+    retry_interval: float,
+    seed: int,
+    lease_seconds: float,
+    heartbeats: bool,
+    addresses: Mapping[NodeId, str] | None = None,
+) -> Callable[[NodeSpec], Node]:
+    """
+    A function that builds one restartable peer-to-peer node from its spec,
+    for example to add a node partway through a simulation.
+
+    With `heartbeats=False`, workers send no job heartbeats and schedulers
+    rely on membership to learn that a worker died. `addresses` gives each
+    node the address membership advertises for it.
+    """
+    known = dict(addresses or {})
 
     def node(spec: NodeSpec, incarnation: int) -> Node:
-        ctx = NodeContext(spec, incarnation=incarnation, seed=seed)
+        address = known.get(spec.node_id)
+        ctx = NodeContext(spec, incarnation=incarnation, seed=seed, address=address)
         return Node(
             ctx,
-            worker=Worker(ctx, lease_seconds=lease_seconds),
-            membership=StaticMembership(neighborhoods[spec.node_id]),
+            worker=Worker(
+                ctx,
+                lease_seconds=lease_seconds,
+                heartbeat_interval=1.0 if heartbeats else None,
+            ),
+            membership=membership(ctx),
             dissemination=dissemination(ctx),
             scheduler=Scheduler(
                 ctx,
                 placement=placement,
                 forwarding=forwarding,
                 retry_interval=retry_interval,
+                heartbeat_timeout=3.0 if heartbeats else None,
             ),
         )
 
-    return [_restartable(partial(node, spec)) for spec in workers]
+    return lambda spec: _restartable(partial(node, spec))
+
+
+def swim(
+    *,
+    topology: TopologyPolicy,
+    introducers: Sequence[NodeId] = (),
+    seeds: Sequence[NodeId] = (),
+    **options: Any,
+) -> MembershipFactory:
+    """
+    A factory for `SwimMembership` with the given options, for the
+    peer-to-peer builders' `membership` argument.
+    """
+    return lambda ctx: SwimMembership(
+        ctx, topology=topology, introducers=introducers, seeds=seeds, **options
+    )
 
 
 def _restartable(make: Callable[[int], Node]) -> Node:
@@ -213,7 +377,7 @@ def _restartable(make: Callable[[int], Node]) -> Node:
     return build(1)
 
 
-def from_config(config: Mapping[str, Any]) -> list[Node]:
+def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> list[Node]:
     """
     Build every node of a cluster from a JSON-style config.
 
@@ -226,12 +390,19 @@ def from_config(config: Mapping[str, Any]) -> list[Node]:
       "workers": [
         {"id": "w1", "gpus": [{"gpu_type": "A100", "count": 2, "vram_gb": 80}]}
       ],
-      "centralized": {"coordinator": "coordinator"},   # optional
+      "joiners": [same form as workers],      # optional, dynamic membership only
+      "addresses": {"w1": "http://w1:8000"},  # optional; advertised by membership
+      "centralized": {                        # optional
+        "coordinator": "coordinator",
+        "membership": "static" | "registry",  # optional, default "static"
+        "lease": 3.0, "renew_every": 1.0      # optional, registry only
+      },
       "gossip": {
         "interval": 0.5, "max_staleness": 3.0, "retry_interval": 0.25,
-        "topology": "ring" | "full",   # optional, default "ring"
-        "radius": 1,                   # optional, ring only
-        "forwarding": "ring" | null    # optional, default "ring"
+        "topology": "ring" | "stable-ring" | "full",  # optional, see below
+        "radius": 1,                   # optional, rings only
+        "forwarding": "ring" | null,   # optional, default "ring"
+        "membership": "static" | "swim" | {"kind": "swim", ...}  # optional
       },
       "periodic": {same keys as gossip},
       "sampling": {
@@ -242,38 +413,61 @@ def from_config(config: Mapping[str, Any]) -> list[Node]:
     }
     ```
 
-    The ring order is the order of `workers`. Other keys (for example, a
-    runtime's addresses) are ignored, so one file can configure every
-    process of a deployment.
+    Membership defaults to `"static"`: a fixed layout over `workers`, in
+    their order (`"ring"`, the default, is the legacy ring with shortcuts),
+    with job heartbeats to detect crashes. `"swim"` runs `SwimMembership`:
+    the topology must be `"stable-ring"` (the default with SWIM) or
+    `"full"`, the ring order comes from hashed node ids, and the object
+    form may set `introducers` (default: the first three workers) and any
+    other `SwimMembership` option. Every worker starts knowing the others.
+
+    `joiners` are nodes that are not part of the initial cluster: they
+    find it through the introducers when they start. They are built only
+    with `include_joiners`, for runtimes that host them (in the simulator,
+    add nodes with scenario joins instead).
+
+    Other keys are ignored, so one file can configure every process of a
+    deployment.
     """
     design = config.get("design")
     seed = int(config.get("seed", 0))
     lease_seconds = float(config.get("lease_seconds", 30.0))
     placement = FirstFit(backfill=bool(config.get("placement", {}).get("backfill", False)))
-    workers = [
-        NodeSpec(
-            str(worker["id"]),
-            [from_data(GpuGroup, group) for group in worker.get("gpus", [])],
-        )
-        for worker in config.get("workers", [])
-    ]
+    workers = _specs(config.get("workers", []))
     if not workers:
         raise ValueError("config needs at least one worker")
+    joiners = _specs(config.get("joiners", []))
+    if clash := {s.node_id for s in workers} & {s.node_id for s in joiners}:
+        raise ValueError(f"nodes listed as both workers and joiners: {sorted(clash)}")
+    addresses = {str(k): str(v) for k, v in config.get("addresses", {}).items()}
 
     if design == "centralized":
-        coordinator = config.get("centralized", {}).get("coordinator", "coordinator")
+        options = config.get("centralized", {})
+        membership_kind = options.get("membership", "static")
+        if joiners and include_joiners and membership_kind != "registry":
+            raise ValueError("joiners need dynamic membership")
         return centralized(
-            workers,
+            [*workers, *joiners] if include_joiners else workers,
             placement=placement,
-            coordinator=coordinator,
+            coordinator=options.get("coordinator", "coordinator"),
             seed=seed,
             lease_seconds=lease_seconds,
+            membership=membership_kind,
+            member_lease=float(options.get("lease", 3.0)),
+            renew_every=float(options.get("renew_every", 1.0)),
+            addresses=addresses,
         )
     if design in ("gossip", "periodic", "sampling"):
         options = config.get(design, {})
-        neighborhoods, forwarding = _peer_layout(workers, options, seed)
+        neighborhoods, membership, forwarding = _peer_layout(workers, options, seed)
+        if joiners and include_joiners and membership is None:
+            raise ValueError("joiners need dynamic membership")
+        if include_joiners:
+            workers = [*workers, *joiners]
         shared = dict(
             neighborhoods=neighborhoods,
+            membership=membership,
+            addresses=addresses,
             placement=placement,
             forwarding=forwarding,
             retry_interval=float(options["retry_interval"]),
@@ -297,23 +491,106 @@ def from_config(config: Mapping[str, Any]) -> list[Node]:
     raise ValueError(f"unknown design {design!r}")
 
 
+def with_membership(config: Mapping[str, Any], kind: str) -> dict[str, Any]:
+    """
+    A copy of `config` whose design uses membership `kind`: `"static"`, or
+    the design's dynamic membership (`"swim"` for peer-to-peer designs,
+    `"registry"` for centralized; either name works for both). A static
+    ring layout becomes a stable ring.
+    """
+    if kind not in ("static", "swim", "registry"):
+        raise ValueError(f"unknown membership {kind!r}")
+    design = config.get("design")
+    out = dict(config)
+    section = dict(out.get(design, {}))
+    if design == "centralized":
+        section["membership"] = "static" if kind == "static" else "registry"
+    else:
+        current = section.get("membership", "static")
+        options = dict(current) if isinstance(current, Mapping) else {"kind": current}
+        options["kind"] = "static" if kind == "static" else "swim"
+        section["membership"] = options if len(options) > 1 else options["kind"]
+        layout = section.get("topology")
+        if options["kind"] == "swim" and layout in (None, "ring"):
+            section["topology"] = "stable-ring"
+        if options["kind"] == "static" and layout == "stable-ring":
+            section["topology"] = "ring"
+    out[design] = section
+    return out
+
+
+def _specs(entries: Sequence[Mapping[str, Any]]) -> list[NodeSpec]:
+    return [
+        NodeSpec(str(entry["id"]), [from_data(GpuGroup, group) for group in entry.get("gpus", [])])
+        for entry in entries
+    ]
+
+
+SWIM_OPTIONS = {
+    "period": float,
+    "ping_timeout": float,
+    "indirect_probes": int,
+    "suspicion_timeout": float,
+    "piggyback_limit": int,
+    "retransmit_mult": int,
+    "join_retry": float,
+    "dead_probe_every": int,
+}
+
+
 def _peer_layout(
     workers: Sequence[NodeSpec], options: Mapping[str, Any], seed: int
-) -> tuple[dict[NodeId, frozenset[NodeId]], ForwardingPolicy | None]:
+) -> tuple[
+    dict[NodeId, frozenset[NodeId]] | None, MembershipFactory | None, ForwardingPolicy | None
+]:
     """
-    Neighborhoods and forwarding from a peer-to-peer design's config section.
+    Neighborhoods (static) or a membership factory (dynamic), and
+    forwarding, from a peer-to-peer design's config section.
     """
     ids = [spec.node_id for spec in workers]
-    layout = options.get("topology", "ring")
-    if layout == "ring":
-        neighborhoods = topology.ring_with_shortcuts(
-            ids, radius=int(options.get("radius", 1)), seed=seed
-        )
-    elif layout == "full":
-        neighborhoods = topology.full_mesh(ids)
-    else:
-        raise ValueError(f"unknown topology {layout!r}")
+    kind, membership_options = _membership_section(options.get("membership", "static"))
+    radius = int(options.get("radius", 1))
     forwarding_name = options.get("forwarding", "ring")
     if forwarding_name not in ("ring", None):
         raise ValueError(f"unknown forwarding policy {forwarding_name!r}")
-    return neighborhoods, RingForwarding(ids) if forwarding_name == "ring" else None
+    ring = forwarding_name == "ring"
+
+    if kind == "static":
+        layout = options.get("topology", "ring")
+        if layout == "ring":
+            neighborhoods = topology.ring_with_shortcuts(ids, radius=radius, seed=seed)
+        elif layout == "full":
+            neighborhoods = topology.full_mesh(ids)
+        else:
+            raise ValueError(f"unknown topology {layout!r} for static membership")
+        return neighborhoods, None, RingForwarding(ids) if ring else None
+
+    layout = options.get("topology", "stable-ring")
+    policy: TopologyPolicy
+    if layout == "stable-ring":
+        policy = topology.StableRing(radius=radius, seed=seed)
+    elif layout == "full":
+        policy = topology.FullMesh()
+    else:
+        raise ValueError(f"unknown topology {layout!r} for swim membership")
+    introducers = [str(i) for i in membership_options.pop("introducers", ids[:3])]
+    unknown = set(membership_options) - set(SWIM_OPTIONS)
+    if unknown:
+        raise ValueError(f"unknown swim options: {sorted(unknown)}")
+    swim_options = {name: SWIM_OPTIONS[name](value) for name, value in membership_options.items()}
+    factory = swim(topology=policy, introducers=introducers, seeds=ids, **swim_options)
+    return None, factory, RingForwarding(seed=seed) if ring else None
+
+
+def _membership_section(section: Any) -> tuple[str, dict[str, Any]]:
+    if isinstance(section, str):
+        section = {"kind": section}
+    if not isinstance(section, Mapping) or "kind" not in section:
+        raise ValueError(f"membership must be a name or an object with a kind: {section!r}")
+    options = dict(section)
+    kind = options.pop("kind")
+    if kind not in ("static", "swim"):
+        raise ValueError(f"unknown membership {kind!r}")
+    if kind == "static" and options:
+        raise ValueError("static membership takes no options")
+    return kind, options

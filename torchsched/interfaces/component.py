@@ -4,11 +4,12 @@ The component interface and the four roles a node is built from.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import ClassVar, Protocol
 
 from torchsched.types.actions import Action
 from torchsched.types.events import Event
-from torchsched.types.models import JobId, NodeId, Status
+from torchsched.types.models import JobId, Member, NodeId, Status
 
 
 class Component(Protocol):
@@ -37,15 +38,36 @@ class WorkerRole(Component, Protocol):
 
 class MembershipRole(Component, Protocol):
     """
-    Tracks which nodes exist and this node's neighborhood.
+    Tracks which nodes are members and this node's neighborhood.
 
-    TODO: handle SWIM (failure detection, join via introducers). For now
-    membership is a static list. With SWIM, neighborhoods must be computed
-    from the live member set, starting from the layouts in
-    `torchsched.topology`. A shared shuffle like `ring_with_shortcuts`
-    needs every node to agree on the member list, so churn needs a
-    per-node rule.
+    Implementations differ in how they agree on members: a fixed list
+    (`StaticMembership`), failure detection and gossip (`SwimMembership`),
+    a registry at a coordinator (`CoordinatorMembership`), or, later, a
+    consensus protocol. Everything else reads only this interface.
+
+    Neighborhoods come from a `TopologyPolicy` applied to `live()`, so they
+    follow churn. When records change, membership sends
+    `MembershipChanged` to its own node, which reaches the scheduler.
     """
+
+    def view(self) -> Mapping[NodeId, Member]:
+        """
+        Every record this node holds, including dead and departed nodes.
+        """
+        ...
+
+    def view_version(self) -> int:
+        """
+        Increases whenever `view()` changes. A consensus implementation
+        would return its configuration epoch.
+        """
+        ...
+
+    def live(self) -> frozenset[NodeId]:
+        """
+        Members that are alive or suspected, this node included.
+        """
+        ...
 
     def neighbors(self) -> frozenset[NodeId]: ...
 
