@@ -1,0 +1,7 @@
+{
+  "joins": [
+    {"node": "a100-2", "at": 2,
+     "gpus": [{"gpu_type": "A100", "count": 2, "vram_gb": 80}]}
+  ],
+  "leaves": [{"node": "l40-2", "at": 4}]
+}

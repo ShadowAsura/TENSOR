@@ -14,6 +14,7 @@ from torchsched.types.messages import (
     CapacityAvailable,
     LookupReply,
     LookupRequest,
+    ReportStatus,
     StatusChanged,
     StatusPush,
 )
@@ -29,14 +30,19 @@ class CentralizedDissemination:
     node only forwards its own changes. With no network delay, the
     coordinator's view is exact, which makes this the idealized baseline.
 
-    TODO: a lost push is only corrected by the worker's next change (or, for
-    changes the coordinator caused, by its scheduler's assumptions). A worker
-    whose boot push is lost stays invisible. Re-report periodically.
+    Lookups list only nodes membership counts as members, so a dead or
+    departed worker drops out at once.
+
+    With static membership, a lost push is only corrected by the worker's
+    next change (or, for changes the coordinator caused, by its scheduler's
+    assumptions), and a worker whose boot push is lost stays invisible.
+    With `CoordinatorMembership`, a worker reports again (`ReportStatus`)
+    whenever the coordinator registers it.
     """
 
     name: ClassVar[str] = "dissemination"
     accepts: ClassVar[frozenset[type]] = frozenset(
-        {StatusChanged, StatusPush, LookupRequest}
+        {StatusChanged, StatusPush, LookupRequest, ReportStatus}
     )
 
     def __init__(self, ctx: NodeContext, *, coordinator: NodeId):
@@ -55,10 +61,15 @@ class CentralizedDissemination:
                 return self._report(status) if status is not None else []
             case Received(_, StatusChanged(status)):
                 return self._report(status)
+            case Received(_, ReportStatus()):
+                status = self.ctx.local_status(now)
+                return self._report(status) if status is not None else []
             case Received(_, StatusPush(statuses)):
                 return self._store(statuses)
             case Received(sender, LookupRequest(lookup_id)):
-                reply = LookupReply(lookup_id, tuple(self.view.values()))
+                live = self.ctx.live()
+                candidates = tuple(s for s in self.view.values() if s.node_id in live)
+                reply = LookupReply(lookup_id, candidates)
                 return [Send(sender, reply)]
         return []
 

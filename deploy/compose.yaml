@@ -13,6 +13,17 @@
 #
 # TORCH_EXECUTION_SCALE (default 0.1) multiplies job runtimes.
 #
+# TORCH_MEMBERSHIP (default static) picks membership: `swim` for the
+# peer-to-peer designs, `registry` for centralized. Dynamic membership lets
+# nodes join and leave; `a100-2` is a joiner, in the `joiners` profile, so
+# it starts only when asked (the demo starts it for a scenario's join):
+#
+#   export TORCH_DESIGN=gossip TORCH_MEMBERSHIP=swim
+#   docker compose -f deploy/compose.yaml up --build -d
+#   python -m deploy.demo --cluster deploy/cluster.json --design gossip \
+#       --membership swim --scenario deploy/scenarios/join-leave.json
+#   docker compose -f deploy/compose.yaml --profile joiners down
+#
 # Startup: under centralized, workers report their status as soon as they
 # start, so they wait for the coordinator to be healthy. Peer-to-peer designs
 # start together: early gossip or periodic pushes to peers that are not up
@@ -32,6 +43,7 @@ x-node: &node
     - --cluster=deploy/cluster.json
     - --design=${TORCH_DESIGN:?set TORCH_DESIGN to centralized, gossip, periodic or sampling}
     - --execution-scale=${TORCH_EXECUTION_SCALE:-0.1}
+    - --membership=${TORCH_MEMBERSHIP:-static}
     # The demo's scenarios drop messages through PUT /faults. Ports bind to
     # 127.0.0.1 only, but drop this flag for anything beyond a local demo.
     - --allow-fault-injection
@@ -81,3 +93,9 @@ services:
     <<: *worker
     command: ["--node=mixed-1"]
     ports: ["127.0.0.1:8104:8000"]
+
+  a100-2:
+    <<: *worker
+    profiles: [joiners]
+    command: ["--node=a100-2"]
+    ports: ["127.0.0.1:8105:8000"]

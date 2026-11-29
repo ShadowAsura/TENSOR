@@ -106,10 +106,12 @@ class GossipDissemination:
         return (*([own] if own is not None else []), *self._fresh(now))
 
     def _fresh(self, now: float) -> list[Status]:
+        # Membership may have dropped a node since its record arrived.
+        neighbors = self.ctx.neighbors()
         return [
             self.view[node_id]
             for node_id in sorted(self.view)
-            if not self._is_stale(self.view[node_id], now)
+            if node_id in neighbors and not self._is_stale(self.view[node_id], now)
         ]
 
     def _is_stale(self, status: Status, now: float) -> bool:

@@ -10,7 +10,7 @@ from typing import ClassVar
 from torchsched.node import NodeContext
 from torchsched.retransmit import Retransmitter
 from torchsched.types.actions import Action, CancelTimer, Execute, Send, SetTimer
-from torchsched.types.events import Event, ExecutionFinished, Received, TimerFired
+from torchsched.types.events import Event, ExecutionFinished, Leave, Received, TimerFired
 from torchsched.types.messages import (
     FinishedAck,
     Heartbeat,
@@ -46,7 +46,11 @@ class Worker:
 
     While jobs run, every `heartbeat_interval` seconds each scheduler with
     jobs here gets a `Heartbeat` listing them, so it can tell a long job
-    from a dead worker.
+    from a dead worker. With `heartbeat_interval=None`, no heartbeats are
+    sent: membership tells schedulers when a worker dies.
+
+    After `Leave`, new reservations are rejected; work already granted
+    continues until the runtime stops the node.
 
     Every change to free GPUs increments `version` and sends `StatusChanged`
     to this node's dissemination component.
@@ -64,18 +68,19 @@ class Worker:
         lease_seconds: float = 30.0,
         request_timeout: float = 1.0,
         max_sends: int = 5,
-        heartbeat_interval: float = 1.0,
+        heartbeat_interval: float | None = 1.0,
     ):
         if not ctx.spec.gpus:
             raise ValueError("a worker needs at least one GPU group")
         if lease_seconds <= 0:
             raise ValueError("lease_seconds must be positive")
-        if heartbeat_interval <= 0:
+        if heartbeat_interval is not None and heartbeat_interval <= 0:
             raise ValueError("heartbeat_interval must be positive")
         self.ctx = ctx
         self.lease_seconds = lease_seconds
         self.heartbeat_interval = heartbeat_interval
         self._heartbeat_armed = False
+        self._leaving = False
         self.version = 0
         self._free = [group.count for group in ctx.spec.gpus]
         self._reservations: dict[ReservationId, _Reservation] = {}
@@ -92,6 +97,9 @@ class Worker:
 
     def handle(self, event: Event, now: float) -> list[Action]:
         match event:
+            case Leave():
+                self._leaving = True
+                return []
             case Received(sender, ReserveRequest() as request):
                 return self._reserve(sender, request, now)
             case Received(sender, StartRequest() as request):
@@ -120,7 +128,10 @@ class Worker:
             held = self._reservations[existing]
             return [Send(sender, self._grant_reply(request, existing, held))]
 
-        group, reason = self._choose_group(job, request.group, now)
+        if self._leaving:
+            group, reason = None, "node is leaving"
+        else:
+            group, reason = self._choose_group(job, request.group, now)
         if group is None:
             reply = ReserveReply(
                 request.request_id,
@@ -177,7 +188,7 @@ class Worker:
             Execute(reservation_id, held.job, held.group, gpu_type),
             Send(sender, StartReply(reservation_id, True)),
         ]
-        if not self._heartbeat_armed:
+        if self.heartbeat_interval is not None and not self._heartbeat_armed:
             self._heartbeat_armed = True
             actions.append(SetTimer(("heartbeat",), self.heartbeat_interval))
         return actions
@@ -193,6 +204,7 @@ class Worker:
         actions: list[Action] = [
             Send(holder, Heartbeat(tuple(ids))) for holder, ids in running.items()
         ]
+        assert self.heartbeat_interval is not None
         actions.append(SetTimer(("heartbeat",), self.heartbeat_interval))
         return actions
 

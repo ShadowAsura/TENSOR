@@ -37,8 +37,15 @@ crashes are picked with `--seed`:
 * Losses are installed on every node with `PUT /faults` (the cluster must
   run with `--allow-fault-injection`, as compose.yaml does) and cleared
   when the demo ends.
+* A join starts the node's container (`docker compose up -d`; it must be
+  one of the config's `joiners`, with the same GPUs). A leave asks the
+  node to leave (`POST /leave`); jobs it still holds once it has left are
+  reported as lost with it. Both need dynamic membership: start the
+  cluster with TORCH_MEMBERSHIP=swim (or registry for centralized) and
+  pass the same `--membership` here.
 
-Jobs are submitted only to nodes the scenario never crashes or cuts off.
+Jobs are submitted only to nodes the scenario never crashes, cuts off,
+adds or removes.
 Jobs a crashed node's scheduler held (forwarded to it) are lost with it, as
 there is no retry policy yet; they are reported but not counted as
 failures. Failed sends are expected with crashes and partitions, as are
@@ -60,12 +67,14 @@ from statistics import mean
 
 import httpx
 
+from torchsched.clusters import with_membership
 from torchsched.codec import to_data
 from torchsched.scenarios import Partition, Scenario, loss_to_data, scenario_argument
 from torchsched.workloads import poisson_workload
 
 COUNTERS = ("messages_sent", "bytes_sent", "send_failures", "dropped")
 SEND_TIMEOUT = 5.0  # HttpRuntime's default request timeout
+LEAVE_GRACE = 2.0  # HttpRuntime's default leave grace
 
 
 def fail(message: str) -> None:
@@ -140,11 +149,18 @@ class ScenarioRunner:
             events.append((partition.at, "cut", index))
             assert partition.heal_at is not None
             events.append((partition.heal_at, "heal", index))
+        for join in scenario.joins:
+            events.append((join.at, "join", join.node))
+        for leave in scenario.leaves:
+            events.append((leave.at, "leave", leave.node))
         # At equal times, heal and restart before cutting and crashing.
-        order = {"heal": 0, "restart": 1, "cut": 2, "crash": 3}
+        order = {"heal": 0, "restart": 1, "join": 2, "cut": 3, "leave": 4, "crash": 5}
         self.events = sorted(events, key=lambda e: (e[0], order[e[1]]))
         self.down: set[str] = set()  # crashed, not restarted
+        self.crashed_at: dict[str, float] = {}  # down node -> when it was killed
         self.cut: set[str] = set()  # partitioned, not healed
+        self.left: dict[str, float] = {}  # node -> when it was asked to leave
+        self.joined: set[str] = set()
         self.lost_with: dict[str, str] = {}  # job id -> the node whose scheduler held it
         self.saved_observations: list[dict] = []
         self.saved_counters: dict[str, dict[str, Counter]] = {
@@ -173,6 +189,31 @@ class ScenarioRunner:
 
     def join(self) -> None:
         self._thread.join()
+
+    def check_handoffs(self, seen: list[dict], settle: float = 10.0) -> None:
+        """
+        Record jobs handed to a node just before it was killed, after the
+        demo saved its jobs: their last observation is the handoff to it.
+        Wait `settle` seconds after the crash first, because a sender that
+        never got the handoff's acknowledgement takes the job back.
+        """
+        last: dict[str, dict] = {}
+        for o in sorted(seen, key=lambda o: o["time"]):
+            last[o["metric"]["job_id"]] = o
+        for job_id, o in last.items():
+            to = o["metric"].get("to")
+            if o["type"] == "JobForwarded" and to in self.down:
+                if time.monotonic() - self.crashed_at[to] > settle:
+                    self.lost_with.setdefault(job_id, to)
+
+    def check_left(self, client: httpx.Client, grace: float) -> None:
+        """
+        Record the jobs that nodes which have finished leaving still hold.
+        """
+        for node_id, at in self.left.items():
+            if time.monotonic() - at > grace + 1:
+                for job_id in client.get(f"{self.urls[node_id]}/jobs").json()["jobs"]:
+                    self.lost_with.setdefault(job_id, node_id)
 
     @property
     def finished(self) -> bool:
@@ -213,12 +254,23 @@ class ScenarioRunner:
                         self._save(str(target))
                         self._docker_compose("kill", str(target))
                         self.down.add(str(target))
+                        self.crashed_at[str(target)] = time.monotonic()
                         label = f"crashed {target}"
                     case "restart":
                         self._docker_compose("start", str(target))
                         self.down.discard(str(target))
                         self._after_restart(str(target))
                         label = f"restarted {target}"
+                    case "join":
+                        self._docker_compose("up", "-d", "--no-deps", str(target))
+                        self._after_restart(str(target))
+                        self.joined.add(str(target))
+                        label = f"{target} joined"
+                    case "leave":
+                        with httpx.Client(timeout=5) as client:
+                            client.post(f"{self.urls[str(target)]}/leave").raise_for_status()
+                        self.left[str(target)] = time.monotonic()
+                        label = f"{target} is leaving"
                     case "cut":
                         self._cut(int(target))
                         label = f"cut off {self._names(int(target))}"
@@ -326,13 +378,30 @@ class ScenarioRunner:
         return done.stdout
 
 
-def check_scenario(parser: argparse.ArgumentParser, scenario: Scenario, nodes: list[str]) -> None:
+def check_scenario(
+    parser: argparse.ArgumentParser,
+    scenario: Scenario,
+    nodes: list[str],
+    joiners: dict[str, dict],
+    dynamic: bool,
+) -> None:
     """
     Reject what the demo cannot do: unknown nodes, partitions that never
-    heal, and crashes of a node while it is cut off.
+    heal, crashes of a node while it is cut off, and joins that do not
+    match the config's joiners.
     """
-    if unknown := scenario.nodes - set(nodes):
+    if unknown := scenario.nodes - set(nodes) - scenario.joined:
         parser.error(f"the scenario names nodes this design does not run: {sorted(unknown)}")
+    if (scenario.joins or scenario.leaves) and not dynamic:
+        parser.error("joins and leaves need dynamic membership; pass --membership")
+    for join in scenario.joins:
+        entry = joiners.get(join.node)
+        if entry is None:
+            parser.error(f"{join.node} is not one of the config's joiners")
+        if [tuple(g.values()) for g in entry["gpus"]] != [
+            (g.gpu_type, g.count, g.vram_gb) for g in join.spec.gpus
+        ]:
+            parser.error(f"{join.node}'s GPUs differ between the scenario and the config")
     for partition in scenario.partitions:
         if partition.heal_at is None:
             parser.error("every partition needs a heal_at: the demo must reach cut-off nodes")
@@ -345,6 +414,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--cluster", required=True, help="cluster config JSON")
     parser.add_argument("--design", help="override the config's design")
+    parser.add_argument(
+        "--membership",
+        choices=("static", "swim", "registry"),
+        help="the membership the cluster runs (its TORCH_MEMBERSHIP)",
+    )
     parser.add_argument("--jobs", type=int, default=20)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--arrival-rate", type=float, default=5.0, help="jobs per workload second")
@@ -361,6 +435,10 @@ def main() -> None:
         config["design"] = args.design
     if not config.get("design"):
         parser.error("the config has no design; pass --design")
+    if args.membership:
+        config = with_membership(config, args.membership)
+    dynamic = args.membership in ("swim", "registry")
+    joiners = {entry["id"]: entry for entry in config.get("joiners", [])}
     workers = [worker["id"] for worker in config["workers"]]
     if config["design"] == "centralized":
         targets = [config.get("centralized", {}).get("coordinator", "coordinator")]
@@ -385,8 +463,11 @@ def main() -> None:
             scenario = args.scenario.resolve(args.seed, workers, horizon=workload[-1].at)
         except ValueError as error:
             parser.error(str(error))
-        check_scenario(parser, scenario, nodes)
-        affected = scenario.crashed | scenario.partitioned
+        check_scenario(parser, scenario, nodes, joiners, dynamic)
+        nodes += sorted(scenario.joined)
+        urls.update({node_id: config["published"][node_id] for node_id in scenario.joined})
+        affected = scenario.crashed | scenario.partitioned | scenario.joined
+        affected |= {leave.node for leave in scenario.leaves}
         targets = [node_id for node_id in targets if node_id not in affected]
         if not targets:
             parser.error("the scenario crashes or cuts off every node jobs are submitted to")
@@ -406,17 +487,21 @@ def main() -> None:
             try:
                 found += node_observations(client, url)
             except httpx.HTTPError:
-                if node_id not in scenario.crashed | scenario.partitioned:
+                if node_id not in scenario.crashed | scenario.partitioned | scenario.joined:
                     raise
         return [o for o in found if o["metric"].get("job_id") in job_ids]
 
     with httpx.Client(timeout=5) as client:
-        wait_healthy(client, urls, timeout=60)
+        initial = {n: u for n, u in urls.items() if n not in scenario.joined}
+        wait_healthy(client, initial, timeout=60)
         print(f"{config['design']} cluster healthy: {', '.join(urls)}")
         if config["design"] in ("gossip", "periodic"):
             time.sleep(2 * config[config["design"]]["interval"])  # let views fill in
 
-        before = {node_id: counters(client, url) for node_id, url in urls.items()}
+        before = {
+            node_id: counters(client, url) if node_id in initial else {}
+            for node_id, url in urls.items()
+        }
         try:
             started = time.monotonic()
             if runner:
@@ -438,7 +523,11 @@ def main() -> None:
             while True:
                 if runner and runner.errors:
                     fail("; ".join(runner.errors))
+                if runner:
+                    runner.check_left(client, LEAVE_GRACE)
                 seen = observations(client)
+                if runner:
+                    runner.check_handoffs(seen)
                 completed = {o["metric"]["job_id"] for o in seen if o["type"] == "JobCompleted"}
                 failed = [o for o in seen if o["type"] == "JobFailed"]
                 if failed:
@@ -456,6 +545,8 @@ def main() -> None:
                 if runner.errors:
                     fail("; ".join(runner.errors))
                 wait_healthy(client, {n: u for n, u in urls.items() if n not in down}, 60)
+                time.sleep(LEAVE_GRACE + 1)
+                runner.check_left(client, LEAVE_GRACE)
                 if scenario.partitions:
                     # A send in flight when a partition healed can take a full
                     # request timeout to fail; count it in this run.
@@ -489,6 +580,8 @@ def report(
     or, without crashes or partitions, if a send failed.
     """
     down = runner.down if runner else set()
+    # A node that left stops handling events, so its GPUs are not checked.
+    gone = down | (set(runner.left) if runner else set())
     accepted = {o["metric"]["job_id"]: o for o in seen if o["type"] == "JobAccepted"}
     finishes = {o["metric"]["job_id"]: o for o in seen if o["type"] == "JobCompleted"}
     forwards = Counter(o["metric"]["job_id"] for o in seen if o["type"] == "JobForwarded")
@@ -536,13 +629,13 @@ def report(
         lost_names = sorted(j.removeprefix(f"{run}-") for j in lost)
         print(f"interrupted runs: {sum(interrupted.values())} {dict(interrupted)}")
         print(f"abandoned requests: {sum(abandoned.values())} {dict(abandoned)}")
-        print(f"jobs lost with crashed nodes: {len(lost)} {lost_names}")
+        print(f"jobs lost with crashed or departed nodes: {len(lost)} {lost_names}")
 
     # A reservation whose reply was lost holds its GPUs until its lease
     # expires, so with faults wait out a lease before checking.
     deadline = time.monotonic() + (lease_seconds + 5 if runner else 0)
-    for worker in workers:
-        if worker in down:
+    for worker in [*workers, *(sorted(runner.joined) if runner else [])]:
+        if worker in gone:
             continue
         while True:
             status = client.get(f"{urls[worker]}/status").json()["status"]
@@ -553,7 +646,8 @@ def report(
                 fail(f"{worker} still holds GPUs: free {status['free_gpus']} of {capacity}")
             time.sleep(0.5)
     print(
-        "every GPU released" + (f" (down, not checked: {', '.join(sorted(down))})" if down else "")
+        "every GPU released"
+        + (f" (down or left, not checked: {', '.join(sorted(gone))})" if gone else "")
     )
 
     # A crashed node's counters restart from zero, so its traffic is what it
@@ -564,7 +658,7 @@ def report(
         saved = runner.saved_counters.get(node_id, {}) if runner else {}
         for key in COUNTERS:
             total = current.get(key, Counter()) + saved.get(key, Counter())
-            totals[key] += total - before[node_id][key]
+            totals[key] += total - before[node_id].get(key, Counter())
     sent, size, failures, dropped = (totals[key] for key in COUNTERS)
     print(
         f"traffic during the demo: {sum(sent.values())} messages, {sum(size.values()) / 1000:.1f} KB"
@@ -573,9 +667,10 @@ def report(
         print(f"  {kind:15s} {count:6d}  {size[kind] / 1000:8.1f} KB")
     if scenario.losses:
         print(f"dropped by injected losses: {sum(dropped.values())} {dict(dropped)}")
-    if scenario.crashes or scenario.partitions:
+    if scenario.crashes or scenario.partitions or scenario.leaves or scenario.joins:
         print(
-            f"failed sends (expected with crashes and partitions): {sum(failures.values())} {dict(failures)}"
+            "failed sends (expected with crashes, partitions, joins and leaves): "
+            f"{sum(failures.values())} {dict(failures)}"
         )
     elif failures:
         fail(f"messages failed to send: {dict(failures)}")

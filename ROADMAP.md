@@ -39,34 +39,43 @@
   sample size and radius one factor at a time, and writes raw rows,
   seed-level confidence intervals, an HTML report and SVG charts for delay,
   completion time, utilization, throughput, rejections and traffic.
+- **Dynamic membership.** A membership component (`MembershipRole`) with
+  three implementations: static, SWIM for the peer-to-peer designs
+  (probes, indirect probes, refutable suspicion, piggybacked updates,
+  joins through introducers, graceful leave, partition healing, and
+  forgetting departed nodes and, after `dead_ttl`, dead ones), and a
+  lease-based registry at the centralized coordinator. Neighborhoods come
+  from a `TopologyPolicy` over the live members (a hash-ordered ring with
+  rendezvous-hashed shortcuts, or a full mesh), and ring forwarding
+  closes around dead nodes. Schedulers act on membership changes at once,
+  which replaces job heartbeats. Scenarios, the simulator and the Docker
+  demo support joins and leaves. A consensus-based membership can be added
+  as another `MembershipRole`. Once dynamic membership is trusted, remove
+  the legacy static ring (`ring_with_shortcuts` and fixed-order
+  `RingForwarding`) and its comparisons.
 
 ## Next
 
-1. **SWIM membership.** It replaces static membership; the hooks are marked
-   with TODOs in the membership role and messages. Until then, ring
-   forwarding keeps handing jobs to a crashed node, and each handoff takes
-   a full resend cycle (5 s) to be abandoned. A node that stays down
-   blocks the ring for good: jobs that must pass it never run (about 4% of
-   jobs with 2 permanent crashes; see the experiments README). SWIM's
-   suspicion (indirect probes before declaring a node dead) should also
-   replace the fixed heartbeat timeout, which is eager: about two missed
-   heartbeats interrupt a run, so lost messages alone cause a few
-   interruptions and duplicate runs (the 5% loss rows).
-2. **Remaining failure gaps**:
+1. **Remaining failure gaps**:
    - jobs held by a crashed scheduler are lost; add a retry policy, for
      example client resubmission or replicated ownership
    - a duplicate run is not cancelled when the first run finishes
    - the centralized coordinator never learns about a worker whose first
-     status report was lost; workers should re-report periodically
+     status report was lost under static membership (the registry fixes
+     this); coordinator failover
+   - graceful leave hands off jobs running elsewhere, so they run again;
+     a leaving node could drain instead
+   - a SWIM partition that outlasts `dead_ttl` never merges again; a
+     periodic full-state sync with an introducer would repair it
    - the sets of finished jobs and seen handoffs grow without bound
    - timeouts (1 s) are fixed and conservative next to a 20 ms network
-3. **Lower traffic.** `ForwardJob` lapping is about 70% of bytes and full
+2. **Lower traffic.** `ForwardJob` lapping is about 70% of bytes and full
    `NodeSpec`s in status records about 25% (see the experiments README).
-4. **Placement policies from the proposal.** Sia- and Beehive-style
+3. **Placement policies from the proposal.** Sia- and Beehive-style
    heterogeneity-aware placement, behind the `PlacementPolicy` interface.
-5. **Cloud deployment and real GPU work** for the proposal's
+4. **Cloud deployment and real GPU work** for the proposal's
    real-deployment validation. Keep simulated execution as the test
    fixture.
-6. **Course deliverables.** The IEEE report with UML diagrams and
+5. **Course deliverables.** The IEEE report with UML diagrams and
    demonstration snapshots, the recorded presentation and slides, and the
    division of work.
