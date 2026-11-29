@@ -34,6 +34,11 @@
   `experiments/faults.py` to measure what faults cost. Faults are described
   by scenario files (crashes, random crashes, partitions, message loss) that
   run both in the simulator and in the Docker demo.
+- **Experiment runner and parameter sweeps.** `experiments/sweep.py` runs
+  every design on the same seeded workloads, sweeps staleness, interval,
+  sample size and radius one factor at a time, and writes raw rows,
+  seed-level confidence intervals, an HTML report and SVG charts for delay,
+  completion time, utilization, throughput, rejections and traffic.
 - **Dynamic membership.** A membership component (`MembershipRole`) with
   three implementations: static, SWIM for the peer-to-peer designs
   (probes, indirect probes, refutable suspicion, piggybacked updates,
@@ -64,18 +69,13 @@
      periodic full-state sync with an introducer would repair it
    - the sets of finished jobs and seen handoffs grow without bound
    - timeouts (1 s) are fixed and conservative next to a 20 ms network
-2. **An experiment runner and parameter sweeps.** This replaces legacy
-   `experiment.py --policy all`. It would run every design on the same
-   seeded workloads, sweep staleness, interval, sample size and radius, and
-   report delay, completion time, utilization, throughput, rejections and
-   traffic with charts.
-3. **Lower traffic.** `ForwardJob` lapping is about 70% of bytes and full
+2. **Lower traffic.** `ForwardJob` lapping is about 70% of bytes and full
    `NodeSpec`s in status records about 25% (see the experiments README).
-4. **Placement policies from the proposal.** Sia- and Beehive-style
+3. **Placement policies from the proposal.** Sia- and Beehive-style
    heterogeneity-aware placement, behind the `PlacementPolicy` interface.
-5. **Cloud deployment and real GPU work** for the proposal's
+4. **Cloud deployment and real GPU work** for the proposal's
    real-deployment validation. Keep simulated execution as the test
    fixture.
-6. **Course deliverables.** The IEEE report with UML diagrams and
+5. **Course deliverables.** The IEEE report with UML diagrams and
    demonstration snapshots, the recorded presentation and slides, and the
    division of work.
