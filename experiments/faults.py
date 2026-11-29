@@ -9,6 +9,7 @@ the repository root:
 
     python -m experiments.faults --design gossip --scenario experiments/scenarios/two-crashes-5s.json
     python -m experiments.faults --design sampling --scenario experiments/scenarios/loss-5pct.json
+    python -m experiments.faults --design gossip --membership swim --scenario experiments/scenarios/two-crashes-permanent.json
 
 Reports, as means per seed: jobs completed and lost (submitted to or owned
 by a crashed scheduler); scheduling delay (arrival to first start) and
@@ -117,6 +118,12 @@ def add_fault_arguments(parser: argparse.ArgumentParser) -> None:
     """
     add_setup_arguments(parser)
     parser.add_argument("--strict", action="store_true", help="strict FIFO placement")
+    parser.add_argument(
+        "--membership",
+        choices=("static", "swim"),
+        default="static",
+        help="static membership with job heartbeats, or SWIM",
+    )
     parser.add_argument(
         "--scenario", type=scenario_argument, required=True, help="scenario file of faults"
     )

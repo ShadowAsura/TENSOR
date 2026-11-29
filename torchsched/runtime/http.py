@@ -10,9 +10,16 @@ Run a node from a cluster config (see `torchsched.clusters.from_config`):
 
     python -m torchsched.runtime.http --cluster deploy/cluster.json --design centralized --node coordinator
 
-The config's `"addresses"` maps every node id to its base URL. `--design`
-overrides the config's `"design"`, so one file can hold every design's
-section.
+The config's `"addresses"` maps node ids to base URLs. With static
+membership it must list every node. With dynamic membership a node needs
+only its own address (which membership advertises) and those of its
+introducers; it learns the rest from membership. `--design` overrides the
+config's `"design"`, so one file can hold every design's section.
+
+A node leaves gracefully on `POST /leave`, or when the process is asked
+to stop (SIGTERM, as from `docker compose stop`): it handles `Leave`,
+keeps running for `--leave-grace` seconds so others hear about it and its
+jobs are handed off, then stops handling events.
 """
 
 from __future__ import annotations
@@ -32,8 +39,9 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 
-from torchsched.clusters import from_config
+from torchsched.clusters import from_config, with_membership
 from torchsched.codec import decode, encode, from_data, to_data
+from torchsched.membership.static import StaticMembership
 from torchsched.node import Node
 from torchsched.runtime.sim import Observation
 from torchsched.scenarios import MessageLoss, is_dropped, loss_from_data, loss_to_data
@@ -51,6 +59,7 @@ from torchsched.types.events import (
     Event,
     ExecutionFinished,
     JobSubmitted,
+    Leave,
     Received,
     TimerFired,
 )
@@ -66,9 +75,10 @@ class HttpRuntime:
     """
     Drives one node with real time, real timers, and HTTP messages.
 
-    `addresses` maps node ids to base URLs. A message to an unknown node, or
-    one whose POST fails, is dropped and counted in `send_failures`, like a
-    message lost on the network. `execution_scale` multiplies every job's
+    `addresses` maps node ids to base URLs; nodes missing there are looked
+    up in membership (`Node.address_of`). A message to a node with no
+    known address, or one whose POST fails, is dropped and counted in
+    `send_failures`, like a message lost on the network. `execution_scale` multiplies every job's
     runtime, so demos can run simulated jobs faster than real time.
 
     With `fault_injection`, `inject` installs message losses (as in the
@@ -86,9 +96,14 @@ class HttpRuntime:
         client: httpx.AsyncClient | None = None,
         timeout: float = 5.0,
         fault_injection: bool = False,
+        leave_grace: float = 2.0,
     ):
         if execution_scale <= 0:
             raise ValueError("execution_scale must be positive")
+        if leave_grace < 0:
+            raise ValueError("leave_grace must be nonnegative")
+        self.leave_grace = leave_grace
+        self.left = False  # left the cluster: no longer handles events
         self.node = node
         self.addresses = {node_id: url.rstrip("/") for node_id, url in addresses.items()}
         self.execution_scale = execution_scale
@@ -145,6 +160,21 @@ class HttpRuntime:
         self._consumer = asyncio.create_task(self._consume())
         self.deliver(Boot())
 
+    async def leave(self) -> None:
+        """
+        Leave the cluster gracefully: deliver `Leave`, keep running for
+        `leave_grace` seconds, then stop handling events. Does nothing if
+        the node already left.
+        """
+        if self.left or not self.started:
+            return
+        self.deliver(Leave())
+        await asyncio.sleep(self.leave_grace)
+        self.left = True
+        for handle in self._timers.values():
+            handle.cancel()
+        self._timers.clear()
+
     async def close(self) -> None:
         for handle in self._timers.values():
             handle.cancel()
@@ -168,6 +198,8 @@ class HttpRuntime:
         assert self._queue is not None
         while True:
             event = await self._queue.get()
+            if self.left:
+                continue
             try:
                 actions = self.node.handle(event, self.now())
             except Exception:  # keep serving; one bad event must not stop the node
@@ -215,7 +247,7 @@ class HttpRuntime:
 
     async def _send(self, to: NodeId, msg: Message) -> None:
         kind = type(msg).__name__
-        url = self.addresses.get(to)
+        url = self.addresses.get(to) or self.node.address_of(to)
         if url is None:
             self.send_failures[kind] += 1
             log.warning("node %s: no address for %s; dropped %s", self.node_id, to, kind)
@@ -269,6 +301,11 @@ class HttpRuntime:
             "send_failures": dict(self.send_failures),
             "dropped": dict(self.dropped),
             "observations": len(self.observations),
+            "left": self.left,
+            "members": {
+                node_id: to_data(member)
+                for node_id, member in sorted(self.node.membership.view().items())
+            },
         }
 
 
@@ -283,6 +320,9 @@ def create_app(runtime: HttpRuntime) -> FastAPI:
         try:
             yield
         finally:
+            # Asked to stop: leave gracefully first. Incoming messages are
+            # no longer accepted by then, but outgoing ones still go out.
+            await runtime.leave()
             await runtime.close()
 
     app = FastAPI(title=f"TORCH node {runtime.node_id}", lifespan=lifespan)
@@ -298,6 +338,8 @@ def create_app(runtime: HttpRuntime) -> FastAPI:
     @app.post("/messages", status_code=202)
     async def receive(request: Request) -> Response:
         require_started()
+        if runtime.left:
+            raise HTTPException(410, f"{runtime.node_id} left the cluster")
         sender = request.headers.get(SENDER_HEADER)
         if not sender:
             raise HTTPException(400, f"missing {SENDER_HEADER} header")
@@ -315,6 +357,8 @@ def create_app(runtime: HttpRuntime) -> FastAPI:
         Submit a job, given as the fields of `torchsched.types.models.Job`.
         """
         require_started()
+        if runtime.left:
+            raise HTTPException(410, f"{runtime.node_id} left the cluster")
         if runtime.node.scheduler is None:
             raise HTTPException(409, f"{runtime.node_id} does not schedule jobs")
         try:
@@ -323,6 +367,17 @@ def create_app(runtime: HttpRuntime) -> FastAPI:
             raise HTTPException(422, f"invalid job: {error}") from None
         runtime.deliver(JobSubmitted(job))
         return {"job_id": job.job_id, "node_id": runtime.node_id}
+
+    @app.post("/leave", status_code=202)
+    async def leave() -> dict:
+        """
+        Leave the cluster gracefully. The node stops handling events
+        `leave_grace` seconds later; the process keeps serving reads.
+        """
+        require_started()
+        if not runtime.left:
+            asyncio.create_task(runtime.leave())
+        return {"node_id": runtime.node_id, "leave_grace": runtime.leave_grace}
 
     @app.get("/jobs")
     async def jobs() -> dict:
@@ -397,15 +452,27 @@ def create_app(runtime: HttpRuntime) -> FastAPI:
 def load_runtime(config: Mapping[str, Any], node_id: NodeId, **options) -> HttpRuntime:
     """
     Build `node_id`'s runtime from a cluster config with an `"addresses"` map.
+
+    `node_id` may be a worker or one of the config's joiners.
     """
-    nodes = {node.node_id: node for node in from_config(config)}
+    joiners = {str(entry["id"]) for entry in config.get("joiners", [])}
+    built = from_config(config, include_joiners=node_id in joiners)
+    nodes = {node.node_id: node for node in built}
     if node_id not in nodes:
         raise ValueError(f"node {node_id!r} is not in the cluster ({sorted(nodes)})")
     addresses = config.get("addresses", {})
-    missing = set(nodes) - set(addresses)
+    node = nodes[node_id]
+    if isinstance(node.membership, StaticMembership):
+        needed = set(nodes)
+    else:
+        # The rest are learned from membership.
+        membership = node.membership
+        needed = {node_id, *getattr(membership, "introducers", ())}
+        if (coordinator := getattr(membership, "coordinator", None)) is not None:
+            needed.add(coordinator)
+    missing = needed - set(addresses)
     if missing:
         raise ValueError(f"no address for {sorted(missing)}")
-    node = nodes[node_id]
     if node.rebuild is not None:
         # A restarted process must outrank its earlier self, without
         # storing anything: boot time in milliseconds always grows (with
@@ -421,6 +488,11 @@ def main() -> None:
     parser.add_argument("--cluster", required=True, help="cluster config JSON file")
     parser.add_argument("--node", required=True, help="this process's node id")
     parser.add_argument("--design", help="override the config's design")
+    parser.add_argument(
+        "--membership",
+        choices=("static", "swim", "registry"),
+        help="override the design's membership (swim and registry are dynamic)",
+    )
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument(
@@ -428,6 +500,12 @@ def main() -> None:
         type=float,
         default=1.0,
         help="multiply job runtimes by this (for example 0.1 for faster demos)",
+    )
+    parser.add_argument(
+        "--leave-grace",
+        type=float,
+        default=2.0,
+        help="seconds a leaving node keeps running so its departure spreads",
     )
     parser.add_argument(
         "--allow-fault-injection",
@@ -439,11 +517,14 @@ def main() -> None:
     config = json.loads(Path(args.cluster).read_text())
     if args.design:
         config["design"] = args.design
+    if args.membership:
+        config = with_membership(config, args.membership)
     runtime = load_runtime(
         config,
         args.node,
         execution_scale=args.execution_scale,
         fault_injection=args.allow_fault_injection,
+        leave_grace=args.leave_grace,
     )
     uvicorn.run(create_app(runtime), host=args.host, port=args.port, log_level="warning")
 

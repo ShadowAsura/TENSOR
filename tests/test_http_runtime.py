@@ -257,3 +257,88 @@ def test_observations_can_be_read_incrementally():
             assert types[0] == "JobAccepted" and "JobCompleted" in types
 
     asyncio.run(scenario())
+
+
+SWIM = {
+    "design": "gossip",
+    "seed": 1,
+    "workers": [
+        {"id": f"l40-{i}", "gpus": [{"gpu_type": "L40", "count": 2, "vram_gb": 48}]}
+        for i in range(1, 4)
+    ],
+    "joiners": [{"id": "a100-9", "gpus": [{"gpu_type": "A100", "count": 2, "vram_gb": 80}]}],
+    "gossip": {
+        "interval": 0.05,
+        "max_staleness": 1.0,
+        "retry_interval": 0.02,
+        "membership": {
+            "kind": "swim",
+            "introducers": ["l40-1"],
+            "period": 0.05,
+            "ping_timeout": 0.02,
+            "suspicion_timeout": 0.15,
+            "join_retry": 0.1,
+        },
+    },
+}
+
+
+def test_swim_joiner_is_reached_through_its_advertised_address_and_leave_spreads():
+    async def scenario():
+        config = {**SWIM, "addresses": {n: f"http://{n}" for n in ("l40-1", "l40-2", "l40-3", "a100-9")}}
+        transport = RoutingTransport()
+        client = httpx.AsyncClient(transport=transport, timeout=5)
+        runtimes = {}
+        for node in from_config(config, include_joiners=True):
+            # Workers know only the workers' addresses; the joiner's comes
+            # from membership.
+            known = {k: v for k, v in config["addresses"].items() if k != "a100-9" or node.node_id == "a100-9"}
+            runtimes[node.node_id] = HttpRuntime(
+                node, known, execution_scale=0.01, client=client, leave_grace=0.2
+            )
+        for node_id, runtime in runtimes.items():
+            transport.apps[node_id] = create_app(runtime)
+        try:
+            for node_id, runtime in runtimes.items():
+                if node_id != "a100-9":
+                    await runtime.start()
+            await asyncio.sleep(0.2)
+            await runtimes["a100-9"].start()
+            await asyncio.sleep(0.5)
+            for runtime in runtimes.values():
+                assert runtime.node.ctx.live() == set(runtimes)
+            # Only the joiner can run this job; it is submitted to a worker.
+            response = await client.post(
+                "http://l40-2/jobs", json=job("big", runtimes={"A100": 1.0})
+            )
+            assert response.status_code == 202
+            deadline = asyncio.get_running_loop().time() + 10
+            while True:
+                found = []
+                for node_id in runtimes:
+                    found += (await client.get(f"http://{node_id}/observations")).json()[
+                        "observations"
+                    ]
+                if any(o["type"] == "JobCompleted" for o in found):
+                    break
+                assert asyncio.get_running_loop().time() < deadline, "job never completed"
+                await asyncio.sleep(0.02)
+            started = [o for o in found if o["type"] == "JobStarted"]
+            assert started[0]["metric"]["worker"] == "a100-9"
+            assert runtimes["l40-2"].send_failures == {}
+
+            assert (await client.post("http://l40-3/leave")).status_code == 202
+            await asyncio.sleep(0.6)
+            assert runtimes["l40-3"].left
+            assert (await client.post("http://l40-3/jobs", json=job("x"))).status_code == 410
+            for node_id in ("l40-1", "l40-2", "a100-9"):
+                members = (await client.get(f"http://{node_id}/metrics")).json()["members"]
+                assert members["l40-3"]["state"] == "left"
+        finally:
+            for runtime in runtimes.values():
+                if runtime.started:
+                    runtime.left = True  # skip the graceful leave on close
+                    await runtime.close()
+            await client.aclose()
+
+    asyncio.run(scenario())

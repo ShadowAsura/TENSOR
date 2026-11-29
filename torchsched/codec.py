@@ -13,6 +13,7 @@ import json
 import types
 import typing
 from dataclasses import fields, is_dataclass
+from enum import Enum
 from functools import cache
 from typing import Any
 
@@ -57,6 +58,8 @@ def to_data(value: Any) -> Any:
     """
     A JSON-compatible form of a message, model, or plain value.
     """
+    if isinstance(value, Enum):
+        return to_data(value.value)
     if value is None or isinstance(value, _PRIMITIVES):
         return value
     if is_dataclass(value) and not isinstance(value, type):
@@ -94,6 +97,11 @@ def from_data(tp: Any, data: Any) -> Any:
         if len(options) != 1:
             raise TypeError(f"unsupported union {tp}")
         return from_data(options[0], data)
+    if isinstance(tp, type) and issubclass(tp, Enum):
+        try:
+            return tp(data)
+        except ValueError:
+            raise ValueError(f"{data!r} is not a valid {tp.__name__}") from None
     if tp is bool:
         if not isinstance(data, bool):
             raise TypeError(f"expected a boolean, got {data!r}")

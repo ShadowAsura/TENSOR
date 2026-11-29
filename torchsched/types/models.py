@@ -4,6 +4,7 @@ Plain data shared by every component and runtime.
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from types import MappingProxyType
 
 # arbitrary, but unique, identifiers. runtime-dependent
@@ -171,3 +172,56 @@ class Assignment:
     job_id: JobId
     node_id: NodeId
     group: GroupIndex
+
+
+class MemberState(StrEnum):
+    """
+    What membership believes about a node.
+
+    `suspect` nodes still count as members: they may only be slow. `dead`
+    nodes stopped answering, and `left` nodes announced their departure.
+    """
+
+    ALIVE = "alive"
+    SUSPECT = "suspect"
+    DEAD = "dead"
+    LEFT = "left"
+
+
+# At the same (boot, refute), a later state in this order overrides an earlier one.
+_STATE_RANK = {
+    MemberState.ALIVE: 0,
+    MemberState.SUSPECT: 1,
+    MemberState.DEAD: 2,
+    MemberState.LEFT: 3,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class Member:
+    """
+    One node's membership record.
+
+    Records about the same node are ordered by `key()`. `boot` is the
+    node's incarnation (it increases on every restart, as in `Status`), so
+    a restarted node overrides anything said about its earlier life.
+    `refute` increases when the node hears itself suspected or declared
+    dead while it is in fact alive. At the same `(boot, refute)`, the
+    stronger state wins (`left` > `dead` > `suspect` > `alive`).
+
+    `address` is how runtimes reach the node (for example, a base URL), or
+    None when the runtime knows it already.
+    """
+
+    node_id: NodeId
+    boot: int
+    refute: int = 0
+    state: MemberState = MemberState.ALIVE
+    address: str | None = None
+
+    def key(self) -> tuple[int, int, int]:
+        return (self.boot, self.refute, _STATE_RANK[self.state])
+
+    @property
+    def live(self) -> bool:
+        return self.state in (MemberState.ALIVE, MemberState.SUSPECT)

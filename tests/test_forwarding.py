@@ -37,14 +37,14 @@ def test_ring_forwarding_follows_the_ring_and_ends_laps():
     ring = RingForwarding(RING)
     everyone = frozenset(RING)
     job = Job("j", 1, 1, {"A100": 1.0})
-    assert ring.next_hop(job, ["a"], everyone - {"a"}) == "b"
-    assert ring.next_hop(job, ["b", "c"], everyone - {"c"}) == "a"
+    assert ring.next_hop(job, ["a"], everyone - {"a"}, everyone) == "b"
+    assert ring.next_hop(job, ["b", "c"], everyone - {"c"}, everyone) == "a"
     # The next node already tried the job on this lap.
-    assert ring.next_hop(job, ["a", "b", "c"], everyone - {"c"}) is None
+    assert ring.next_hop(job, ["a", "b", "c"], everyone - {"c"}, everyone) is None
     # The next node is not a neighbor.
-    assert ring.next_hop(job, ["a"], frozenset({"c"})) is None
+    assert ring.next_hop(job, ["a"], frozenset({"c"}), everyone) is None
     # A node outside the ring has no successor.
-    assert ring.next_hop(job, ["zz"], everyone) is None
+    assert ring.next_hop(job, ["zz"], everyone, everyone) is None
     with pytest.raises(ValueError):
         RingForwarding(["a", "a"])
 
