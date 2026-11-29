@@ -63,6 +63,21 @@ at once. Neighborhoods follow the live members:
 - Ring forwarding closes around dead nodes, so a node that stays down no
   longer blocks jobs that must pass it.
 
+Records of departed and dead nodes are forgotten after a while:
+
+- SWIM forgets a departed node once the rumors about it have died out:
+  twice `retransmit_mult * ceil(log2(n + 1))` periods, about 9 s for 6
+  nodes.
+- SWIM keeps a dead node for `dead_ttl` seconds (default 300, and never
+  less than the rumor lifetime). Until then it keeps probing it now and
+  then, which is how the two sides of a healed partition find each other.
+  **Set `dead_ttl` longer than any partition the cluster must survive.**
+  If both sides forget each other before the network heals, they stay two
+  (or more) separate clusters, each scheduling on its own nodes.
+- The registry forgets a departed worker at once and a dead one after
+  `dead_ttl` (the `centralized` section's `dead_ttl`). It needs no
+  rumor bound, since only the coordinator holds a view.
+
 Membership is a component (`MembershipRole`), and the neighborhood rule
 is a policy (`TopologyPolicy`), so another protocol, for example a
 consensus-based one, can be swapped in without touching the rest.

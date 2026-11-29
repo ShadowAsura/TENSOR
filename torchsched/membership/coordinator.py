@@ -45,6 +45,12 @@ class CoordinatorMembership:
     status reports, or a restarted coordinator, never leave a worker
     invisible for longer than `renew_every`.
 
+    The coordinator forgets a departed worker as soon as it has told the
+    scheduler, and a dead one after `dead_ttl` seconds. There is no gossip,
+    so the only stale news is a delayed `Alive`, and a worker it wrongly
+    registers again is marked dead when its lease runs out. A worker that
+    returns simply registers again.
+
     TODO: coordinator failover.
     """
 
@@ -59,16 +65,18 @@ class CoordinatorMembership:
         lease: float = 3.0,
         renew_every: float = 1.0,
         join_retry: float = 1.0,
+        dead_ttl: float = 300.0,
     ):
         if not 0 < renew_every < lease:
             raise ValueError("renew_every must be positive and shorter than lease")
-        if join_retry <= 0:
-            raise ValueError("join_retry must be positive")
+        if join_retry <= 0 or dead_ttl <= 0:
+            raise ValueError("join_retry and dead_ttl must be positive")
         self.ctx = ctx
         self.coordinator = coordinator
         self.lease = lease
         self.renew_every = renew_every
         self.join_retry = join_retry
+        self.dead_ttl = dead_ttl
         me = Member(ctx.node_id, boot=ctx.incarnation, address=ctx.address)
         self._members: dict[NodeId, Member] = {ctx.node_id: me}
         if not self.is_coordinator:
@@ -154,6 +162,11 @@ class CoordinatorMembership:
                 if member is None or not member.live:
                     return []
                 return self._change(replace(member, state=MemberState.DEAD))
+            case TimerFired(("forget", node_id)):
+                member = self._members.get(node_id)
+                if member is not None and member.state is MemberState.DEAD:
+                    del self._members[node_id]
+                    self._version += 1
         return []
 
     def _register(self, member: Member) -> list[Action]:
@@ -174,9 +187,19 @@ class CoordinatorMembership:
         return actions
 
     def _change(self, member: Member) -> list[Action]:
-        self._members[member.node_id] = member
+        node_id = member.node_id
+        self._members[node_id] = member
         self._version += 1
-        return [Send(self.ctx.node_id, MembershipChanged((member,)))]
+        actions: list[Action] = [Send(self.ctx.node_id, MembershipChanged((member,)))]
+        match member.state:
+            case MemberState.LEFT:
+                del self._members[node_id]
+                actions.append(CancelTimer(("forget", node_id)))
+            case MemberState.DEAD:
+                actions.append(SetTimer(("forget", node_id), self.dead_ttl))
+            case _:
+                actions.append(CancelTimer(("forget", node_id)))
+        return actions
 
     def _reply(self, to: NodeId) -> Send:
         return Send(to, JoinReply((self._members[self.ctx.node_id],)))

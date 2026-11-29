@@ -37,7 +37,8 @@
 - **Dynamic membership.** A membership component (`MembershipRole`) with
   three implementations: static, SWIM for the peer-to-peer designs
   (probes, indirect probes, refutable suspicion, piggybacked updates,
-  joins through introducers, graceful leave, partition healing), and a
+  joins through introducers, graceful leave, partition healing, and
+  forgetting departed nodes and, after `dead_ttl`, dead ones), and a
   lease-based registry at the centralized coordinator. Neighborhoods come
   from a `TopologyPolicy` over the live members (a hash-ordered ring with
   rendezvous-hashed shortcuts, or a full mesh), and ring forwarding
@@ -59,7 +60,8 @@
      this); coordinator failover
    - graceful leave hands off jobs running elsewhere, so they run again;
      a leaving node could drain instead
-   - SWIM keeps dead and departed records forever (tombstones)
+   - a SWIM partition that outlasts `dead_ttl` never merges again; a
+     periodic full-state sync with an introducer would repair it
    - the sets of finished jobs and seen handoffs grow without bound
    - timeouts (1 s) are fixed and conservative next to a 20 ms network
 2. **An experiment runner and parameter sweeps.** This replaces legacy

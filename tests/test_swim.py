@@ -11,7 +11,7 @@ from torchsched.placement.first_fit import FirstFit
 from torchsched.runtime.sim import Simulator
 from torchsched.scenarios import MessageLoss, Partition
 from torchsched.topology import StableRing
-from torchsched.types.actions import Send, SetTimer
+from torchsched.types.actions import CancelTimer, Send, SetTimer
 from torchsched.types.events import Boot, Leave, Received, TimerFired
 from torchsched.types.messages import (
     Ack,
@@ -168,11 +168,47 @@ def test_leave_marks_itself_left_and_tells_others():
     assert member.view()["a"].state is LEFT
 
 
+def test_dead_records_last_dead_ttl_and_departed_ones_only_the_rumor_lifetime():
+    member = swim(seeds=["b", "c", "d", "e"], dead_ttl=20.0)
+    member.handle(Boot(), 0.0)
+    actions = member.handle(Received("b", Ping("b:1:1", (Member("c", 0, state=DEAD),))), 1.0)
+    assert SetTimer(("forget", "c"), 20.0) in actions
+    actions = member.handle(Received("b", Ping("b:1:2", (Member("d", 0, state=LEFT),))), 1.1)
+    lifetime = member.rumor_lifetime()
+    assert lifetime < 20.0 and SetTimer(("forget", "d"), lifetime) in actions
+    live, version = member.live(), member.view_version()
+    for node in ("c", "d"):
+        actions = member.handle(TimerFired(("forget", node)), 30.0)
+        assert not changes(actions)
+    assert set(member.view()) == {"a", "b", "e"}
+    assert member.live() == live and member.view_version() > version
+    # Forgotten records are no longer gossiped or probed.
+    for tick in range(1, 20):
+        tick_actions = member.handle(TimerFired(("tick",)), 30.0 + tick * 0.5)
+        for ping in sends(tick_actions, (Ping, PingReq)):
+            assert ping.to in {"b", "e"}
+            assert not {m.node_id for m in ping.msg.updates} & {"c", "d"}
+
+
+def test_a_refuted_death_is_not_forgotten():
+    member = swim(seeds=["b", "c"], dead_ttl=20.0)
+    member.handle(Boot(), 0.0)
+    member.handle(Received("b", Ping("b:1:1", (Member("c", 0, state=DEAD),))), 1.0)
+    actions = member.handle(Received("c", Ping("c:1:1", (Member("c", 0, refute=1),))), 2.0)
+    assert CancelTimer(("forget", "c")) in actions
+    member.handle(TimerFired(("forget", "c")), 21.0)  # a stale timer
+    assert member.view()["c"] == Member("c", 0, refute=1)
+
+
 def test_rejects_bad_parameters():
     with pytest.raises(ValueError):
         swim(period=0.5, ping_timeout=0.5)
     with pytest.raises(ValueError):
         swim(dead_probe_every=0)
+    # A record must outlive the rumors about it: 2 * 3 * ceil(log2(7)) * 0.5 s.
+    with pytest.raises(ValueError, match="dead_ttl"):
+        swim(seeds=IDS, dead_ttl=8.9)
+    assert swim(seeds=IDS, dead_ttl=9.0).rumor_lifetime() == 9.0
 
 
 # ==================================================
@@ -278,3 +314,30 @@ def test_a_node_added_later_joins_and_a_leaving_node_is_marked_left():
         assert node.ctx.live() == set(IDS) - {"n4"} | {"late"}
         assert node.membership.view()["n4"].state is LEFT
     assert "n4" in sim._down
+
+
+def test_a_forgotten_node_that_restarts_joins_again():
+    sim = Simulator(cluster(dead_ttl=10.0), latency=0.02)
+    sim.crash("n3", at=1.0, restart_at=30.0)
+    sim.run(until=25.0)
+    for node_id, view in views(sim).items():
+        assert "n3" not in view, node_id
+    sim.run(until=36.0)
+    assert everyone_sees(sim, "n3", ALIVE)
+    for node in sim.nodes.values():
+        assert node.ctx.live() == set(IDS)
+
+
+def test_a_partition_longer_than_dead_ttl_leaves_two_clusters():
+    # The documented hazard: both sides forget each other before the
+    # network heals, so nothing brings them back together.
+    sim = Simulator(
+        cluster(dead_ttl=10.0),
+        latency=0.02,
+        partitions=[Partition(frozenset({"n0", "n1"}), at=1.0, heal_at=30.0)],
+    )
+    sim.run(until=60.0)
+    for node_id, node in sim.nodes.items():
+        side = {"n0", "n1"} if node_id in ("n0", "n1") else set(IDS) - {"n0", "n1"}
+        assert node.ctx.live() == side
+        assert set(node.membership.view()) == side

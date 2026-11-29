@@ -74,7 +74,19 @@ class SwimMembership:
     it, at once to `indirect_probes` members and then on every message
     until the runtime stops it.
 
-    TODO: forget dead and departed records after a while (tombstones).
+    Forgetting: a dead or departed record is kept only to override stale
+    rumors that the node is alive. Every node rebroadcasts a record for
+    `retransmit_mult * ceil(log2(n + 1))` periods after it learns it, and
+    the last node learns it about that long after the first, so a rumor
+    dies out within twice that (`rumor_lifetime`). A departed node is gone
+    for good, so its record is forgotten after `rumor_lifetime`. A dead one
+    may only be cut off, so its record, and the pings that heal a
+    partition, last `dead_ttl` seconds (at least `rumor_lifetime`).
+
+    Set `dead_ttl` longer than any partition the cluster should recover
+    from. Once both sides of a partition have forgotten each other, nothing
+    brings them back together: the cluster stays split into two (or more)
+    independent clusters after the network heals.
     """
 
     name: ClassVar[str] = "membership"
@@ -97,6 +109,7 @@ class SwimMembership:
         retransmit_mult: int = 3,
         join_retry: float = 1.0,
         dead_probe_every: int = 5,
+        dead_ttl: float = 300.0,
     ):
         if not 0 < ping_timeout < period:
             raise ValueError("ping_timeout must be positive and shorter than period")
@@ -117,6 +130,7 @@ class SwimMembership:
         self.retransmit_mult = retransmit_mult
         self.join_retry = join_retry
         self.dead_probe_every = dead_probe_every
+        self.dead_ttl = dead_ttl
 
         me = Member(ctx.node_id, boot=ctx.incarnation, address=ctx.address)
         self._members: dict[NodeId, Member] = {ctx.node_id: me}
@@ -139,6 +153,13 @@ class SwimMembership:
         )  # node -> key when suspected
         self._rng = ctx.rng("swim")
         self._next_seq = 0
+        # node -> key of the dead or departed record due to be forgotten
+        self._forget: dict[NodeId, tuple[int, int, int]] = {}
+        if dead_ttl < self.rumor_lifetime():
+            raise ValueError(
+                f"dead_ttl ({dead_ttl}s) must be at least the time a rumor"
+                f" lives ({self.rumor_lifetime()}s)"
+            )
 
     # ==================================================
     # MembershipRole
@@ -161,6 +182,14 @@ class SwimMembership:
                 self.topology.neighbors(self.ctx.node_id, live),
             )
         return self._neighbors_cache[1]
+
+    def rumor_lifetime(self) -> float:
+        """
+        How long, at most, a record keeps spreading at the current size:
+        each node rebroadcasts it for `retransmit_mult * ceil(log2(n + 1))`
+        periods, and the last node learns it about that long after the first.
+        """
+        return 2 * self._retransmits() * self.period
 
     # ==================================================
     # Events
@@ -193,6 +222,9 @@ class SwimMembership:
                 return self._suspicion_expired(node_id)
             case TimerFired(("join",)):
                 return self._join() if not self._joined else []
+            case TimerFired(("forget", node_id)):
+                self._forget_record(node_id)
+                return []
             case Received(sender, Ping(seq, updates)):
                 self._merge(updates)
                 return [self._send(sender, Ack(seq, self.ctx.node_id))]
@@ -369,12 +401,36 @@ class SwimMembership:
         elif node_id in self._suspected:
             del self._suspected[node_id]
             self._timers.append(CancelTimer(("suspect", node_id)))
+        if member.live or node_id == self.ctx.node_id:
+            if self._forget.pop(node_id, None) is not None:
+                self._timers.append(CancelTimer(("forget", node_id)))
+        else:
+            self._forget[node_id] = member.key()
+            # The cluster may have grown since dead_ttl was checked.
+            ttl = self.rumor_lifetime()
+            if member.state is MemberState.DEAD:
+                ttl = max(ttl, self.dead_ttl)
+            self._timers.append(SetTimer(("forget", node_id), ttl))
+
+    def _forget_record(self, node_id: NodeId) -> None:
+        """
+        Drop a dead or departed record that has outlived its rumors. Live
+        membership is unchanged, so the scheduler is not told.
+        """
+        key = self._forget.pop(node_id, None)
+        member = self._members.get(node_id)
+        if key is None or member is None or member.key() != key:
+            return
+        del self._members[node_id]
+        self._broadcasts.pop(node_id, None)
+        self._version += 1
+
+    def _retransmits(self) -> int:
+        count = sum(1 for member in self._members.values() if member.live)
+        return self.retransmit_mult * max(1, math.ceil(math.log2(count + 1)))
 
     def _enqueue(self, node_id: NodeId) -> None:
-        count = sum(1 for member in self._members.values() if member.live)
-        self._broadcasts[node_id] = self.retransmit_mult * max(
-            1, math.ceil(math.log2(count + 1))
-        )
+        self._broadcasts[node_id] = self._retransmits()
 
     def _send(self, to: NodeId, msg: Ping | PingReq | Ack) -> Send:
         return Send(to, replace(msg, updates=self._piggyback(to)))

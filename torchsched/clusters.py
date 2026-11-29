@@ -43,6 +43,7 @@ def centralized(
     membership: str = "static",
     member_lease: float = 3.0,
     renew_every: float = 1.0,
+    member_dead_ttl: float = 300.0,
     addresses: Mapping[NodeId, str] | None = None,
 ) -> list[Node]:
     """
@@ -55,7 +56,8 @@ def centralized(
     crashes. `membership="registry"` uses `CoordinatorMembership`: workers
     register with the coordinator and renew a `member_lease` every
     `renew_every` seconds, which replaces job heartbeats, and new workers
-    can join (see `centralized_worker`).
+    can join (see `centralized_worker`). The coordinator forgets a dead
+    worker after `member_dead_ttl` seconds.
     """
     if any(spec.node_id == coordinator for spec in workers):
         raise ValueError(f"worker id {coordinator!r} collides with the coordinator")
@@ -68,7 +70,11 @@ def centralized(
     def member(ctx: NodeContext) -> MembershipRole:
         if registry:
             return CoordinatorMembership(
-                ctx, coordinator=coordinator, lease=member_lease, renew_every=renew_every
+                ctx,
+                coordinator=coordinator,
+                lease=member_lease,
+                renew_every=renew_every,
+                dead_ttl=member_dead_ttl,
             )
         return StaticMembership(members=everyone)
 
@@ -395,7 +401,8 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
       "centralized": {                        # optional
         "coordinator": "coordinator",
         "membership": "static" | "registry",  # optional, default "static"
-        "lease": 3.0, "renew_every": 1.0      # optional, registry only
+        "lease": 3.0, "renew_every": 1.0,     # optional, registry only
+        "dead_ttl": 300.0                     # optional, registry only
       },
       "gossip": {
         "interval": 0.5, "max_staleness": 3.0, "retry_interval": 0.25,
@@ -455,6 +462,7 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
             membership=membership_kind,
             member_lease=float(options.get("lease", 3.0)),
             renew_every=float(options.get("renew_every", 1.0)),
+            member_dead_ttl=float(options.get("dead_ttl", 300.0)),
             addresses=addresses,
         )
     if design in ("gossip", "periodic", "sampling"):
@@ -535,6 +543,7 @@ SWIM_OPTIONS = {
     "retransmit_mult": int,
     "join_retry": float,
     "dead_probe_every": int,
+    "dead_ttl": float,
 }
 
 

@@ -142,3 +142,27 @@ def test_config_selects_the_registry():
     assert all(isinstance(n.membership, CoordinatorMembership) for n in nodes)
     with pytest.raises(ValueError, match="joiners"):
         clusters.from_config({**config, "centralized": {}}, include_joiners=True)
+
+
+def test_coordinator_forgets_departed_workers_at_once_and_dead_ones_later():
+    ctx = NodeContext(NodeSpec("coord"), incarnation=1, seed=0)
+    coord = CoordinatorMembership(ctx, coordinator="coord", dead_ttl=60.0)
+    coord.handle(Boot(), 0.0)
+    for worker in ("a", "b"):
+        coord.handle(Received(worker, Join(Member(worker, 1))), 0.1)
+    # A departure still reaches the scheduler, but leaves no record.
+    actions = coord.handle(Received("a", Alive(Member("a", 1, state=MemberState.LEFT))), 1.0)
+    [changed] = sent(actions, MembershipChanged)
+    assert changed.msg.changes[0].state is MemberState.LEFT
+    assert "a" not in coord.view()
+    # A death is kept for dead_ttl, then forgotten.
+    actions = coord.handle(TimerFired(("lease", "b")), 3.1)
+    assert SetTimer(("forget", "b"), 60.0) in actions
+    coord.handle(TimerFired(("forget", "b")), 63.1)
+    assert set(coord.view()) == {"coord"}
+    # A forgotten worker that returns registers again.
+    actions = coord.handle(Received("b", Alive(Member("b", 1))), 70.0)
+    assert sent(actions, JoinReply) and coord.live() == {"coord", "b"}
+    # A forget timer for a record that came back is ignored.
+    coord.handle(TimerFired(("forget", "b")), 71.0)
+    assert "b" in coord.view()
