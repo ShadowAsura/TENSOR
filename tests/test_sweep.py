@@ -53,6 +53,38 @@ def test_sweep_expansion_is_one_factor_at_a_time_and_design_specific():
     assert ("sampling", "radius", 2) in varied
 
 
+def test_dynamic_membership_is_swim_for_peers_and_the_registry_for_centralized():
+    cases = expand_cases(
+        tiny_setup(),
+        designs=["centralized", "gossip"],
+        placements=["backfill"],
+        sweeps={"radius": [2]},
+        memberships=["static", "dynamic"],
+    )
+    assert [(c.design, c.membership, c.sweep) for c in cases] == [
+        ("centralized", "static", "baseline"),
+        ("centralized", "registry", "baseline"),
+        ("gossip", "static", "baseline"),
+        ("gossip", "static", "radius"),
+        ("gossip", "swim", "baseline"),
+        ("gossip", "swim", "radius"),
+    ]
+    with pytest.raises(ValueError, match="unknown membership"):
+        expand_cases(tiny_setup(), memberships=["raft"])
+
+
+@pytest.mark.parametrize("design", DESIGNS)
+def test_dynamic_membership_runs_complete_without_job_heartbeats(design):
+    [case] = expand_cases(
+        tiny_setup(), designs=[design], placements=["backfill"], memberships=["dynamic"]
+    )
+    row = simulate(case, 1)
+    assert row["completed"] == tiny_setup().jobs
+    assert row["membership"] == ("registry" if design == "centralized" else "swim")
+    assert row["message_counts"].get("Heartbeat", 0) == 0
+    assert row["message_counts"].get("Alive" if design == "centralized" else "Ping", 0) > 0
+
+
 def test_sweep_parser_normalizes_names_and_integer_parameters():
     assert parse_sweep("max-staleness=1,3.5") == ("max_staleness", [1.0, 3.5])
     assert parse_sweep("sample-size=2,3") == ("sample_size", [2, 3])
@@ -173,6 +205,7 @@ def test_write_outputs_creates_machine_readable_results_and_report(tmp_path):
         designs=["centralized", "periodic"],
         placements=["backfill"],
         sweeps={"interval": [1.0]},
+        memberships=["static", "dynamic"],
     )
     rows = run_cases(cases, first_seed=0, seed_count=2, processes=1)
     summaries = summarize(rows)
@@ -188,6 +221,9 @@ def test_write_outputs_creates_machine_readable_results_and_report(tmp_path):
     assert "Baseline comparison" in html
     assert "<th>Parameter</th><th>Value</th>" in html
     assert "<td>interval</td><td>1.000</td>" in html
+    assert "<th>Membership</th>" in html and "<td>swim</td>" in html
+    assert "<td>registry</td>" in html
+    assert "membership" in (tmp_path / "summary.csv").read_text().splitlines()[0]
     assert (tmp_path / "charts" / "baseline_delay.svg").exists()
     assert (tmp_path / "charts" / "baseline_traffic_composition.svg").exists()
     assert (tmp_path / "charts" / "sweep_interval_backfill_delay.svg").exists()
