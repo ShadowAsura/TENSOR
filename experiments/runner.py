@@ -23,6 +23,20 @@ from torchsched.workloads import PROFILES, poisson_workload
 DESIGNS = ("centralized", "global-gossip", "gossip", "periodic", "sampling")
 PLACEMENTS = ("strict", "backfill")
 PEER_DESIGNS = ("global-gossip", "gossip", "periodic", "sampling")
+# "dynamic" is SWIM for peer-to-peer designs and the registry for centralized.
+MEMBERSHIPS = ("static", "dynamic")
+
+
+def membership_for(design: str, membership: str) -> str:
+    """
+    The concrete membership a design runs for `static` or `dynamic`.
+    """
+    if membership not in MEMBERSHIPS:
+        raise ValueError(f"unknown membership {membership!r}")
+    if membership == "static":
+        return "static"
+    return "registry" if design == "centralized" else "swim"
+
 
 # CLI spellings are hyphenated; these are the corresponding Setup fields.
 SWEEP_PARAMETERS = {
@@ -111,6 +125,7 @@ class Case:
 
     design: str
     placement: str
+    membership: str  # "static", "swim" or "registry"
     sweep: str  # "baseline" or the Setup field being varied
     value: float | int | None  # the varied value; None for baseline
     setup: Setup
@@ -133,26 +148,45 @@ def cluster(l40_nodes: int, a100_nodes: int) -> list[NodeSpec]:
 def build_nodes(case: Case, seed: int) -> list[Node]:
     """
     Build a case's nodes, using ring forwarding for peer-to-peer designs.
+
+    Static membership uses the legacy ring with shortcuts (or a full mesh)
+    over the configured order. SWIM uses a stable ring over the live
+    members (or a full mesh), with ring forwarding in the same hashed
+    order; every node starts knowing the cluster, as from a config file.
     """
     setup = case.setup
     specs = cluster(setup.l40_nodes, setup.a100_nodes)
     placement = FirstFit(backfill=case.placement == "backfill")
     if case.design == "centralized":
-        return clusters.centralized(specs, placement=placement, seed=seed)
+        return clusters.centralized(
+            specs, placement=placement, seed=seed, membership=case.membership
+        )
 
     ids = [spec.node_id for spec in specs]
-    neighborhoods = (
-        topology.full_mesh(ids)
-        if case.design == "global-gossip"
-        else topology.ring_with_shortcuts(ids, radius=setup.radius, seed=seed)
-    )
-    shared = {
-        "neighborhoods": neighborhoods,
+    shared: dict = {
         "placement": placement,
-        "forwarding": RingForwarding(ids),
         "retry_interval": setup.retry_interval,
         "seed": seed,
     }
+    if case.membership == "swim":
+        policy = (
+            topology.FullMesh()
+            if case.design == "global-gossip"
+            else topology.StableRing(radius=setup.radius, seed=seed)
+        )
+        shared["membership"] = clusters.swim(
+            topology=policy, introducers=ids[:1], seeds=ids
+        )
+        shared["forwarding"] = RingForwarding(seed=seed)
+    elif case.membership == "static":
+        shared["neighborhoods"] = (
+            topology.full_mesh(ids)
+            if case.design == "global-gossip"
+            else topology.ring_with_shortcuts(ids, radius=setup.radius, seed=seed)
+        )
+        shared["forwarding"] = RingForwarding(ids)
+    else:
+        raise ValueError(f"{case.design} cannot use {case.membership!r} membership")
     if case.design == "sampling":
         return clusters.sampling(specs, sample_size=setup.sample_size, **shared)
     if case.design in ("global-gossip", "gossip"):
@@ -239,6 +273,7 @@ def simulate(case: Case, seed: int) -> dict:
     row = {
         "design": case.design,
         "placement": case.placement,
+        "membership": case.membership,
         "sweep": case.sweep,
         "value": case.value,
         "seed": seed,
@@ -269,6 +304,7 @@ def expand_cases(
     designs: Iterable[str] = DESIGNS,
     placements: Iterable[str] = PLACEMENTS,
     sweeps: Mapping[str, Sequence[float | int]] | None = None,
+    memberships: Iterable[str] = ("static",),
 ) -> list[Case]:
     """
     Baseline cases plus one-factor-at-a-time variations.
@@ -276,10 +312,16 @@ def expand_cases(
     Every sweep value replaces only its own parameter while all others stay
     at the baseline. The shared baseline point is emitted once and reused by
     every sweep chart. Inapplicable parameters are skipped for a design.
+    Each design, placement and membership (`static` or `dynamic`) gets its
+    own baseline and sweeps.
     """
     setup.validate()
     cases: list[Case] = []
     sweeps = sweeps or {}
+    memberships = list(memberships)
+    for membership in memberships:
+        if membership not in MEMBERSHIPS:
+            raise ValueError(f"unknown membership {membership!r}")
     for parameter in sweeps:
         if parameter not in PARAMETER_APPLICABILITY:
             raise ValueError(f"unknown sweep parameter {parameter!r}")
@@ -289,16 +331,20 @@ def expand_cases(
         for placement in placements:
             if placement not in PLACEMENTS:
                 raise ValueError(f"unknown placement {placement!r}")
-            cases.append(Case(design, placement, "baseline", None, setup))
-            for parameter, values in sweeps.items():
-                if not parameter_applies(parameter, design):
-                    continue
-                for value in values:
-                    if value == getattr(setup, parameter):
+            for membership in memberships:
+                kind = membership_for(design, membership)
+                cases.append(Case(design, placement, kind, "baseline", None, setup))
+                for parameter, values in sweeps.items():
+                    if not parameter_applies(parameter, design):
                         continue
-                    varied = replace(setup, **{parameter: value})
-                    varied.validate()
-                    cases.append(Case(design, placement, parameter, value, varied))
+                    for value in values:
+                        if value == getattr(setup, parameter):
+                            continue
+                        varied = replace(setup, **{parameter: value})
+                        varied.validate()
+                        cases.append(
+                            Case(design, placement, kind, parameter, value, varied)
+                        )
     return cases
 
 
@@ -377,6 +423,7 @@ def summarize(rows: Sequence[dict]) -> list[dict]:
                 "case_index",
                 "design",
                 "placement",
+                "membership",
                 "sweep",
                 "value",
                 "jobs",

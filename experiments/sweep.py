@@ -1,9 +1,11 @@
 """
 Run every scheduling design on paired seeded workloads and sweep protocol parameters.
 
-The default run compares every design with strict FIFO and backfill placement on
-the same seeds. `--sweep` varies one parameter at a time while every other
-setting stays at its baseline; repeat it for several parameters:
+The default run compares every design with strict FIFO and backfill placement,
+on static and dynamic membership (SWIM for peer-to-peer designs, the registry
+for centralized), on the same seeds. `--sweep` varies one parameter at a time
+while every other setting stays at its baseline; repeat it for several
+parameters:
 
     python -m experiments.sweep --out results/baseline
     python -m experiments.sweep --out results/sweeps --seeds 100 \
@@ -35,6 +37,7 @@ from experiments.charts import (
 )
 from experiments.runner import (
     DESIGNS,
+    MEMBERSHIPS,
     PLACEMENTS,
     SWEEP_PARAMETERS,
     Setup,
@@ -59,6 +62,7 @@ ROW_FIELDS = (
     "case_index",
     "design",
     "placement",
+    "membership",
     "sweep",
     "value",
     "seed",
@@ -90,6 +94,7 @@ SUMMARY_FIELDS = (
     "case_index",
     "design",
     "placement",
+    "membership",
     "sweep",
     "value",
     "jobs",
@@ -171,6 +176,15 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default="both",
         help="placement queue discipline (default: both)",
     )
+    parser.add_argument(
+        "--membership",
+        choices=("static", "dynamic", "both"),
+        default="both",
+        help=(
+            "static membership, dynamic (SWIM for peer-to-peer designs, the"
+            " registry for centralized), or both (default: both)"
+        ),
+    )
     parser.add_argument("--seeds", type=int, default=30, help="number of seeds")
     parser.add_argument("--first-seed", type=int, default=0)
     parser.add_argument("--jobs", type=int, default=100, help="jobs per seed")
@@ -236,7 +250,11 @@ def write_csv(path: Path, rows: list[dict], fields: tuple[str, ...]) -> None:
 
 
 def display_label(summary: dict) -> str:
-    return f"{summary['design']} / {summary['placement']}"
+    return f"{summary['design']} / {summary['placement']} / {summary['membership']}"
+
+
+def series_label(summary: dict) -> str:
+    return f"{summary['design']} / {summary['membership']}"
 
 
 def metric_value(summary: dict, metric: str, scale: float) -> float:
@@ -306,7 +324,7 @@ def write_sweep_charts(
                         if summary["sweep"] == "baseline"
                         else float(summary["value"])
                     )
-                    grouped[summary["design"]].append(
+                    grouped[series_label(summary)].append(
                         (x, metric_value(summary, metric, scale))
                     )
                 series = [
@@ -355,6 +373,7 @@ def write_html_report(
     columns = (
         ("design", "Design"),
         ("placement", "Placement"),
+        ("membership", "Membership"),
         ("mean_delay", "Delay (s)"),
         ("mean_completion_time", "Completion (s)"),
         ("mean_makespan", "Makespan (s)"),
@@ -369,10 +388,10 @@ def write_html_report(
         table_columns = columns
         if include_sweep:
             table_columns = (
-                *columns[:2],
+                *columns[:3],
                 ("sweep", "Parameter"),
                 ("value", "Value"),
-                *columns[2:],
+                *columns[3:],
             )
         header = "".join(f"<th>{escape(label)}</th>" for _, label in table_columns)
         body = "".join(
@@ -411,7 +430,7 @@ def write_html_report(
 body {{ font-family: system-ui, sans-serif; margin: 2rem; color: #111827; }}
 table {{ border-collapse: collapse; margin: 1rem 0 2rem; font-size: 0.9rem; }}
 th, td {{ border: 1px solid #d1d5db; padding: 0.35rem 0.55rem; text-align: right; }}
-th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) {{ text-align: left; }}
+th:nth-child(-n+3), td:nth-child(-n+3) {{ text-align: left; }}
 figure {{ margin: 1.5rem 0; }} img {{ max-width: 820px; width: 100%; border: 1px solid #e5e7eb; }}
 figcaption {{ color: #6b7280; font-size: 0.85rem; margin-top: 0.25rem; }}
 </style></head><body>
@@ -448,14 +467,14 @@ def write_outputs(
 
 def print_baseline(summaries: list[dict]) -> None:
     print(
-        f"{'case':34s}{'delay':>8s}{'completion':>12s}{'utilization':>13s}"
+        f"{'case':44s}{'delay':>8s}{'completion':>12s}{'utilization':>13s}"
         f"{'rejected':>10s}{'messages':>10s}{'KB':>8s}"
     )
     for summary in summaries:
         if summary["sweep"] != "baseline":
             continue
         print(
-            f"{display_label(summary):34s}"
+            f"{display_label(summary):44s}"
             f"{summary['mean_delay']:8.3f}{summary['mean_completion_time']:12.3f}"
             f"{summary['mean_utilization']:12.1%}{summary['mean_rejected']:10.1f}"
             f"{summary['mean_messages']:10.0f}{summary['mean_traffic_bytes'] / 1000:8.0f}"
@@ -480,7 +499,8 @@ def main() -> None:
                     f"{parameter.replace('_', '-')} does not apply to any selected design"
                 )
         placements = PLACEMENTS if args.placement == "both" else (args.placement,)
-        cases = expand_cases(setup, args.designs, placements, sweeps)
+        memberships = MEMBERSHIPS if args.membership == "both" else (args.membership,)
+        cases = expand_cases(setup, args.designs, placements, sweeps, memberships)
     except ValueError as error:
         parser.error(str(error))
 
@@ -496,6 +516,7 @@ def main() -> None:
     config = {
         "designs": args.designs,
         "placements": list(placements),
+        "memberships": list(memberships),
         "seeds": args.seeds,
         "first_seed": args.first_seed,
         "processes": args.processes,

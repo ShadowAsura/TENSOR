@@ -16,7 +16,8 @@ python -m experiments.sweep --out results/sweeps --seeds 100 \
 ```
 
 The default compares centralized, global gossip, ring gossip, periodic and
-sampling with both strict FIFO and backfill placement. Every case uses the
+sampling with both strict FIFO and backfill placement, each on static and
+dynamic membership. Every case uses the
 same workload for a given seed: centralized jobs enter through the
 coordinator, while peer-to-peer jobs enter round-robin over the workers.
 `--designs`, `--placement`, `--jobs`, `--arrival-rate`, cluster sizes,
@@ -26,6 +27,16 @@ records; values much larger than the interval mostly measure the baseline.
 Independent runs
 use up to four worker processes by default; raise or lower that with
 `--processes`.
+
+`--membership static|dynamic|both` (default `both`) picks membership.
+Static is the legacy fixed ring with shortcuts (or a full mesh) with job
+heartbeats. Dynamic is SWIM for the peer-to-peer designs, over a stable
+ring (or a full mesh) with ring forwarding in the same hashed order, and
+the lease registry for centralized; neither sends job heartbeats. Every
+node starts knowing the cluster, so without faults the dynamic rows
+measure what membership traffic and the hashed ring layout cost. Each
+membership gets its own baseline and sweeps, and the sweep charts draw
+one line per design and membership.
 
 Each `--sweep` is one factor at a time: only that parameter changes while
 the rest stay at their baseline values. Parameters apply only where they
