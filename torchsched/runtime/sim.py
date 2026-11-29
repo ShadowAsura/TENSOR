@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import heapq
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from itertools import count
 from random import Random
@@ -28,11 +28,12 @@ from torchsched.types.events import (
     Event,
     ExecutionFinished,
     JobSubmitted,
+    Leave,
     Received,
     TimerFired,
 )
 from torchsched.types.metrics import JobCompleted, JobFailed, Metric
-from torchsched.types.models import GroupIndex, Job, NodeId
+from torchsched.types.models import GroupIndex, Job, NodeId, NodeSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +87,13 @@ class _Restart:
     pass
 
 
+@dataclass(frozen=True)
+class _Start:
+    """
+    A node added with `add_node` comes up for the first time.
+    """
+
+
 class Simulator:
     """
     Runs nodes in simulated time.
@@ -105,6 +113,9 @@ class Simulator:
     nothing, messages to it are dropped, and its timers and running jobs
     are gone. A restarted node is rebuilt (`Node.rebuild`) with empty
     state and the next incarnation.
+
+    `add_node` brings a new node up partway through a run, and `leave`
+    asks a node to leave gracefully and takes it down `grace` seconds later.
     """
 
     def __init__(
@@ -146,6 +157,31 @@ class Simulator:
         self._unfinished.add(job.job_id)
         self._schedule(at, node_id, JobSubmitted(job))
 
+    def add_node(self, node: Node, *, at: float) -> None:
+        """
+        Bring `node` up at `at`. Until then it is down: messages to it are lost.
+        """
+        if node.node_id in self.nodes:
+            raise ValueError(f"duplicate node {node.node_id!r}")
+        if at < self.now:
+            raise ValueError("cannot add a node in the past")
+        self.nodes[node.node_id] = node
+        self._down.add(node.node_id)
+        self._schedule(at, node.node_id, _Start())
+
+    def leave(self, node_id: NodeId, *, at: float, grace: float = 2.0) -> None:
+        """
+        Deliver `Leave` to `node_id` at `at`, and take it down at `at + grace`.
+        """
+        if node_id not in self.nodes:
+            raise ValueError(f"unknown node {node_id!r}")
+        if at < self.now:
+            raise ValueError("cannot leave in the past")
+        if grace < 0:
+            raise ValueError("grace must be nonnegative")
+        self._schedule(at, node_id, Leave())
+        self._schedule(at + grace, node_id, _Crash(None))
+
     def crash(self, node_id: NodeId, *, at: float, restart_at: float | None = None) -> None:
         """
         Crash `node_id` at time `at`, and restart it at `restart_at` if given.
@@ -162,16 +198,32 @@ class Simulator:
                 raise ValueError(f"node {node_id!r} cannot be rebuilt")
         self._schedule(at, node_id, _Crash(restart_at))
 
-    def apply(self, scenario: Scenario) -> None:
+    def apply(
+        self,
+        scenario: Scenario,
+        *,
+        build: Callable[[NodeSpec], Node] | None = None,
+        grace: float = 2.0,
+    ) -> None:
         """
-        Inject `scenario`'s faults: schedule its crashes and add its
-        partitions and losses. Resolve random crashes first
-        (`Scenario.resolve`).
+        Inject `scenario`'s faults: schedule its crashes, joins and leaves,
+        and add its partitions and losses. Resolve random crashes first
+        (`Scenario.resolve`). Joins need `build`, which makes a node from
+        its spec (for example `clusters.peer_node(...)`).
         """
         if scenario.random_crashes is not None:
             raise ValueError("resolve the scenario's random crashes first")
-        if unknown := scenario.nodes - set(self.nodes):
+        if clash := scenario.joined & set(self.nodes):
+            raise ValueError(f"joining nodes already exist: {sorted(clash)}")
+        if unknown := scenario.nodes - scenario.joined - set(self.nodes):
             raise ValueError(f"the scenario names unknown nodes: {sorted(unknown)}")
+        if scenario.joins and build is None:
+            raise ValueError("the scenario has joins, so pass build")
+        for join in scenario.joins:
+            assert build is not None
+            self.add_node(build(join.spec), at=join.at)
+        for leave in scenario.leaves:
+            self.leave(leave.node, at=leave.at, grace=grace)
         for crash in scenario.crashes:
             self.crash(crash.node, at=crash.at, restart_at=crash.restart_at)
         self.partitions += scenario.partitions
@@ -197,7 +249,7 @@ class Simulator:
                     continue  # cancelled or replaced
                 del self._timers[key]
             self.now = time
-            if isinstance(event, _Crash | _Restart):
+            if isinstance(event, _Crash | _Restart | _Start):
                 self._crash_or_restart(node_id, event)
                 continue
             if node_id in self._down:
@@ -211,8 +263,12 @@ class Simulator:
         self.result.end_time = self.now
         return self.result
 
-    def _crash_or_restart(self, node_id: NodeId, event: _Crash | _Restart) -> None:
+    def _crash_or_restart(self, node_id: NodeId, event: _Crash | _Restart | _Start) -> None:
         node = self.nodes[node_id]
+        if isinstance(event, _Start):
+            self._down.discard(node_id)
+            self._schedule(self.now, node_id, Boot())
+            return
         if isinstance(event, _Restart):
             assert node.rebuild is not None
             self.nodes[node_id] = node.rebuild(node.ctx.incarnation + 1)

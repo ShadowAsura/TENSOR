@@ -22,6 +22,18 @@ class Boot:
 
 
 @dataclass(frozen=True, slots=True)
+class Leave:
+    """
+    The node has been asked to leave the cluster gracefully.
+
+    Like Boot, every component receives it. Membership announces the
+    departure, the scheduler hands off the jobs it owns, and the worker
+    stops granting reservations. The runtime takes the node down after a
+    grace period.
+    """
+
+
+@dataclass(frozen=True, slots=True)
 class Received:
     sender: NodeId
     msg: Message
@@ -52,4 +64,4 @@ class ExecutionFinished:
     reason: str | None = None
 
 
-Event = Boot | Received | TimerFired | JobSubmitted | ExecutionFinished
+Event = Boot | Leave | Received | TimerFired | JobSubmitted | ExecutionFinished

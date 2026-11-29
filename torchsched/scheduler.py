@@ -11,9 +11,9 @@ from typing import ClassVar
 
 from torchsched.interfaces.policies import ForwardingPolicy, PlacementPolicy
 from torchsched.node import NodeContext
-from torchsched.retransmit import Key, Retransmitter
+from torchsched.retransmit import Key, Retransmitter, _Outstanding
 from torchsched.types.actions import Action, Observe, Send, SetTimer
-from torchsched.types.events import Event, JobSubmitted, Received, TimerFired
+from torchsched.types.events import Event, JobSubmitted, Leave, Received, TimerFired
 from torchsched.types.messages import (
     CapacityAvailable,
     FinishedAck,
@@ -23,6 +23,7 @@ from torchsched.types.messages import (
     JobFinished,
     LookupReply,
     LookupRequest,
+    MembershipChanged,
     ReserveReply,
     ReserveRequest,
     StartReply,
@@ -46,6 +47,7 @@ from torchsched.types.models import (
     GroupIndex,
     Job,
     JobId,
+    Member,
     NodeId,
     ReservationId,
     Status,
@@ -145,6 +147,19 @@ class Scheduler:
     a higher incarnation (it restarted), is presumed lost
     (`JobInterrupted`) and queued again. Like giving up on a request, this
     can be wrong for a slow worker, so a job may run more than once.
+    With `heartbeat_timeout=None` there is no heartbeat check, and
+    membership is the only judge.
+
+    Membership changes (`MembershipChanged`) act at once. When a node dies
+    or leaves, jobs running there are interrupted and requests to it are
+    abandoned, without waiting for timeouts. A node that restarted (a
+    higher `boot`) interrupts the jobs it held.
+
+    On `Leave`, the scheduler hands every job it owns to the next node
+    chosen by `forwarding`, and so does every job that reaches it later.
+    Jobs already running elsewhere are handed off too, so they may run
+    twice. Without a forwarding policy, its jobs are lost when the node
+    goes down.
     """
 
     name: ClassVar[str] = "scheduler"
@@ -159,6 +174,7 @@ class Scheduler:
             JobFinished,
             ForwardAck,
             Heartbeat,
+            MembershipChanged,
         }
     )
 
@@ -171,11 +187,11 @@ class Scheduler:
         retry_interval: float | None = None,
         request_timeout: float = 1.0,
         max_sends: int = 5,
-        heartbeat_timeout: float = 3.0,
+        heartbeat_timeout: float | None = 3.0,
     ):
         if retry_interval is not None and retry_interval <= 0:
             raise ValueError("retry_interval must be positive")
-        if heartbeat_timeout <= 0:
+        if heartbeat_timeout is not None and heartbeat_timeout <= 0:
             raise ValueError("heartbeat_timeout must be positive")
         self.ctx = ctx
         self.placement = placement
@@ -196,6 +212,7 @@ class Scheduler:
         self._lookup_id: str | None = None
         self._dirty = False  # something changed since the current round began
         self._retry_armed = False
+        self._leaving = False
         self._next_seq = 0
         self._next_id = 0
 
@@ -225,6 +242,10 @@ class Scheduler:
                 return self._retry()
             case TimerFired(("resend", *key)):
                 return self._resend(tuple(key))
+            case Received(_, MembershipChanged(changes)):
+                return self._membership_changed(changes)
+            case Leave():
+                return self._leave()
         return []
 
     # ==================================================
@@ -246,6 +267,8 @@ class Scheduler:
         return self._maybe_start_round()
 
     def _maybe_start_round(self) -> list[Action]:
+        if self._leaving:
+            return self._hand_off_pending()
         if self._round_active() or not self._dirty or not self._pending():
             return []
         self._dirty = False
@@ -373,13 +396,14 @@ class Scheduler:
             free[assignment.node_id][assignment.group] -= job.gpu_count
         assigned = {assignment.job_id for assignment in plan}
         neighbors = self.ctx.neighbors()
+        live = self.ctx.live()
 
         actions: list[Action] = []
         for tracked in pending:
             job = tracked.job
             if job.job_id in assigned or _has_room(job, candidates, free):
                 continue
-            hop = self.forwarding.next_hop(job, tracked.visited, neighbors)
+            hop = self.forwarding.next_hop(job, tracked.visited, neighbors, live)
             if hop is None:
                 continue  # lap over; wait for the retry timer
             # Keep the job until the hop acknowledges it, in case this is lost.
@@ -488,7 +512,7 @@ class Scheduler:
             tracked.job.gpu_count,
         )
         actions.append(Observe(started))
-        if not self._liveness_armed:
+        if self.heartbeat_timeout is not None and not self._liveness_armed:
             self._liveness_armed = True
             actions.append(SetTimer(("liveness",), self.heartbeat_timeout))
         return actions
@@ -536,6 +560,12 @@ class Scheduler:
         actions, abandoned = self._outbox.timed_out(key)
         if abandoned is None:
             return actions
+        return self._abandon(key, abandoned)
+
+    def _abandon(self, key: Key, abandoned: _Outstanding) -> list[Action]:
+        """
+        Stop waiting for an answer to a request and queue its job again.
+        """
         kind, ident = key
         tracked: _Job | None = None
         if kind == "reserve":
@@ -550,9 +580,9 @@ class Scheduler:
                 tracked = None
             # `held` stays: the job may be running, and its finish still counts.
         elif kind == "forward":
-            # TODO: route around dead nodes. The next lap picks the same ring
-            # successor, so a node that stays down blocks every job that must
-            # pass it. Membership (SWIM) should drop it and close the ring.
+            # With dynamic membership, the ring closes around a dead
+            # successor once membership notices; with static membership,
+            # the next lap tries the same node again.
             assert isinstance(abandoned.msg, ForwardJob)
             tracked = self._jobs.get(abandoned.msg.job.job_id)
             if tracked is not None and tracked.handoff_id != ident:
@@ -597,6 +627,7 @@ class Scheduler:
     def _check_liveness(self, now: float) -> list[Action]:
         actions: list[Action] = []
         next_check = None
+        assert self.heartbeat_timeout is not None
         for tracked, held in self._running():
             deadline = tracked.last_heard + self.heartbeat_timeout
             if deadline <= now:
@@ -619,6 +650,61 @@ class Scheduler:
         for tracked, held in self._running():
             if incarnations.get(held.worker, 0) > held.incarnation:
                 actions += self._interrupt(tracked, held, "worker restarted")
+        return actions
+
+    # ==================================================
+    # Membership
+    # ==================================================
+
+    def _membership_changed(self, changes: tuple[Member, ...]) -> list[Action]:
+        gone = {member.node_id: member.state.value for member in changes if not member.live}
+        boots = {member.node_id: member.boot for member in changes}
+        actions: list[Action] = []
+        for tracked, held in self._running():
+            if held.worker in gone:
+                actions += self._interrupt(tracked, held, f"member {gone[held.worker]}")
+            elif boots.get(held.worker, 0) > held.incarnation:
+                actions += self._interrupt(tracked, held, "worker restarted")
+        cancels, dropped = self._outbox.drop_to(set(gone))
+        actions += cancels
+        for key, entry in dropped:
+            actions += self._abandon(key, entry)
+        if any(isinstance(a, Observe) for a in actions):
+            actions += self._request_round()
+        return actions
+
+    def _leave(self) -> list[Action]:
+        """
+        Stop placing jobs, and hand every owned job to another scheduler.
+        """
+        self._leaving = True
+        actions: list[Action] = []
+        for tracked in self._jobs.values():
+            if tracked.phase is _Phase.FORWARDING:
+                continue  # already on its way to another scheduler
+            actions += self._stop_in_flight(tracked)
+            if tracked.phase is _Phase.RESERVING:
+                tracked.request_id = None
+            tracked.phase = _Phase.PENDING
+            tracked.reservation_id = None
+        return actions + self._hand_off_pending()
+
+    def _hand_off_pending(self) -> list[Action]:
+        actions: list[Action] = []
+        if self.forwarding is None:
+            return actions
+        neighbors, live = self.ctx.neighbors(), self.ctx.live()
+        for tracked in self._pending():
+            visited = (self.ctx.node_id,)
+            hop = self.forwarding.next_hop(tracked.job, visited, neighbors, live)
+            if hop is None or hop == self.ctx.node_id:
+                continue
+            tracked.phase = _Phase.FORWARDING
+            tracked.visited = visited
+            tracked.handoff_id = self._new_id("handoff")
+            forward = ForwardJob(tracked.job, visited, tracked.handoff_id)
+            actions += self._outbox.send(("forward", tracked.handoff_id), hop, forward)
+            actions.append(Observe(JobForwarded(tracked.job.job_id, hop)))
         return actions
 
     def _interrupt(self, tracked: _Job, held: _Held, reason: str) -> list[Action]:

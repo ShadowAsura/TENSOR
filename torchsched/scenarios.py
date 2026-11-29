@@ -13,7 +13,12 @@ A scenario is JSON; every section is optional:
       "losses": [
         {"probability": 0.05},
         {"end": 5, "kinds": ["StatusPush"]}
-      ]
+      ],
+      "joins": [
+        {"node": "a100-9", "at": 10,
+         "gpus": [{"gpu_type": "A100", "count": 2, "vram_gb": 80}]}
+      ],
+      "leaves": [{"node": "l40-1", "at": 15}]
     }
 
 Times are in workload seconds, the clock job arrivals use, so a scenario
@@ -29,6 +34,10 @@ Docker demo (which scales times by its execution scale).
   until `heal_at`, or for good. The cut-off nodes still reach each other. A
   node is in at most one partition at a time.
 * A loss drops matching network messages; see `MessageLoss`.
+* A join starts a new node with the given GPUs at `at`; it finds the
+  cluster through membership. Joins need dynamic membership.
+* A leave asks a node to leave gracefully at `at` (the `Leave` event); the
+  runtime takes it down a grace period later.
 """
 
 from __future__ import annotations
@@ -41,7 +50,7 @@ from pathlib import Path
 from random import Random
 from typing import Any
 
-from torchsched.types.models import NodeId
+from torchsched.types.models import GpuGroup, NodeId, NodeSpec
 
 
 def _floats(record: object, *names: str) -> None:
@@ -187,6 +196,40 @@ def is_dropped(
 
 
 @dataclass(frozen=True, slots=True)
+class NodeJoin:
+    """
+    A new node, `spec`, starts at `at` and joins the cluster.
+    """
+
+    spec: NodeSpec
+    at: float
+
+    def __post_init__(self) -> None:
+        _floats(self, "at")
+        if self.at < 0:
+            raise ValueError("join times must be nonnegative")
+
+    @property
+    def node(self) -> NodeId:
+        return self.spec.node_id
+
+
+@dataclass(frozen=True, slots=True)
+class NodeLeave:
+    """
+    `node` leaves the cluster gracefully at `at`.
+    """
+
+    node: NodeId
+    at: float
+
+    def __post_init__(self) -> None:
+        _floats(self, "at")
+        if self.at < 0:
+            raise ValueError("leave times must be nonnegative")
+
+
+@dataclass(frozen=True, slots=True)
 class Scenario:
     """
     Faults to inject. Crashes are in time order, and crashes of one node
@@ -198,6 +241,8 @@ class Scenario:
     random_crashes: RandomCrashes | None = None
     partitions: tuple[Partition, ...] = ()
     losses: tuple[MessageLoss, ...] = ()
+    joins: tuple[NodeJoin, ...] = ()
+    leaves: tuple[NodeLeave, ...] = ()
 
     def __post_init__(self) -> None:
         ordered = tuple(sorted(self.crashes, key=lambda c: c.at))
@@ -218,6 +263,18 @@ class Scenario:
                 if shared and first.active(second.at):
                     raise ValueError(f"{sorted(shared)} are in two partitions at {second.at}")
         object.__setattr__(self, "losses", tuple(self.losses))
+        object.__setattr__(self, "joins", tuple(sorted(self.joins, key=lambda j: j.at)))
+        object.__setattr__(self, "leaves", tuple(sorted(self.leaves, key=lambda l: l.at)))
+        joined = [join.node for join in self.joins]
+        if len(set(joined)) != len(joined):
+            raise ValueError("a node joins at most once")
+        left = [leave.node for leave in self.leaves]
+        if len(set(left)) != len(left):
+            raise ValueError("a node leaves at most once")
+        join_at = {join.node: join.at for join in self.joins}
+        for leave in self.leaves:
+            if leave.node in join_at and leave.at <= join_at[leave.node]:
+                raise ValueError(f"{leave.node!r} leaves before it joins")
 
     @property
     def crashed(self) -> set[NodeId]:
@@ -238,17 +295,26 @@ class Scenario:
         """
         Every node named anywhere in the scenario.
         """
-        named = self.crashed | self.partitioned
+        named = self.crashed | self.partitioned | self.joined
+        named |= {leave.node for leave in self.leaves}
         for loss in self.losses:
             named |= (loss.senders or frozenset()) | (loss.receivers or frozenset())
         return named
 
+    @property
+    def joined(self) -> set[NodeId]:
+        """
+        Nodes that join partway through, so are not in the initial cluster.
+        """
+        return {join.node for join in self.joins}
+
     def down_at_end(self) -> set[NodeId]:
         """
-        Nodes whose last crash has no restart.
+        Nodes whose last crash has no restart, and nodes that left.
         """
         last = {crash.node: crash for crash in self.crashes}
-        return {node for node, crash in last.items() if crash.restart_at is None}
+        down = {node for node, crash in last.items() if crash.restart_at is None}
+        return down | {leave.node for leave in self.leaves}
 
     def resolve(self, seed: int, nodes: Iterable[NodeId], horizon: float) -> Scenario:
         """
@@ -323,7 +389,12 @@ def scenario_from_data(data: Any) -> Scenario:
     """
     Parse a scenario from decoded JSON, rejecting unknown fields.
     """
-    data = _fields(data, "scenario", set(), {"crashes", "random_crashes", "partitions", "losses"})
+    data = _fields(
+        data,
+        "scenario",
+        set(),
+        {"crashes", "random_crashes", "partitions", "losses", "joins", "leaves"},
+    )
     crashes = []
     for entry in data.get("crashes", []):
         entry = _fields(entry, "crash", {"node", "at"}, {"restart_at"})
@@ -348,7 +419,23 @@ def scenario_from_data(data: Any) -> Scenario:
         assert nodes is not None
         partitions.append(Partition(nodes, float(entry["at"]), _time(entry.get("heal_at"))))
     losses = [loss_from_data(entry) for entry in data.get("losses", [])]
-    return Scenario(tuple(crashes), random_crashes, tuple(partitions), tuple(losses))
+    joins = []
+    for entry in data.get("joins", []):
+        entry = _fields(entry, "join", {"node", "at", "gpus"}, set())
+        gpus = [GpuGroup(str(g["gpu_type"]), int(g["count"]), float(g["vram_gb"])) for g in entry["gpus"]]
+        joins.append(NodeJoin(NodeSpec(str(entry["node"]), gpus), float(entry["at"])))
+    leaves = []
+    for entry in data.get("leaves", []):
+        entry = _fields(entry, "leave", {"node", "at"}, set())
+        leaves.append(NodeLeave(str(entry["node"]), float(entry["at"])))
+    return Scenario(
+        tuple(crashes),
+        random_crashes,
+        tuple(partitions),
+        tuple(losses),
+        tuple(joins),
+        tuple(leaves),
+    )
 
 
 def load_scenario(path: str | Path) -> Scenario:

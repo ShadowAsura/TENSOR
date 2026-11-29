@@ -1,10 +1,16 @@
 """
-Neighborhood layouts for a fixed list of nodes.
+Neighborhood layouts.
+
+`StableRing` and `FullMesh` are `TopologyPolicy`s that each node applies to
+its own live member set, so they follow churn. `ring_with_shortcuts` and
+`full_mesh` lay out a fixed list once, for static membership and for
+matching the legacy code.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from hashlib import blake2b
 from random import Random
 
 from torchsched.types.models import NodeId
@@ -48,3 +54,88 @@ def full_mesh(node_ids: Sequence[NodeId]) -> dict[NodeId, frozenset[NodeId]]:
     """
     everyone = frozenset(node_ids)
     return {node_id: everyone - {node_id} for node_id in node_ids}
+
+
+def stable_hash(*parts: object) -> int:
+    """
+    A 64-bit hash that is the same in every process.
+
+    Python's built-in `hash` of a string is salted per process, so nodes
+    running in separate processes would disagree on it.
+    """
+    text = "\x1f".join(str(part) for part in parts)
+    return int.from_bytes(blake2b(text.encode(), digest_size=8).digest(), "big")
+
+
+def ring_order(node_ids: Iterable[NodeId], seed: int) -> list[NodeId]:
+    """
+    Every node's position on the ring, from a hash of its id.
+
+    Any node can compute it from the member set alone, and a join or a
+    departure moves no other node.
+    """
+    return sorted(set(node_ids), key=lambda node_id: (stable_hash(seed, node_id), node_id))
+
+
+class StableRing:
+    """
+    A ring in `ring_order` plus one rendezvous-hashed shortcut per node.
+
+    Ring links: the `radius` nearest members on either side. Shortcut: each
+    node picks the member outside its ring links with the highest
+    `stable_hash(seed, a, b)` for the unordered pair. A node's neighbors are
+    its ring links, its pick, and every node whose pick it is. Since every
+    node knows the whole member set, it can compute anyone's pick, so links
+    are symmetric when views agree.
+
+    When a node joins or leaves, only links touching it, its ring
+    neighbors, and the picks that pointed at it change.
+    """
+
+    name = "stable-ring"
+
+    def __init__(self, *, radius: int, seed: int):
+        if radius < 1:
+            raise ValueError("radius must be positive")
+        self.radius = radius
+        self.seed = seed
+
+    def neighbors(self, node_id: NodeId, live: frozenset[NodeId]) -> frozenset[NodeId]:
+        order = ring_order(live | {node_id}, self.seed)
+        count = len(order)
+        if count < 2:
+            return frozenset()
+        index = {member: position for position, member in enumerate(order)}
+        offsets = range(1, min(self.radius, count - 1) + 1)
+
+        def ring(member: NodeId) -> set[NodeId]:
+            at = index[member]
+            return {order[(at + sign * offset) % count] for offset in offsets for sign in (-1, 1)}
+
+        def pick(member: NodeId) -> NodeId | None:
+            excluded = ring(member) | {member}
+            choices = [other for other in order if other not in excluded]
+            if not choices:
+                return None
+            return max(
+                choices,
+                key=lambda other: (stable_hash(self.seed, *sorted((member, other))), other),
+            )
+
+        links = ring(node_id)
+        own = pick(node_id)
+        if own is not None:
+            links.add(own)
+        links |= {other for other in order if other != node_id and pick(other) == node_id}
+        return frozenset(links)
+
+
+class FullMesh:
+    """
+    Every live member is a neighbor.
+    """
+
+    name = "full"
+
+    def neighbors(self, node_id: NodeId, live: frozenset[NodeId]) -> frozenset[NodeId]:
+        return live - {node_id}

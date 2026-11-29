@@ -35,18 +35,23 @@
       {"gpu_type": "A100", "count": 2, "vram_gb": 80}
     ]}
   ],
+  "joiners": [
+    {"id": "a100-2", "gpus": [{"gpu_type": "A100", "count": 2, "vram_gb": 80}]}
+  ],
   "addresses": {
     "coordinator": "http://coordinator:8000",
     "l40-1": "http://l40-1:8000",
     "l40-2": "http://l40-2:8000",
     "a100-1": "http://a100-1:8000",
-    "mixed-1": "http://mixed-1:8000"
+    "mixed-1": "http://mixed-1:8000",
+    "a100-2": "http://a100-2:8000"
   },
   "published": {
     "coordinator": "http://127.0.0.1:8100",
     "l40-1": "http://127.0.0.1:8101",
     "l40-2": "http://127.0.0.1:8102",
     "a100-1": "http://127.0.0.1:8103",
-    "mixed-1": "http://127.0.0.1:8104"
+    "mixed-1": "http://127.0.0.1:8104",
+    "a100-2": "http://127.0.0.1:8105"
   }
 }

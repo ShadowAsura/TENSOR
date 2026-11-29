@@ -11,6 +11,7 @@ from torchsched.types.models import (
     GroupIndex,
     Job,
     JobId,
+    Member,
     NodeId,
     ReservationId,
     Status,
@@ -226,5 +227,86 @@ class ForwardAck(Message):
     handoff_id: str
 
 
-# TODO: add SWIM membership messages (ping, ping-req, ack, join via introducers)
-# when SWIM membership is implemented.
+# ==================================================
+# Membership: node <-> node, and membership -> scheduler
+# ==================================================
+# SWIM failure detection. Every message piggybacks recent membership
+# updates (`updates`), which is how joins, suspicions, deaths, refutations
+# and leaves spread.
+
+
+@dataclass(frozen=True, slots=True)
+class Ping(Message):
+    seq: str
+    updates: tuple[Member, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PingReq(Message):
+    """
+    Ask the receiver to ping `target` on the sender's behalf (an indirect
+    probe), and to relay the ack back with the sender's `seq`.
+    """
+
+    seq: str
+    target: NodeId
+    updates: tuple[Member, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Ack(Message):
+    """
+    `target` answered the ping `seq`: directly, or relayed by the sender.
+    """
+
+    seq: str
+    target: NodeId
+    updates: tuple[Member, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Join(Message):
+    """
+    A node announces itself to an introducer (SWIM) or to the coordinator
+    (centralized registry). Resent until a JoinReply arrives.
+    """
+
+    member: Member
+
+
+@dataclass(frozen=True, slots=True)
+class JoinReply(Message):
+    """
+    The receiver's whole member list, so a joining node starts with a full view.
+    """
+
+    members: tuple[Member, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Alive(Message):
+    """
+    Worker -> coordinator: renew this node's membership lease.
+    """
+
+    member: Member
+
+
+@dataclass(frozen=True, slots=True)
+class MembershipChanged(Message):
+    """
+    Membership -> scheduler on the same node: these records changed.
+
+    The scheduler interrupts work on members that died, left, or restarted
+    (a higher `boot`), instead of waiting for heartbeats or resends to time out.
+    """
+
+    changes: tuple[Member, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ReportStatus(Message):
+    """
+    Membership -> dissemination on the same node: report this node's status
+    again, because the receiver (the coordinator) may have missed it.
+    """

@@ -174,6 +174,12 @@ class FakeMembership(Fake):
     def neighbors(self):
         return frozenset({"n2", "n3"})
 
+    def live(self):
+        return frozenset({"ws-1", "n2", "n3"})
+
+    def view(self):
+        return {}
+
 
 class FakeDissemination(Fake):
     name = "dissemination"

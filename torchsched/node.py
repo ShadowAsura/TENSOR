@@ -15,7 +15,7 @@ from torchsched.interfaces.component import (
     WorkerRole,
 )
 from torchsched.types.actions import Action, CancelTimer, SetTimer
-from torchsched.types.events import Boot, Event, Received, TimerFired
+from torchsched.types.events import Boot, Event, Leave, Received, TimerFired
 from torchsched.types.models import NodeId, NodeSpec, Status
 
 
@@ -29,12 +29,18 @@ class NodeContext:
     through the runtime, so local and remote reservations behave the same.
     """
 
-    def __init__(self, spec: NodeSpec, incarnation: int, seed: int):
+    def __init__(
+        self, spec: NodeSpec, incarnation: int, seed: int, address: str | None = None
+    ):
         self.spec = spec
         self.incarnation = incarnation
+        # How other nodes reach this one, for membership to advertise. None
+        # when every runtime already knows it (for example, the simulator).
+        self.address = address
         self._seed = seed
         self._rngs: dict[str, Random] = {}
         self._neighbors: Callable[[], frozenset[NodeId]] | None = None
+        self._live: Callable[[], frozenset[NodeId]] | None = None
         self._local_status: Callable[[float], Status | None] | None = None
 
     @property
@@ -59,6 +65,12 @@ class NodeContext:
     def neighbors(self) -> frozenset[NodeId]:
         return _bound(self._neighbors, "neighbors")()
 
+    def live(self) -> frozenset[NodeId]:
+        """
+        Every node membership currently counts as a member, this one included.
+        """
+        return _bound(self._live, "live")()
+
     def local_status(self, now: float) -> Status | None:
         """
         This node's own worker status, or None for a scheduler-only node.
@@ -80,7 +92,7 @@ class Node:
     has no worker, and a node that never receives jobs (for example, a
     worker in the centralized baseline) has no scheduler.
 
-    * Boot goes to every component, in construction order.
+    * Boot and Leave go to every component, in construction order.
     * `Received(msg)` goes to the component whose `accepts` contains
       `type(msg)`. Other events are routed by their own type the same way.
     * `TimerFired` goes to the component named by the first element of the
@@ -127,14 +139,22 @@ class Node:
                 self._routes[kind] = component
 
         ctx._neighbors = membership.neighbors
+        ctx._live = membership.live
         ctx._local_status = worker.status if worker is not None else None
 
     @property
     def node_id(self) -> NodeId:
         return self.ctx.node_id
 
+    def address_of(self, node_id: NodeId) -> str | None:
+        """
+        The address membership has learned for `node_id`, if any.
+        """
+        member = self.membership.view().get(node_id)
+        return member.address if member is not None else None
+
     def handle(self, event: Event, now: float) -> list[Action]:
-        if isinstance(event, Boot):
+        if isinstance(event, (Boot, Leave)):
             actions: list[Action] = []
             for component in self.components:
                 actions.extend(self._wrap(component, component.handle(event, now)))

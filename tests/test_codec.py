@@ -12,29 +12,39 @@ from torchsched.codec import decode, encode
 from torchsched.placement.first_fit import FirstFit
 from torchsched.runtime.sim import Simulator
 from torchsched.types.messages import (
+    Ack,
+    Alive,
     CapacityAvailable,
     FinishedAck,
     ForwardAck,
     ForwardJob,
     Heartbeat,
     JobFinished,
+    Join,
+    JoinReply,
     LookupReply,
     LookupRequest,
+    MembershipChanged,
     Message,
+    Ping,
+    PingReq,
     ProbeReply,
     ProbeRequest,
     ReserveReply,
+    ReportStatus,
     ReserveRequest,
     StartReply,
     StartRequest,
     StatusChanged,
     StatusPush,
 )
-from torchsched.types.models import GpuGroup, Job, NodeSpec, Status
+from torchsched.types.models import GpuGroup, Job, Member, MemberState, NodeSpec, Status
 
 SPEC = NodeSpec("w1", [GpuGroup("A100", 2, 80.0), GpuGroup("L40", 1, 48.0)])
 STATUS = Status(SPEC, (1, 0), incarnation=2, version=7, observed_at=3.25)
 JOB = Job("j1", 2, 40.0, {"A100": 1.5, "L40": 2.0})
+MEMBER = Member("w1", boot=2, refute=1, state=MemberState.SUSPECT, address="http://w1:8000")
+LEFT = Member("w2", boot=1, state=MemberState.LEFT)
 
 # One instance of every message type, using as many fields as possible.
 SAMPLES = {
@@ -54,6 +64,14 @@ SAMPLES = {
     LookupReply: LookupReply("l1", (STATUS,)),
     ForwardJob: ForwardJob(JOB, ("a", "b"), "a:1:handoff-3"),
     ForwardAck: ForwardAck("j1", "a:1:handoff-3"),
+    Ping: Ping("w1:1:3", (MEMBER, LEFT)),
+    PingReq: PingReq("w1:1:4", "w2", (MEMBER,)),
+    Ack: Ack("w1:1:4", "w2", ()),
+    Join: Join(MEMBER),
+    JoinReply: JoinReply((MEMBER, LEFT)),
+    Alive: Alive(LEFT),
+    MembershipChanged: MembershipChanged((MEMBER,)),
+    ReportStatus: ReportStatus(),
 }
 
 
@@ -80,6 +98,15 @@ def test_decoded_models_keep_their_exact_types():
     reply = decode(encode(ReserveReply("r", "j", False, reason="busy", status=STATUS)))
     assert reply.status == STATUS and reply.order_key is None
     assert decode(encode(JobFinished("j", "r", True, (1, 2)))).order_key == (1, 2)
+
+
+def test_enums_travel_as_their_values():
+    data = json.loads(encode(Join(MEMBER)))
+    assert data["body"]["member"]["state"] == "suspect"
+    assert type(decode(encode(Join(MEMBER))).member.state) is MemberState
+    bad = json.dumps({"type": "Join", "body": {"member": {**data["body"]["member"], "state": "zombie"}}})
+    with pytest.raises(ValueError):
+        decode(bad.encode())
 
 
 def test_encoding_is_compact_json_with_a_type_tag():

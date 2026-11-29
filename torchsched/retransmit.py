@@ -55,6 +55,21 @@ class Retransmitter:
             return []
         return [CancelTimer(("resend", *key))]
 
+    def drop_to(
+        self, nodes: frozenset[NodeId] | set[NodeId]
+    ) -> tuple[list[Action], list[tuple[Key, _Outstanding]]]:
+        """
+        Give up at once on every message to `nodes`, for example because
+        membership declared them dead. Returns the timer cancellations and
+        the abandoned entries.
+        """
+        dropped = [(k, e) for k, e in self._outstanding.items() if e.to in nodes]
+        actions: list[Action] = []
+        for key, _ in dropped:
+            del self._outstanding[key]
+            actions.append(CancelTimer(("resend", *key)))
+        return actions, dropped
+
     def timed_out(self, key: Key) -> tuple[list[Action], _Outstanding | None]:
         """
         Resend the message for `key`, or give up on it.
