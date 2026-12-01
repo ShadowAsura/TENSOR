@@ -46,6 +46,16 @@ crashes are picked with `--seed`:
 
 Jobs are submitted only to nodes the scenario never crashes, cuts off,
 adds or removes.
+
+`--backend ssh` runs the same scenarios against VMs from `deploy/aws`
+(`--cluster deploy/aws/out/cluster.json`) instead of Compose: crashes and
+restarts become `docker kill` and `docker start` over SSH, and message
+losses and leaves work as before. Partitions and joins need Compose.
+
+`--results FILE` writes the run's metrics as JSON, named as in
+`experiments/runner.py`, so a cluster run lines up with a simulated one.
+Use `--execution-scale 1` for that: times are wall-clock seconds, so a
+scaled run is not comparable with the simulator.
 Jobs a crashed node's scheduler held (forwarded to it) are lost with it, as
 there is no retry policy yet; they are reported but not counted as
 failures. Failed sends are expected with crashes and partitions, as are
@@ -67,6 +77,7 @@ from statistics import mean
 
 import httpx
 
+from experiments.runner import percentile
 from torchsched.clusters import with_membership
 from torchsched.codec import to_data
 from torchsched.scenarios import Partition, Scenario, loss_to_data, scenario_argument
@@ -75,6 +86,15 @@ from torchsched.workloads import poisson_workload
 COUNTERS = ("messages_sent", "bytes_sent", "send_failures", "dropped")
 SEND_TIMEOUT = 5.0  # HttpRuntime's default request timeout
 LEAVE_GRACE = 2.0  # HttpRuntime's default leave grace
+
+
+def new_client() -> httpx.Client:
+    """
+    A client that never reuses connections. Nodes close idle keep-alive
+    connections after a few seconds, and over a real network a request that
+    reuses one just as it closes fails with "Server disconnected".
+    """
+    return httpx.Client(timeout=5, limits=httpx.Limits(max_keepalive_connections=0))
 
 
 def fail(message: str) -> None:
@@ -134,10 +154,14 @@ class ScenarioRunner:
         compose: str,
         scale: float,
         seed: int,
+        control=None,
     ):
         self.scenario = scenario
         self.urls = urls
         self.compose = ["docker", "compose", "-f", compose]
+        # With a control (`deploy.cloud.SshControl`), crashes and restarts go
+        # over SSH to VMs; without one they go to Docker Compose.
+        self.control = control
         self.scale = scale
         self.seed = seed
         events: list[tuple[float, str, object]] = []
@@ -182,7 +206,7 @@ class ScenarioRunner:
         self._wall_start = time.time()
         if self.scenario.partitions:
             self._find_containers()
-        with httpx.Client(timeout=5) as client:
+        with new_client() as client:
             for node_id in self.urls:
                 self._install_losses(client, node_id)
         self._thread.start()
@@ -235,7 +259,7 @@ class ScenarioRunner:
             except (subprocess.CalledProcessError, OSError) as error:
                 print(f"could not heal partition {index}: {error}", file=sys.stderr)
         if self.scenario.losses:
-            with httpx.Client(timeout=5) as client:
+            with new_client() as client:
                 for node_id, url in self.urls.items():
                     if node_id not in self.down:
                         try:
@@ -252,12 +276,12 @@ class ScenarioRunner:
                 match action:
                     case "crash":
                         self._save(str(target))
-                        self._docker_compose("kill", str(target))
+                        self._kill(str(target))
                         self.down.add(str(target))
                         self.crashed_at[str(target)] = time.monotonic()
                         label = f"crashed {target}"
                     case "restart":
-                        self._docker_compose("start", str(target))
+                        self._start(str(target))
                         self.down.discard(str(target))
                         self._after_restart(str(target))
                         label = f"restarted {target}"
@@ -267,7 +291,7 @@ class ScenarioRunner:
                         self.joined.add(str(target))
                         label = f"{target} joined"
                     case "leave":
-                        with httpx.Client(timeout=5) as client:
+                        with new_client() as client:
                             client.post(f"{self.urls[str(target)]}/leave").raise_for_status()
                         self.left[str(target)] = time.monotonic()
                         label = f"{target} is leaving"
@@ -277,7 +301,7 @@ class ScenarioRunner:
                     case _:
                         self._heal(int(target))
                         label = f"healed {self._names(int(target))}"
-            except (httpx.HTTPError, subprocess.CalledProcessError, OSError) as error:
+            except (httpx.HTTPError, subprocess.SubprocessError, RuntimeError, OSError) as error:
                 self.errors.append(f"{action} {target}: {error}")
                 return
             print(f"{label} at +{time.monotonic() - self._started:.2f} s")
@@ -287,7 +311,7 @@ class ScenarioRunner:
 
     def _save(self, node_id: str) -> None:
         url = self.urls[node_id]
-        with httpx.Client(timeout=5) as client:
+        with new_client() as client:
             # A node crashing again soon after a restart may still be booting.
             if healthy(client, {node_id: url}, timeout=30):
                 raise OSError(f"{node_id} is not healthy, so its state cannot be saved")
@@ -304,7 +328,7 @@ class ScenarioRunner:
         """
         if not self.scenario.losses:
             return
-        with httpx.Client(timeout=5) as client:
+        with new_client() as client:
             if healthy(client, {node_id: self.urls[node_id]}, timeout=30):
                 raise OSError(f"{node_id} did not come back up")
             self._install_losses(client, node_id)
@@ -370,6 +394,18 @@ class ScenarioRunner:
         if own is not None:
             self._docker("network", "rm", own)
 
+    def _kill(self, node_id: str) -> None:
+        if self.control is not None:
+            self.control.kill(node_id)
+        else:
+            self._docker_compose("kill", node_id)
+
+    def _start(self, node_id: str) -> None:
+        if self.control is not None:
+            self.control.restart(node_id)
+        else:
+            self._docker_compose("start", node_id)
+
     def _docker_compose(self, *command: str) -> str:
         return self._docker(*self.compose[1:], *command)
 
@@ -428,6 +464,14 @@ def main() -> None:
     parser.add_argument(
         "--compose", default="deploy/compose.yaml", help="Compose file of the cluster"
     )
+    parser.add_argument(
+        "--backend",
+        choices=("compose", "ssh"),
+        default="compose",
+        help="how scenarios crash and restart nodes: Docker Compose, or SSH to VMs",
+    )
+    parser.add_argument("--ssh-key", help="ssh private key, for --backend ssh")
+    parser.add_argument("--results", type=Path, help="write the run's metrics here (JSON)")
     args = parser.parse_args()
 
     config = json.loads(Path(args.cluster).read_text())
@@ -464,6 +508,11 @@ def main() -> None:
         except ValueError as error:
             parser.error(str(error))
         check_scenario(parser, scenario, nodes, joiners, dynamic)
+        if args.backend == "ssh":
+            if scenario.partitions or scenario.joins:
+                parser.error("--backend ssh supports crashes, losses and leaves, not partitions or joins")
+            if not config.get("ssh"):
+                parser.error("the config has no 'ssh' map; use the file deploy/aws writes")
         nodes += sorted(scenario.joined)
         urls.update({node_id: config["published"][node_id] for node_id in scenario.joined})
         affected = scenario.crashed | scenario.partitioned | scenario.joined
@@ -471,7 +520,14 @@ def main() -> None:
         targets = [node_id for node_id in targets if node_id not in affected]
         if not targets:
             parser.error("the scenario crashes or cuts off every node jobs are submitted to")
-        runner = ScenarioRunner(scenario, urls, args.compose, args.execution_scale, args.seed)
+        control = None
+        if args.backend == "ssh":
+            from deploy.cloud import SshControl
+
+            control = SshControl(config["ssh"], key=args.ssh_key)
+        runner = ScenarioRunner(
+            scenario, urls, args.compose, args.execution_scale, args.seed, control
+        )
         for crash in scenario.crashes:
             restart = f", restart at {crash.restart_at:.1f}" if crash.restart_at else ""
             print(f"scenario: crash {crash.node} at {crash.at:.1f}{restart} (workload s)")
@@ -491,7 +547,7 @@ def main() -> None:
                     raise
         return [o for o in found if o["metric"].get("job_id") in job_ids]
 
-    with httpx.Client(timeout=5) as client:
+    with new_client() as client:
         initial = {n: u for n, u in urls.items() if n not in scenario.joined}
         wait_healthy(client, initial, timeout=60)
         print(f"{config['design']} cluster healthy: {', '.join(urls)}")
@@ -569,11 +625,91 @@ def main() -> None:
             before,
             scenario,
             lease_seconds,
+            results=args.results,
+            meta={
+                "design": config["design"],
+                "membership": args.membership or "static",
+                "seed": args.seed,
+                "execution_scale": args.execution_scale,
+                "backend": args.backend,
+                "gpu_capacity": sum(
+                    group["count"] for worker in config["workers"] for group in worker["gpus"]
+                ),
+            },
         )
 
 
+def metrics_row(
+    workload,
+    seen: list[dict],
+    lost,
+    *,
+    sent: int,
+    size: int,
+    gpu_capacity: int,
+    **meta,
+) -> dict:
+    """
+    One run's metrics, named as in `experiments/runner.py`'s rows.
+
+    Times come from the nodes' wall clocks, so keep them synchronized (NTP).
+    Arrival is when the first node accepted the job. A job's run is its last
+    start on the worker that completed it, and its completion time is
+    measured from arrival to that completion. Jobs lost with a crashed node
+    are left out and counted in `lost`.
+    """
+    accepted = {o["metric"]["job_id"]: o["time"] for o in seen if o["type"] == "JobAccepted"}
+    finished = {
+        o["metric"]["job_id"]: o for o in seen if o["type"] == "JobCompleted"
+    }
+    starts: dict[str, float] = {}
+    for o in sorted(seen, key=lambda o: o["time"]):
+        finish = finished.get(o["metric"].get("job_id"))
+        if (
+            o["type"] == "JobStarted"
+            and finish
+            and o["metric"]["worker"] == finish["metric"]["worker"]
+        ):
+            starts[o["metric"]["job_id"]] = o["time"]
+    gpus = {s.job.job_id: s.job.gpu_count for s in workload}
+    done = [j for j in finished if j in accepted and j in starts]
+    delays = [starts[j] - accepted[j] for j in done]
+    completions = [finished[j]["time"] - accepted[j] for j in done]
+    makespan = max(finished[j]["time"] for j in done) - min(accepted[j] for j in done)
+    busy = sum(gpus[j] * (finished[j]["time"] - starts[j]) for j in done)
+    return {
+        **meta,
+        "jobs": len(workload),
+        "completed": len(done),
+        "lost": len(lost),
+        "delay": mean(delays),
+        "p95_delay": percentile(delays, 95),
+        "completion_time": mean(completions),
+        "p95_completion_time": percentile(completions, 95),
+        "makespan": makespan,
+        "throughput": len(done) / makespan,
+        "utilization": busy / (gpu_capacity * makespan),
+        "rejected": sum(1 for o in seen if o["type"] == "ReservationRejected"),
+        "retries": sum(1 for o in seen if o["type"] == "PlacementRetried"),
+        "messages": sent,
+        "traffic_bytes": size,
+    }
+
+
 def report(
-    client, run, workload, seen, lost, runner, urls, workers, before, scenario, lease_seconds
+    client,
+    run,
+    workload,
+    seen,
+    lost,
+    runner,
+    urls,
+    workers,
+    before,
+    scenario,
+    lease_seconds,
+    results: Path | None = None,
+    meta: dict | None = None,
 ) -> None:
     """
     Print per-job results, faults and traffic; fail if a GPU is still held
@@ -676,6 +812,17 @@ def report(
         fail(f"messages failed to send: {dict(failures)}")
     else:
         print("no failed messages")
+    if results is not None:
+        row = metrics_row(
+            workload,
+            seen,
+            lost,
+            sent=sum(sent.values()),
+            size=sum(size.values()),
+            **(meta or {}),
+        )
+        results.write_text(json.dumps(row, indent=2) + "\n")
+        print(f"wrote {results}")
     print("OK")
 
 

@@ -17,7 +17,12 @@ from torchsched.node import Node
 from torchsched.placement.first_fit import FirstFit
 from torchsched.placement.sia import SiaPlacement
 from torchsched.runtime.sim import ServiceModel, Simulator
-from torchsched.types.metrics import JobCompleted, JobStarted, ReservationRejected
+from torchsched.types.metrics import (
+    JobCompleted,
+    JobStarted,
+    PlacementRetried,
+    ReservationRejected,
+)
 from torchsched.types.models import GpuGroup, NodeSpec
 from torchsched.workloads import PROFILES, heterogeneous_workload, poisson_workload
 
@@ -300,6 +305,7 @@ def simulate(case: Case, seed: int) -> dict:
     started: dict[str, float] = {}
     completed: dict[str, float] = {}
     rejected = 0
+    retries = 0
     for observation in result.observations:
         metric = observation.metric
         if isinstance(metric, JobStarted):
@@ -308,6 +314,8 @@ def simulate(case: Case, seed: int) -> dict:
             completed.setdefault(metric.job_id, observation.time)
         elif isinstance(metric, ReservationRejected):
             rejected += 1
+        elif isinstance(metric, PlacementRetried):
+            retries += 1
 
     missing = sorted(set(arrivals) - set(completed))
     if missing:
@@ -350,6 +358,7 @@ def simulate(case: Case, seed: int) -> dict:
         "throughput": len(completed) / makespan,
         "utilization": utilization,
         "rejected": rejected,
+        "retries": retries,
         "messages": sum(result.messages.values()),
         "traffic_bytes": sum(result.message_bytes.values()),
         "max_node_busy": max_node_busy,
@@ -506,6 +515,7 @@ def summarize(rows: Sequence[dict]) -> list[dict]:
         "throughput",
         "utilization",
         "rejected",
+        "retries",
         "messages",
         "traffic_bytes",
         "max_node_busy",

@@ -1,0 +1,24 @@
+#!/bin/bash
+# First-boot setup for a TORCH node VM: Docker, the cluster config and the
+# node image. Starting the node is left to `python -m deploy.cloud launch`,
+# so one set of VMs can run every design.
+set -euxo pipefail
+exec > >(tee /var/log/torch-setup.log) 2>&1
+
+dnf install -y docker iproute-tc
+dnf install -y kernel-modules-extra || true # sch_netem, for `deploy.cloud netem`
+systemctl enable --now docker
+
+mkdir -p /etc/torch
+echo '${cluster_gz_b64}' | base64 -d | gunzip > /etc/torch/cluster.json
+
+login() {
+  aws ecr get-login-password --region ${region} | docker login --username AWS --password-stdin ${registry}
+}
+
+# The image is pushed after `terraform apply`, so wait for it.
+until login && docker pull ${image}; do
+  echo "image not available yet; retrying"
+  sleep 15
+done
+touch /etc/torch/ready

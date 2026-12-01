@@ -72,9 +72,12 @@
    - timeouts (1 s) are fixed and conservative next to a 20 ms network
 2. **Lower traffic.** `ForwardJob` lapping is about 70% of bytes and full
    `NodeSpec`s in status records about 25% (see the experiments README).
-3. **Cloud deployment and real GPU work** for the proposal's
-   real-deployment validation. Keep simulated execution as the test
-   fixture.
+3. **Cloud deployment.** Terraform for AWS, an SSH launcher and a crash
+   backend for the demo are written (`deploy/aws`, `deploy/cloud.py`), with
+   CPU VMs that declare GPUs and simulated execution. Not yet run against
+   a real account: apply it, run each design and a crash scenario, and
+   compare with the simulator. Real GPU VMs (L40S, A100) remain optional
+   and need quota.
 4. **Course deliverables.** The IEEE report with UML diagrams and
    demonstration snapshots, the recorded presentation and slides, and the
    division of work.
