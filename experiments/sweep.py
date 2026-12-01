@@ -162,7 +162,7 @@ def parse_sweep(text: str) -> tuple[str, list[float | int]]:
         raise argparse.ArgumentTypeError("sweep values must be finite")
     if len(set(values)) != len(values):
         raise argparse.ArgumentTypeError("sweep values must be unique")
-    if canonical in ("radius", "sample_size"):
+    if canonical in ("radius", "sample_size", "nodes", "jobs"):
         if any(value != int(value) for value in values):
             raise argparse.ArgumentTypeError(f"{name} values must be integers")
         values = [int(value) for value in values]
@@ -205,6 +205,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--retry-interval", type=float, default=0.25)
     parser.add_argument("--radius", type=int, default=1)
     parser.add_argument("--sample-size", type=int, default=2)
+    parser.add_argument(
+        "--scale-load",
+        action="store_true",
+        help="when sweeping nodes, scale jobs and arrival rate with the cluster",
+    )
     parser.add_argument(
         "--forward-hold",
         type=float,
@@ -249,6 +254,7 @@ def arguments_to_setup(args: argparse.Namespace) -> Setup:
         sample_size=args.sample_size,
         forward_hold=args.forward_hold,
         forward_jitter=args.forward_jitter,
+        scale_load=args.scale_load,
         time_limit=args.time_limit,
         workload=args.workload,
     )
@@ -326,6 +332,12 @@ def write_baseline_charts(chart_dir: Path, summaries: list[dict]) -> list[str]:
     return written
 
 
+def baseline_value(summary: dict, parameter: str) -> float:
+    if parameter == "nodes":
+        return summary["l40_nodes"] + summary["a100_nodes"]
+    return summary[parameter]
+
+
 def write_sweep_charts(
     chart_dir: Path, summaries: list[dict], sweeps: dict[str, list[float | int]]
 ) -> list[str]:
@@ -343,7 +355,7 @@ def write_sweep_charts(
                     if not parameter_applies(parameter, summary["design"]):
                         continue
                     x = (
-                        summary[parameter]
+                        baseline_value(summary, parameter)
                         if summary["sweep"] == "baseline"
                         else float(summary["value"])
                     )
@@ -561,6 +573,7 @@ def main() -> None:
         "sample_size": args.sample_size,
         "forward_hold": args.forward_hold,
         "forward_jitter": args.forward_jitter,
+        "scale_load": args.scale_load,
         "time_limit": args.time_limit,
         "sweeps": sweeps,
     }

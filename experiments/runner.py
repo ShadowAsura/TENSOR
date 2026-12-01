@@ -49,6 +49,10 @@ SWEEP_PARAMETERS = {
     "radius": "radius",
     "forward-hold": "forward_hold",
     "forward-jitter": "forward_jitter",
+    "nodes": "nodes",
+    "arrival-rate": "arrival_rate",
+    "jobs": "jobs",
+    "latency": "latency",
 }
 PARAMETER_APPLICABILITY = {
     "interval": frozenset({"global-gossip", "gossip", "periodic"}),
@@ -57,6 +61,10 @@ PARAMETER_APPLICABILITY = {
     "radius": frozenset({"gossip", "periodic", "sampling", "beehive"}),
     "forward_hold": frozenset({"global-gossip", "gossip", "periodic", "sampling"}),
     "forward_jitter": frozenset({"global-gossip", "gossip", "periodic", "sampling"}),
+    "nodes": frozenset(DESIGNS),
+    "arrival_rate": frozenset(DESIGNS),
+    "jobs": frozenset(DESIGNS),
+    "latency": frozenset(DESIGNS),
 }
 
 
@@ -78,6 +86,9 @@ class Setup:
     sample_size: int = 2
     forward_hold: float = 0.0
     forward_jitter: float = 0.0
+    # When sweeping `nodes`, scale `jobs` and `arrival_rate` with the cluster
+    # so that each node sees the same load.
+    scale_load: bool = False
     time_limit: float = 10_000.0
     workload: str = "legacy"
 
@@ -326,6 +337,35 @@ def parameter_applies(parameter: str, design: str) -> bool:
     return design in PARAMETER_APPLICABILITY[parameter]
 
 
+def current_value(setup: Setup, parameter: str) -> float | int:
+    """
+    The setup's value for a sweep parameter (`nodes` is the cluster total).
+    """
+    if parameter == "nodes":
+        return setup.l40_nodes + setup.a100_nodes
+    return getattr(setup, parameter)
+
+
+def vary(setup: Setup, parameter: str, value: float | int) -> Setup:
+    """
+    The setup with one sweep parameter changed.
+
+    `nodes` resizes the cluster keeping its L40/A100 ratio. With
+    `scale_load`, it also scales `jobs` and `arrival_rate` by the same
+    factor, so load per node stays constant while the cluster grows.
+    """
+    if parameter != "nodes":
+        return replace(setup, **{parameter: value})
+    base = setup.l40_nodes + setup.a100_nodes
+    total = int(value)
+    l40 = round(total * setup.l40_nodes / base)
+    changes: dict = {"l40_nodes": l40, "a100_nodes": total - l40}
+    if setup.scale_load:
+        changes["jobs"] = max(1, round(setup.jobs * total / base))
+        changes["arrival_rate"] = setup.arrival_rate * total / base
+    return replace(setup, **changes)
+
+
 def expand_cases(
     setup: Setup,
     designs: Iterable[str] = DESIGNS,
@@ -367,9 +407,9 @@ def expand_cases(
                     if not parameter_applies(parameter, design):
                         continue
                     for value in values:
-                        if value == getattr(setup, parameter):
+                        if value == current_value(setup, parameter):
                             continue
-                        varied = replace(setup, **{parameter: value})
+                        varied = vary(setup, parameter, value)
                         varied.validate()
                         cases.append(
                             Case(design, placement, kind, parameter, value, varied)
