@@ -9,6 +9,7 @@ from functools import partial
 from typing import Any
 
 from torchsched import topology
+from torchsched.beehive import BeehiveScheduler
 from torchsched.codec import from_data
 from torchsched.dissemination.centralized import CentralizedDissemination
 from torchsched.dissemination.gossip import GossipDissemination
@@ -258,6 +259,32 @@ def sampling(
     )
 
 
+def beehive(
+    workers: Sequence[NodeSpec], *,
+    neighborhoods: Mapping[NodeId, frozenset[NodeId]] | None = None,
+    membership: MembershipFactory | None = None,
+    addresses: Mapping[NodeId, str] | None = None,
+    probe_count: int = 2,
+    probe_timeout: float = 1.0,
+    route_wait: float = 0.005,
+    max_hops: int = 20,
+    retry_interval: float = 0.25,
+    seed: int = 0,
+    lease_seconds: float = 30.0,
+) -> list[Node]:
+    """Build a local-first Beehive cluster with reservation-based probing."""
+    return _peer_to_peer(
+        workers, neighborhoods=neighborhoods, membership=membership, addresses=addresses,
+        placement=FirstFit(), forwarding=None, retry_interval=retry_interval,
+        seed=seed, lease_seconds=lease_seconds,
+        dissemination=lambda ctx: SamplingDissemination(ctx, sample_size=1),
+        scheduler_factory=lambda ctx, heartbeats: BeehiveScheduler(
+            ctx, probe_count=probe_count, probe_timeout=probe_timeout,
+            route_wait=route_wait, max_hops=max_hops, retry_interval=retry_interval,
+            heartbeat_timeout=3.0 if heartbeats else None),
+    )
+
+
 def _peer_to_peer(
     workers: Sequence[NodeSpec],
     *,
@@ -270,6 +297,7 @@ def _peer_to_peer(
     seed: int,
     lease_seconds: float,
     dissemination: Callable[[NodeContext], DisseminationRole],
+    scheduler_factory=None,
 ) -> list[Node]:
     """
     Every node runs a worker, a scheduler, and the given dissemination.
@@ -303,6 +331,7 @@ def _peer_to_peer(
         lease_seconds=lease_seconds,
         heartbeats=heartbeats,
         addresses=addresses,
+        scheduler_factory=scheduler_factory,
     )
     return [build(spec) for spec in workers]
 
@@ -318,6 +347,7 @@ def peer_node(
     lease_seconds: float,
     heartbeats: bool,
     addresses: Mapping[NodeId, str] | None = None,
+    scheduler_factory=None,
 ) -> Callable[[NodeSpec], Node]:
     """
     A function that builds one restartable peer-to-peer node from its spec,
@@ -341,7 +371,7 @@ def peer_node(
             ),
             membership=membership(ctx),
             dissemination=dissemination(ctx),
-            scheduler=Scheduler(
+            scheduler=scheduler_factory(ctx, heartbeats) if scheduler_factory else Scheduler(
                 ctx,
                 placement=placement,
                 forwarding=forwarding,
@@ -389,10 +419,10 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
 
     ```
     {
-      "design": "centralized" | "gossip" | "periodic" | "sampling",
+      "design": "centralized" | "gossip" | "periodic" | "sampling" | "beehive",
       "seed": 0,                              # optional
       "lease_seconds": 30,                    # optional
-      "placement": {"backfill": false},       # optional
+      "placement": {"kind": "first-fit" | "sia", "backfill": false}, # optional
       "workers": [
         {"id": "w1", "gpus": [{"gpu_type": "A100", "count": 2, "vram_gb": 80}]}
       ],
@@ -412,6 +442,11 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
         "membership": "static" | "swim" | {"kind": "swim", ...}  # optional
       },
       "periodic": {same keys as gossip},
+      "beehive": {
+        "probe_count": 2, "probe_timeout": 1.0, "route_wait": 0.005,
+        "max_hops": 20, "retry_interval": 0.25,
+        "topology", "radius", "membership": as for gossip
+      },
       "sampling": {
         "sample_size": 2, "retry_interval": 0.25,
         "probe_timeout": 1.0,          # optional
@@ -439,7 +474,16 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
     design = config.get("design")
     seed = int(config.get("seed", 0))
     lease_seconds = float(config.get("lease_seconds", 30.0))
-    placement = FirstFit(backfill=bool(config.get("placement", {}).get("backfill", False)))
+    placement_options = config.get("placement", {})
+    placement_kind = placement_options.get("kind", "first-fit")
+    if placement_kind == "first-fit":
+        placement = FirstFit(backfill=bool(placement_options.get("backfill", False)))
+    elif placement_kind == "sia":
+        from torchsched.placement.sia import SiaPlacement
+
+        placement = SiaPlacement()
+    else:
+        raise ValueError(f"unknown placement kind {placement_kind!r}")
     workers = _specs(config.get("workers", []))
     if not workers:
         raise ValueError("config needs at least one worker")
@@ -465,13 +509,23 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
             member_dead_ttl=float(options.get("dead_ttl", 300.0)),
             addresses=addresses,
         )
-    if design in ("gossip", "periodic", "sampling"):
+    if design in ("gossip", "periodic", "sampling", "beehive"):
         options = config.get(design, {})
         neighborhoods, membership, forwarding = _peer_layout(workers, options, seed)
         if joiners and include_joiners and membership is None:
             raise ValueError("joiners need dynamic membership")
         if include_joiners:
             workers = [*workers, *joiners]
+        if design == "beehive":
+            return beehive(
+                workers, neighborhoods=neighborhoods, membership=membership,
+                addresses=addresses, seed=seed, lease_seconds=lease_seconds,
+                probe_count=int(options.get("probe_count", 2)),
+                probe_timeout=float(options.get("probe_timeout", 1.0)),
+                route_wait=float(options.get("route_wait", 0.005)),
+                max_hops=int(options.get("max_hops", 20)),
+                retry_interval=float(options.get("retry_interval", 0.25)),
+            )
         shared = dict(
             neighborhoods=neighborhoods,
             membership=membership,

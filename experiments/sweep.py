@@ -37,6 +37,7 @@ from experiments.charts import (
 )
 from experiments.runner import (
     DESIGNS,
+    DEFAULT_PLACEMENTS,
     MEMBERSHIPS,
     PLACEMENTS,
     SWEEP_PARAMETERS,
@@ -77,6 +78,7 @@ ROW_FIELDS = (
     "radius",
     "sample_size",
     "time_limit",
+    "workload",
     "completed",
     "delay",
     "p95_delay",
@@ -108,6 +110,7 @@ SUMMARY_FIELDS = (
     "radius",
     "sample_size",
     "time_limit",
+    "workload",
     "seeds",
     "mean_completed",
     "completed_ci95",
@@ -172,7 +175,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--placement",
-        choices=("strict", "backfill", "both"),
+        choices=("strict", "backfill", "sia", "both", "all"),
         default="both",
         help="placement queue discipline (default: both)",
     )
@@ -188,6 +191,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--seeds", type=int, default=30, help="number of seeds")
     parser.add_argument("--first-seed", type=int, default=0)
     parser.add_argument("--jobs", type=int, default=100, help="jobs per seed")
+    parser.add_argument("--workload", choices=("legacy", "heterogeneous"), default="legacy")
     parser.add_argument("--arrival-rate", type=float, default=5.0)
     parser.add_argument("--l40-nodes", type=int, default=6)
     parser.add_argument("--a100-nodes", type=int, default=6)
@@ -228,6 +232,7 @@ def arguments_to_setup(args: argparse.Namespace) -> Setup:
         radius=args.radius,
         sample_size=args.sample_size,
         time_limit=args.time_limit,
+        workload=args.workload,
     )
 
 
@@ -498,7 +503,12 @@ def main() -> None:
                 parser.error(
                     f"{parameter.replace('_', '-')} does not apply to any selected design"
                 )
-        placements = PLACEMENTS if args.placement == "both" else (args.placement,)
+        if args.placement == "both":
+            placements = DEFAULT_PLACEMENTS
+        elif args.placement == "all":
+            placements = PLACEMENTS
+        else:
+            placements = (args.placement,)
         memberships = MEMBERSHIPS if args.membership == "both" else (args.membership,)
         cases = expand_cases(setup, args.designs, placements, sweeps, memberships)
     except ValueError as error:
@@ -521,6 +531,7 @@ def main() -> None:
         "first_seed": args.first_seed,
         "processes": args.processes,
         "jobs": args.jobs,
+        "workload": args.workload,
         "arrival_rate": args.arrival_rate,
         "l40_nodes": args.l40_nodes,
         "a100_nodes": args.a100_nodes,

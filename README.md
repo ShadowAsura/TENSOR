@@ -16,6 +16,7 @@ needs physical GPUs.
 | `centralized` | Workers report to one coordinator, which schedules every job from a complete view. |
 | `gossip` | Every interval, each node sends its own status plus every fresh record it knows to one random neighbor. Nodes keep records only about their neighbors. On a full mesh this is "global gossip", OpenTela-style. |
 | `periodic` | Every interval, each node sends only its own status to every neighbor (Navigator-style bounded staleness). |
+| `beehive` | Try local GPUs, then reserve on sampled neighbors and route jobs through the neighborhood. |
 | `sampling` | No standing view. For each placement round, a scheduler probes `sample_size - 1` random neighbors (Sparrow-style). |
 
 The peer-to-peer designs (all but centralized) run a worker and a scheduler
@@ -24,17 +25,33 @@ full mesh. In all of them:
 
 - Workers own their GPUs. A reservation is granted or rejected atomically
   at the worker, so stale views can cause rejections but never overbooking.
-  A rejection carries the worker's current status, which corrects the
-  scheduler's view at once.
-- Records older than the staleness limit count as unknown.
-- A job that nothing in a scheduler's view can run is forwarded around the
-  ring, and waiting jobs retry on an interval.
-- Placement is first fit, either strict FIFO or with backfill.
+  A rejection carries the worker's current status, which corrects a
+  scheduler's standing view at once.
+- For designs with standing views, records older than the staleness limit
+  count as unknown.
+- An unplaceable job is forwarded to another scheduler, and waiting jobs
+  retry on an interval. Beehive chooses a neighbor; other designs follow
+  the ring.
+- Placement is first fit, either strict FIFO or with backfill. Beehive uses
+  its own local-first reservation strategy.
+
+Centralized, gossip, periodic, and sampling can instead select Sia-style
+placement with `"placement": {"kind": "sia"}` in the cluster config.
+It jointly chooses placements for waiting jobs using their known runtimes on
+each GPU type and a normalized utility inspired by Sia. Jobs keep their fixed
+GPU count and stay within one GPU group; there is no training goodput model,
+resizing, or migration. The optimizer uses the current capacity view, so
+workers still reject reservations based on stale information. It uses an
+integer solver with a 10,000-node search limit and falls back to first-fit
+backfill if no valid solution is available. The default remains first fit;
+`{"backfill": true}` continues to select first-fit backfill.
 
 Every design tolerates lost messages and crashed nodes:
 
 - Requests between nodes (reserve, start, job handoffs, completions) are
-  resent until acknowledged, and given up on after a few tries.
+  resent until acknowledged, and given up on after a few tries. Beehive's
+  neighbor reservation probes are sent once and bounded by a timeout;
+  unselected or unanswered grants are released or expire by lease.
 - Workers send heartbeats for running jobs. A scheduler that stops hearing
   them, or sees the worker come back with a higher incarnation, reruns the
   job elsewhere.
@@ -289,3 +306,22 @@ The earlier SimPy simulator (`simulator.py`, `distributed.py`,
 `torchsched` and removed after commit `0abb0e6`. Their results are recorded
 in `experiments/data/` and `tests/data/`, and new code is checked against
 them.
+
+## Beehive
+
+`beehive` is a peer-to-peer adaptation of the paper. A node first tries its
+own worker, then requests temporary reservations from up to `probe_count`
+neighbors. It starts one grant and releases the others; leases recover
+reservations when messages are lost. Unplaced jobs wait `route_wait`
+before routing to a random live unvisited neighbor, up to `max_hops` per
+lap, then retry locally. Each node handles one placement attempt at a time,
+so a slow probe can delay other queued jobs at that node. The seeded ring-with-shortcuts topology and SWIM
+membership are TORCH's existing approximations of the paper's overlay.
+
+Select it with `"design": "beehive"`; the section in
+[deploy/cluster.json](deploy/cluster.json) shows its settings. Defaults are
+two neighbors, a one-second probe timeout, 5 ms route wait, 20 hops, and
+0.25 s retry. The experiment runner includes it in design comparisons under its own placement
+label; strict FIFO and backfill settings do not apply to it.
+Job priorities, preemption, and the paper's CMS and dispatcher are not
+implemented. Fault recovery retains TORCH's at-least-once semantics.

@@ -68,10 +68,22 @@ class ReserveReply(Message):
     # The worker's `Status.order_key()` right after the grant. A scheduler
     # uses it to tell whether a status record already includes this grant.
     order_key: tuple[int, int] | None = None
-    # Set when not granted: the worker's current state, so the scheduler can
-    # correct a stale view instead of retrying against it. Grants leave this
-    # unset; their `order_key` is what assumptions need.
+    # Set when not granted, or when a granted request leaves the group unspecified:
+    # the worker's current state, so the scheduler can
+    # correct a stale view or identify the group selected by the worker.
+    # Grants also include `order_key` for scheduler assumptions.
     status: Status | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseRequest(Message):
+    """Release an unstarted reservation owned by the sender."""
+    reservation_id: ReservationId
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseReply(Message):
+    reservation_id: ReservationId
 
 
 @dataclass(frozen=True, slots=True)
