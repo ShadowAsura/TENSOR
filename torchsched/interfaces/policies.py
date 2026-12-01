@@ -43,6 +43,10 @@ class ForwardingPolicy(Protocol):
     in order, ending with this node. `live` is membership's current member
     set, this node included. Returning `None` ends the lap: the job stays
     here and starts a new lap after the retry timer.
+
+    A policy may also define `hold(job) -> float`: how many seconds a node
+    keeps a job it cannot place before forwarding it. Without it, jobs are
+    forwarded at once.
     """
 
     name: str

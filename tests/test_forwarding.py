@@ -17,6 +17,7 @@ from torchsched.scheduler import Scheduler
 from torchsched.types.actions import Observe, Send, SetTimer
 from torchsched.types.events import JobSubmitted, Received, TimerFired
 from torchsched.types.messages import (
+    CapacityAvailable,
     ForwardAck,
     ForwardJob,
     LookupReply,
@@ -75,7 +76,8 @@ def job(job_id, gpus=1):
 
 
 class Harness:
-    def __init__(self, node_id="a", *, forwarding=True):
+    def __init__(self, node_id="a", *, forwarding=True, hold=0.0):
+        self.now = 0.0
         ctx = NodeContext(NodeSpec(node_id), incarnation=1, seed=0)
         self.node = Node(
             ctx,
@@ -84,14 +86,14 @@ class Harness:
             scheduler=Scheduler(
                 ctx,
                 placement=FirstFit(),
-                forwarding=RingForwarding(RING) if forwarding else None,
+                forwarding=RingForwarding(RING, hold=hold) if forwarding else None,
                 retry_interval=0.25,
             ),
         )
         self.lookup_id = None
 
     def feed(self, event):
-        actions = self.node.handle(event, 0.0)
+        actions = self.node.handle(event, self.now)
         for action in actions:
             if isinstance(action, Send) and isinstance(action.msg, LookupRequest):
                 self.lookup_id = action.msg.lookup_id
@@ -125,6 +127,46 @@ def test_unplaceable_head_is_forwarded_and_unblocks_the_queue():
     assert h.lookup_id is not None
     [reserve] = sent(h.answer(record("b", free=1)), ReserveRequest)
     assert reserve.msg.job.job_id == "small"
+
+
+def test_ring_hold_is_validated_and_jitter_stays_in_range():
+    with pytest.raises(ValueError):
+        RingForwarding(RING, hold=-1)
+    with pytest.raises(ValueError):
+        RingForwarding(RING, hold=1, jitter=1.5)
+    fixed = RingForwarding(RING, hold=0.2)
+    assert fixed.hold(job("j")) == 0.2
+    jittered = RingForwarding(RING, seed=3, hold=0.2, jitter=0.5)
+    holds = [jittered.hold(job("j")) for _ in range(200)]
+    assert all(0.1 <= h <= 0.3 for h in holds)
+    assert len(set(holds)) > 100
+    # Same seed, same holds.
+    again = RingForwarding(RING, seed=3, hold=0.2, jitter=0.5)
+    assert [again.hold(job("j")) for _ in range(200)] == holds
+
+
+def test_unplaceable_job_is_held_before_it_is_forwarded():
+    h = Harness("a", hold=0.1)
+    h.feed(JobSubmitted(job("big", gpus=2)))
+    actions = h.answer(record("b", free=1))
+    assert not sent(actions, ForwardJob)
+    assert SetTimer(("scheduler", "forward-hold"), 0.1) in actions
+
+    h.now = 0.1
+    h.feed(TimerFired(("scheduler", "forward-hold")))
+    [forward] = sent(h.answer(record("b", free=1)), ForwardJob)
+    assert forward.to == "b"
+
+
+def test_held_job_is_placed_if_capacity_appears_during_the_hold():
+    h = Harness("a", hold=0.1)
+    h.feed(JobSubmitted(job("big", gpus=2)))
+    assert not sent(h.answer(record("b", free=1)), ForwardJob)
+    h.now = 0.04
+    h.feed(Received("b", ForwardAck("x", "y")))  # any event; no effect
+    h.feed(Received("b", CapacityAvailable()))
+    [reserve] = sent(h.answer(record("b", free=2)), ReserveRequest)
+    assert reserve.msg.job.job_id == "big"
 
 
 def test_forwarded_job_is_owned_by_the_receiver_and_continues_the_lap():

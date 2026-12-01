@@ -439,6 +439,8 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
         "topology": "ring" | "stable-ring" | "full",  # optional, see below
         "radius": 1,                   # optional, rings only
         "forwarding": "ring" | null,   # optional, default "ring"
+        "forward_hold": 0.0,           # optional: seconds to hold a job that
+        "forward_jitter": 0.0,         #   fits nowhere; jitter is a 0-1 fraction
         "membership": "static" | "swim" | {"kind": "swim", ...}  # optional
       },
       "periodic": {same keys as gossip},
@@ -617,6 +619,8 @@ def _peer_layout(
     if forwarding_name not in ("ring", None):
         raise ValueError(f"unknown forwarding policy {forwarding_name!r}")
     ring = forwarding_name == "ring"
+    hold = float(options.get("forward_hold", 0.0))
+    jitter = float(options.get("forward_jitter", 0.0))
 
     if kind == "static":
         layout = options.get("topology", "ring")
@@ -626,7 +630,10 @@ def _peer_layout(
             neighborhoods = topology.full_mesh(ids)
         else:
             raise ValueError(f"unknown topology {layout!r} for static membership")
-        return neighborhoods, None, RingForwarding(ids) if ring else None
+        forwarding = (
+            RingForwarding(ids, seed=seed, hold=hold, jitter=jitter) if ring else None
+        )
+        return neighborhoods, None, forwarding
 
     layout = options.get("topology", "stable-ring")
     policy: TopologyPolicy
@@ -642,7 +649,8 @@ def _peer_layout(
         raise ValueError(f"unknown swim options: {sorted(unknown)}")
     swim_options = {name: SWIM_OPTIONS[name](value) for name, value in membership_options.items()}
     factory = swim(topology=policy, introducers=introducers, seeds=ids, **swim_options)
-    return None, factory, RingForwarding(seed=seed) if ring else None
+    forwarding = RingForwarding(seed=seed, hold=hold, jitter=jitter) if ring else None
+    return None, factory, forwarding
 
 
 def _membership_section(section: Any) -> tuple[str, dict[str, Any]]:

@@ -47,12 +47,16 @@ SWEEP_PARAMETERS = {
     "staleness": "max_staleness",
     "sample-size": "sample_size",
     "radius": "radius",
+    "forward-hold": "forward_hold",
+    "forward-jitter": "forward_jitter",
 }
 PARAMETER_APPLICABILITY = {
     "interval": frozenset({"global-gossip", "gossip", "periodic"}),
     "max_staleness": frozenset({"global-gossip", "gossip", "periodic"}),
     "sample_size": frozenset({"sampling"}),
     "radius": frozenset({"gossip", "periodic", "sampling", "beehive"}),
+    "forward_hold": frozenset({"global-gossip", "gossip", "periodic", "sampling"}),
+    "forward_jitter": frozenset({"global-gossip", "gossip", "periodic", "sampling"}),
 }
 
 
@@ -72,6 +76,8 @@ class Setup:
     retry_interval: float = 0.25
     radius: int = 1
     sample_size: int = 2
+    forward_hold: float = 0.0
+    forward_jitter: float = 0.0
     time_limit: float = 10_000.0
     workload: str = "legacy"
 
@@ -118,6 +124,10 @@ class Setup:
             raise ValueError("max_staleness must be nonnegative")
         if self.radius < 1:
             raise ValueError("radius must be positive")
+        if not math.isfinite(self.forward_hold) or self.forward_hold < 0:
+            raise ValueError("forward_hold must be finite and nonnegative")
+        if not 0 <= self.forward_jitter <= 1:
+            raise ValueError("forward_jitter must be between 0 and 1")
         if self.sample_size < 1:
             raise ValueError("sample_size must be at least 1")
 
@@ -185,14 +195,16 @@ def build_nodes(case: Case, seed: int) -> list[Node]:
         shared["membership"] = clusters.swim(
             topology=policy, introducers=ids[:1], seeds=ids
         )
-        shared["forwarding"] = RingForwarding(seed=seed)
+        shared["forwarding"] = RingForwarding(seed=seed, hold=setup.forward_hold, jitter=setup.forward_jitter)
     elif case.membership == "static":
         shared["neighborhoods"] = (
             topology.full_mesh(ids)
             if case.design == "global-gossip"
             else topology.ring_with_shortcuts(ids, radius=setup.radius, seed=seed)
         )
-        shared["forwarding"] = RingForwarding(ids)
+        shared["forwarding"] = RingForwarding(
+            ids, seed=seed, hold=setup.forward_hold, jitter=setup.forward_jitter
+        )
     else:
         raise ValueError(f"{case.design} cannot use {case.membership!r} membership")
     if case.design == "beehive":
@@ -453,6 +465,8 @@ def summarize(rows: Sequence[dict]) -> list[dict]:
                 "retry_interval",
                 "radius",
                 "sample_size",
+                "forward_hold",
+                "forward_jitter",
                 "time_limit",
                 "workload",
             )

@@ -77,6 +77,8 @@ ROW_FIELDS = (
     "retry_interval",
     "radius",
     "sample_size",
+    "forward_hold",
+    "forward_jitter",
     "time_limit",
     "workload",
     "completed",
@@ -109,6 +111,8 @@ SUMMARY_FIELDS = (
     "retry_interval",
     "radius",
     "sample_size",
+    "forward_hold",
+    "forward_jitter",
     "time_limit",
     "workload",
     "seeds",
@@ -201,6 +205,18 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--retry-interval", type=float, default=0.25)
     parser.add_argument("--radius", type=int, default=1)
     parser.add_argument("--sample-size", type=int, default=2)
+    parser.add_argument(
+        "--forward-hold",
+        type=float,
+        default=0.0,
+        help="seconds a node keeps a job it cannot place before forwarding it",
+    )
+    parser.add_argument(
+        "--forward-jitter",
+        type=float,
+        default=0.0,
+        help="fraction (0-1) by which each hold varies, uniformly",
+    )
     parser.add_argument("--time-limit", type=float, default=10_000.0)
     parser.add_argument(
         "--sweep",
@@ -231,6 +247,8 @@ def arguments_to_setup(args: argparse.Namespace) -> Setup:
         retry_interval=args.retry_interval,
         radius=args.radius,
         sample_size=args.sample_size,
+        forward_hold=args.forward_hold,
+        forward_jitter=args.forward_jitter,
         time_limit=args.time_limit,
         workload=args.workload,
     )
@@ -541,6 +559,8 @@ def main() -> None:
         "retry_interval": args.retry_interval,
         "radius": args.radius,
         "sample_size": args.sample_size,
+        "forward_hold": args.forward_hold,
+        "forward_jitter": args.forward_jitter,
         "time_limit": args.time_limit,
         "sweeps": sweeps,
     }

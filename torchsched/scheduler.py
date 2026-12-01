@@ -76,6 +76,8 @@ class _Job:
     last_heard: float = 0.0  # when the worker last confirmed it, if RUNNING
     # Schedulers that tried this job on its current lap, ending with this one.
     visited: tuple[NodeId, ...] = ()
+    # Not forwarded before this time (see `ForwardingPolicy.hold`).
+    hold_until: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -212,11 +214,14 @@ class Scheduler:
         self._lookup_id: str | None = None
         self._dirty = False  # something changed since the current round began
         self._retry_armed = False
+        self._hold_armed = False
+        self._now = 0.0
         self._leaving = False
         self._next_seq = 0
         self._next_id = 0
 
     def handle(self, event: Event, now: float) -> list[Action]:
+        self._now = now
         match event:
             case JobSubmitted(job):
                 return self._submitted(job)
@@ -240,6 +245,9 @@ class Scheduler:
                 return self._finished(sender, notice)
             case TimerFired(("retry",)):
                 return self._retry()
+            case TimerFired(("forward-hold",)):
+                self._hold_armed = False
+                return self._request_round()
             case TimerFired(("resend", *key)):
                 return self._resend(tuple(key))
             case Received(_, MembershipChanged(changes)):
@@ -331,6 +339,7 @@ class Scheduler:
             tracked.phase = _Phase.PENDING
             tracked.handoff_id = None
             tracked.visited = visited
+            tracked.hold_until = self._hold_until(job)
             return actions + self._request_round()
         # TODO: a second copy of a job this scheduler is placing, which only
         # happens after an abandoned handoff that had in fact arrived.
@@ -348,8 +357,14 @@ class Scheduler:
         return actions
 
     def _track(self, job: Job, visited: tuple[NodeId, ...]) -> None:
-        self._jobs[job.job_id] = _Job(job, self._next_seq, visited=visited)
+        self._jobs[job.job_id] = _Job(
+            job, self._next_seq, visited=visited, hold_until=self._hold_until(job)
+        )
         self._next_seq += 1
+
+    def _hold_until(self, job: Job) -> float:
+        hold = getattr(self.forwarding, "hold", None)
+        return self._now + (hold(job) if hold is not None else 0.0)
 
     def _plan(self, reply: LookupReply, now: float) -> list[Action]:
         if reply.lookup_id != self._lookup_id:
@@ -374,7 +389,7 @@ class Scheduler:
             request = ReserveRequest(request_id, tracked.job, assignment.group)
             actions += self._outbox.send(("reserve", request_id), assignment.node_id, request)
         if self.forwarding is not None:
-            actions += self._forward_unplaceable(pending, plan, candidates)
+            actions += self._forward_unplaceable(pending, plan, candidates, now)
         return actions + self._round_step_done()
 
     def _forward_unplaceable(
@@ -382,12 +397,15 @@ class Scheduler:
         pending: list[_Job],
         plan: list[Assignment],
         candidates: list[Status],
+        now: float,
     ) -> list[Action]:
         """
         Hand off pending jobs that no candidate has room for after `plan`.
 
         A job that fits but was left out (for example, behind a blocked
-        head under strict FIFO) stays: a later round here can place it.
+        head under strict FIFO) stays: a later round here can place it. So
+        does a job still within its hold time; a timer starts another round
+        when the earliest hold ends.
         """
         assert self.forwarding is not None
         free = {status.node_id: list(status.free_gpus) for status in candidates}
@@ -399,9 +417,13 @@ class Scheduler:
         live = self.ctx.live()
 
         actions: list[Action] = []
+        wake: float | None = None
         for tracked in pending:
             job = tracked.job
             if job.job_id in assigned or _has_room(job, candidates, free):
+                continue
+            if tracked.hold_until > now:
+                wake = min(wake, tracked.hold_until) if wake is not None else tracked.hold_until
                 continue
             hop = self.forwarding.next_hop(job, tracked.visited, neighbors, live)
             if hop is None:
@@ -415,6 +437,9 @@ class Scheduler:
         if actions:
             # Forwarding a blocked head can unblock the jobs behind it.
             self._dirty = True
+        if wake is not None and not self._hold_armed:
+            self._hold_armed = True
+            actions.append(SetTimer(("forward-hold",), max(wake - now, 0.0)))
         return actions
 
     def _apply_assumed(self, candidates: tuple[Status, ...]) -> list[Status]:
