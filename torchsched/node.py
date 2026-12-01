@@ -41,6 +41,7 @@ class NodeContext:
         self._rngs: dict[str, Random] = {}
         self._neighbors: Callable[[], frozenset[NodeId]] | None = None
         self._live: Callable[[], frozenset[NodeId]] | None = None
+        self._links: Callable[[], frozenset[NodeId]] | None = None
         self._local_status: Callable[[float], Status | None] | None = None
 
     @property
@@ -64,6 +65,12 @@ class NodeContext:
 
     def neighbors(self) -> frozenset[NodeId]:
         return _bound(self._neighbors, "neighbors")()
+
+    def links(self) -> frozenset[NodeId]:
+        """
+        Contacts in other neighborhoods, usable only for forwarding jobs.
+        """
+        return _bound(self._links, "links")()
 
     def live(self) -> frozenset[NodeId]:
         """
@@ -140,6 +147,7 @@ class Node:
 
         ctx._neighbors = membership.neighbors
         ctx._live = membership.live
+        ctx._links = membership.links
         ctx._local_status = worker.status if worker is not None else None
 
     @property

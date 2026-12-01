@@ -105,6 +105,9 @@ class CoordinatorMembership:
     def neighbors(self) -> frozenset[NodeId]:
         return self.live() - {self.ctx.node_id}
 
+    def links(self) -> frozenset[NodeId]:
+        return frozenset()
+
     # ==================================================
     # Events
     # ==================================================

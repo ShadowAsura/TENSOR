@@ -48,3 +48,6 @@ class StaticMembership:
 
     def neighbors(self) -> frozenset[NodeId]:
         return self._neighbors
+
+    def links(self) -> frozenset[NodeId]:
+        return frozenset()

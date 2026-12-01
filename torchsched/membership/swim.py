@@ -183,6 +183,9 @@ class SwimMembership:
             )
         return self._neighbors_cache[1]
 
+    def links(self) -> frozenset[NodeId]:
+        return frozenset()
+
     def rumor_lifetime(self) -> float:
         """
         How long, at most, a record keeps spreading at the current size:

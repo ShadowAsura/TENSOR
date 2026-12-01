@@ -177,6 +177,9 @@ class FakeMembership(Fake):
     def live(self):
         return frozenset({"ws-1", "n2", "n3"})
 
+    def links(self):
+        return frozenset({"far"})
+
     def view(self):
         return {}
 
@@ -280,9 +283,12 @@ def test_context_reads_are_bound_by_node():
     ctx = NodeContext(MIXED, incarnation=1, seed=42)
     with pytest.raises(RuntimeError):
         ctx.neighbors()
+    with pytest.raises(RuntimeError):
+        ctx.links()
 
     node, _ = make_node()
     assert node.ctx.neighbors() == frozenset({"n2", "n3"})
+    assert node.ctx.links() == frozenset({"far"})
     assert node.ctx.local_status(5.0).observed_at == 5.0
     assert node.node_id == "ws-1"
 
