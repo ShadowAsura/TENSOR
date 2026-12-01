@@ -10,7 +10,10 @@ from torchsched.node import NodeContext
 from torchsched.topology import FullMesh
 from torchsched.types.actions import Action, CancelTimer, Send, SetTimer
 from torchsched.types.events import Boot, Event, GatewayDirectory, Leave, Received, TimerFired
-from torchsched.types.messages import GatewayEnvelope, GatewayHint, Join, MembershipChanged
+from torchsched.types.messages import (
+    ClusterOffer, ClusterOfferAck, ClusterTransfer, ClusterTransferAck,
+    GatewayEnvelope, GatewayHint, Join, MembershipChanged,
+)
 from torchsched.types.models import GatewayRecord, Member, NodeId
 
 
@@ -24,7 +27,9 @@ class GatewayMembership:
     """
 
     name: ClassVar[str] = "gateway"
-    accepts: ClassVar[frozenset[type]] = frozenset({GatewayEnvelope, GatewayHint, GatewayDirectory})
+    accepts: ClassVar[frozenset[type]] = frozenset({
+        GatewayEnvelope, GatewayHint, GatewayDirectory, ClusterOffer, ClusterTransferAck,
+    })
 
     def __init__(self, ctx: NodeContext, cluster_id: str, *, election_interval: float = 0.25,
                  swim_options: dict | None = None):
@@ -44,6 +49,15 @@ class GatewayMembership:
         self._clusters: dict[NodeId, str] = {}
         self._timers: set[tuple[str, ...]] = set()
         self._hints: tuple[GatewayRecord, ...] = ()
+        # Pending relays retain no job ownership. Completed relays are kept
+        # briefly so a lost local acknowledgement cannot redirect a retry.
+        self._relays: dict[str, tuple[NodeId, NodeId, ClusterOffer]] = {}
+        self._relayed: dict[str, tuple[NodeId, ClusterOffer]] = {}
+        self._route_cursor = 0
+
+    def remember_peer(self, node_id: NodeId, cluster_id: str, address: str) -> None:
+        self._addresses[node_id] = address
+        self._clusters[node_id] = cluster_id
 
     def address_of(self, node_id: NodeId) -> str | None:
         if self._swim is not None:
@@ -77,12 +91,22 @@ class GatewayMembership:
                 self._addresses.clear()
                 self._clusters.clear()
                 return []
+            if len(event.key) == 2 and event.key[0] == "relay-expire":
+                self._relays.pop(event.key[1], None)
+                return []
+            if len(event.key) == 2 and event.key[0] == "relay-done":
+                self._relayed.pop(event.key[1], None)
+                return []
             if len(event.key) >= 3 and event.key[:2] == ("swim", str(self.generation)) and self._swim:
                 self._timers.discard(event.key)
                 return self._wrap(self._swim.handle(TimerFired(event.key[2:]), now))
             return []
         if isinstance(event, GatewayDirectory):
             return self._discover(event.records)
+        if isinstance(event, Received) and isinstance(event.msg, ClusterOffer):
+            return self._offer(event.sender, event.msg)
+        if isinstance(event, Received) and isinstance(event.msg, ClusterTransferAck):
+            return self._transfer_acked(event.sender, event.msg)
         if isinstance(event, Received) and isinstance(event.msg, GatewayHint):
             if event.sender in self.ctx.live():
                 self._hints = tuple(record for record in event.msg.records
@@ -101,6 +125,53 @@ class GatewayMembership:
             self._clusters[event.sender] = event.msg.cluster_id
             return self._wrap(self._swim.handle(Received(event.sender, message), now))
         return []
+
+    def _offer(self, sender: NodeId, offer: ClusterOffer) -> list[Action]:
+        completed = self._relayed.get(offer.handoff_id)
+        if completed is not None:
+            if completed == (sender, offer):
+                return [Send(sender, ClusterOfferAck(offer.job.job_id, offer.handoff_id, True))]
+            return []
+        pending = self._relays.get(offer.handoff_id)
+        if pending is not None:
+            origin, target, original = pending
+            if origin != sender or original != offer or not self.active:
+                return []
+            assert self.ctx.address is not None
+            return [Send(target, ClusterTransfer(offer.job, offer.handoff_id,
+                                                 offer.visited_clusters, self.ctx.address))]
+        valid = (self.active and sender in self.ctx.live() and offer.visited_clusters and
+                 offer.visited_clusters[-1] == self.cluster_id and
+                 len(set(offer.visited_clusters)) == len(offer.visited_clusters) and
+                 len(offer.visited_clusters) < self.ctx.max_cluster_visits)
+        choices = [(cluster, member.node_id) for cluster, members in self.view().items()
+                   if cluster not in offer.visited_clusters for member in members]
+        if not valid or not choices:
+            return [Send(sender, ClusterOfferAck(offer.job.job_id, offer.handoff_id, False))]
+        clusters = sorted({cluster for cluster, _ in choices})
+        selected = clusters[self._route_cursor % len(clusters)]
+        self._route_cursor += 1
+        target = min(node_id for cluster, node_id in choices if cluster == selected)
+        self._relays[offer.handoff_id] = (sender, target, offer)
+        assert self.ctx.address is not None
+        return [Send(target, ClusterTransfer(offer.job, offer.handoff_id, offer.visited_clusters,
+                                             self.ctx.address)),
+                SetTimer(("relay-expire", offer.handoff_id), 30.0)]
+
+    def _transfer_acked(self, sender: NodeId, ack: ClusterTransferAck) -> list[Action]:
+        pending = self._relays.get(ack.handoff_id)
+        if pending is None:
+            return []
+        origin, target, offer = pending
+        if sender != target or ack.job_id != offer.job.job_id:
+            return []
+        del self._relays[ack.handoff_id]
+        actions: list[Action] = [CancelTimer(("relay-expire", ack.handoff_id))]
+        if ack.accepted:
+            self._relayed[ack.handoff_id] = (origin, offer)
+            actions.append(SetTimer(("relay-done", ack.handoff_id), 60.0))
+        actions.append(Send(origin, ClusterOfferAck(ack.job_id, ack.handoff_id, ack.accepted)))
+        return actions
 
     def _elect(self, now: float) -> list[Action]:
         live = self.ctx.live() | {self.ctx.node_id}

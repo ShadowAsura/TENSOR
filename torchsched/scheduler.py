@@ -16,6 +16,11 @@ from torchsched.types.actions import Action, Observe, Send, SetTimer
 from torchsched.types.events import Event, JobSubmitted, Leave, Received, TimerFired
 from torchsched.types.messages import (
     CapacityAvailable,
+    ClusterForwardJob,
+    ClusterOffer,
+    ClusterOfferAck,
+    ClusterTransfer,
+    ClusterTransferAck,
     FinishedAck,
     ForwardAck,
     ForwardJob,
@@ -73,9 +78,12 @@ class _Job:
     reservation_id: ReservationId | None = None
     request_id: str | None = None  # the ReserveRequest in flight, if RESERVING
     handoff_id: str | None = None  # the ForwardJob in flight, if FORWARDING
+    handoff_kind: str = "forward"
+    handoff_to: NodeId | None = None
     last_heard: float = 0.0  # when the worker last confirmed it, if RUNNING
     # Schedulers that tried this job on its current lap, ending with this one.
     visited: tuple[NodeId, ...] = ()
+    visited_clusters: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -167,6 +175,7 @@ class Scheduler:
         {
             JobSubmitted,
             ForwardJob,
+            ClusterForwardJob,
             CapacityAvailable,
             LookupReply,
             ReserveReply,
@@ -175,6 +184,8 @@ class Scheduler:
             ForwardAck,
             Heartbeat,
             MembershipChanged,
+            ClusterOfferAck,
+            ClusterTransfer,
         }
     )
 
@@ -222,8 +233,14 @@ class Scheduler:
                 return self._submitted(job)
             case Received(sender, ForwardJob() as forward):
                 return self._received_forward(sender, forward)
+            case Received(sender, ClusterForwardJob() as forward):
+                return self._received_forward(sender, forward)
             case Received(_, ForwardAck(job_id, handoff_id)):
                 return self._forward_acked(job_id, handoff_id)
+            case Received(sender, ClusterOfferAck() as ack):
+                return self._cluster_offer_acked(sender, ack)
+            case Received(sender, ClusterTransfer() as transfer):
+                return self._received_cluster_transfer(sender, transfer)
             case Received(_, CapacityAvailable()):
                 return self._request_round()
             case Received(_, LookupReply() as reply):
@@ -295,6 +312,8 @@ class Scheduler:
         for tracked in self._pending():
             # Waiting ends the lap; if still unplaceable, start a new one.
             tracked.visited = (self.ctx.node_id,)
+            if self.ctx.cluster_id is not None:
+                tracked.visited_clusters = (self.ctx.cluster_id,)
             actions.append(
                 Observe(PlacementRetried(tracked.job.job_id, "no capacity found"))
             )
@@ -310,7 +329,7 @@ class Scheduler:
         self._track(job, (self.ctx.node_id,))
         return [Observe(JobAccepted(job.job_id)), *self._request_round()]
 
-    def _received_forward(self, sender: NodeId, forward: ForwardJob) -> list[Action]:
+    def _received_forward(self, sender: NodeId, forward: ForwardJob | ClusterForwardJob) -> list[Action]:
         job = forward.job
         # Acknowledge even duplicates: the sender's earlier ack may be lost.
         actions: list[Action] = [Send(sender, ForwardAck(job.job_id, forward.handoff_id))]
@@ -322,15 +341,17 @@ class Scheduler:
         if tracked is None:
             # Not counted as accepted again: it entered the system elsewhere.
             self._track(job, visited)
+            self._jobs[job.job_id].visited_clusters = getattr(forward, "visited_clusters", ()) or self._initial_clusters()
             return actions + self._request_round()
         if tracked.phase is _Phase.FORWARDING:
             # Our handoff got through (only its ack is missing), and the job
             # has come back around the ring. It is ours again.
             assert tracked.handoff_id is not None
-            actions += self._outbox.acknowledged(("forward", tracked.handoff_id))
+            actions += self._outbox.acknowledged((tracked.handoff_kind, tracked.handoff_id))
             tracked.phase = _Phase.PENDING
             tracked.handoff_id = None
             tracked.visited = visited
+            tracked.visited_clusters = getattr(forward, "visited_clusters", ()) or self._initial_clusters()
             return actions + self._request_round()
         # TODO: a second copy of a job this scheduler is placing, which only
         # happens after an abandoned handoff that had in fact arrived.
@@ -348,8 +369,71 @@ class Scheduler:
         return actions
 
     def _track(self, job: Job, visited: tuple[NodeId, ...]) -> None:
-        self._jobs[job.job_id] = _Job(job, self._next_seq, visited=visited)
+        self._jobs[job.job_id] = _Job(job, self._next_seq, visited=visited,
+                                      visited_clusters=self._initial_clusters())
         self._next_seq += 1
+
+    def _initial_clusters(self) -> tuple[str, ...]:
+        return (self.ctx.cluster_id,) if self.ctx.cluster_id is not None else ()
+
+    def _local_forward(self, tracked: _Job, visited: tuple[NodeId, ...]) -> ForwardJob | ClusterForwardJob:
+        assert tracked.handoff_id is not None
+        if self.ctx.cluster_id is not None:
+            return ClusterForwardJob(tracked.job, visited, tracked.handoff_id, tracked.visited_clusters)
+        return ForwardJob(tracked.job, visited, tracked.handoff_id)
+
+    def _offer_cluster(self, tracked: _Job) -> list[Action]:
+        cluster = self.ctx.cluster_id
+        if cluster is None or len(tracked.visited_clusters) >= self.ctx.max_cluster_visits:
+            return []
+        gateway = min(self.ctx.live() | {self.ctx.node_id})
+        tracked.phase = _Phase.FORWARDING
+        tracked.handoff_id = self._new_id("cluster")
+        tracked.handoff_kind = "cluster"
+        tracked.handoff_to = gateway
+        offer = ClusterOffer(tracked.job, tracked.handoff_id, tracked.visited_clusters)
+        return [*self._outbox.send(("cluster", tracked.handoff_id), gateway, offer),
+                Observe(JobForwarded(tracked.job.job_id, gateway))]
+
+    def _cluster_offer_acked(self, sender: NodeId, ack: ClusterOfferAck) -> list[Action]:
+        tracked = self._jobs.get(ack.job_id)
+        if (tracked is None or tracked.phase is not _Phase.FORWARDING or
+                tracked.handoff_kind != "cluster" or tracked.handoff_id != ack.handoff_id or
+                tracked.handoff_to != sender):
+            return []
+        actions = self._outbox.acknowledged(("cluster", ack.handoff_id))
+        if ack.accepted:
+            del self._jobs[ack.job_id]
+            return actions + self._round_step_done()
+        tracked.phase = _Phase.PENDING
+        tracked.handoff_id = None
+        tracked.handoff_to = None
+        # No destination is currently available; wait for the retry interval.
+        self._dirty = False
+        return actions + self._round_step_done()
+
+    def _received_cluster_transfer(self, sender: NodeId, transfer: ClusterTransfer) -> list[Action]:
+        cluster = self.ctx.cluster_id
+        valid = (not self._leaving and cluster is not None and cluster not in transfer.visited_clusters and
+                 len(set(transfer.visited_clusters)) == len(transfer.visited_clusters) and
+                 0 < len(transfer.visited_clusters) < self.ctx.max_cluster_visits)
+        ack = Send(sender, ClusterTransferAck(transfer.job.job_id, transfer.handoff_id, valid))
+        if not valid or transfer.handoff_id in self._handoffs_seen or transfer.job.job_id in self._done:
+            return [ack]
+        self._handoffs_seen.add(transfer.handoff_id)
+        tracked = self._jobs.get(transfer.job.job_id)
+        if tracked is None:
+            self._track(transfer.job, (self.ctx.node_id,))
+            self._jobs[transfer.job.job_id].visited_clusters = (*transfer.visited_clusters, cluster)
+            return [ack, *self._request_round()]
+        if tracked.phase is _Phase.FORWARDING and tracked.handoff_id is not None:
+            actions = self._outbox.acknowledged((tracked.handoff_kind, tracked.handoff_id))
+            tracked.phase = _Phase.PENDING
+            tracked.handoff_id = None
+            tracked.visited = (self.ctx.node_id,)
+            tracked.visited_clusters = (*transfer.visited_clusters, cluster)
+            return [ack, *actions, *self._request_round()]
+        return [ack]
 
     def _plan(self, reply: LookupReply, now: float) -> list[Action]:
         if reply.lookup_id != self._lookup_id:
@@ -373,7 +457,7 @@ class Scheduler:
             self._reserving[request_id] = assignment.job_id
             request = ReserveRequest(request_id, tracked.job, assignment.group)
             actions += self._outbox.send(("reserve", request_id), assignment.node_id, request)
-        if self.forwarding is not None:
+        if self.forwarding is not None or self.ctx.cluster_id is not None:
             actions += self._forward_unplaceable(pending, plan, candidates)
         return actions + self._round_step_done()
 
@@ -389,7 +473,6 @@ class Scheduler:
         A job that fits but was left out (for example, behind a blocked
         head under strict FIFO) stays: a later round here can place it.
         """
-        assert self.forwarding is not None
         free = {status.node_id: list(status.free_gpus) for status in candidates}
         for assignment in plan:
             job = self._jobs[assignment.job_id].job
@@ -403,13 +486,17 @@ class Scheduler:
             job = tracked.job
             if job.job_id in assigned or _has_room(job, candidates, free):
                 continue
-            hop = self.forwarding.next_hop(job, tracked.visited, neighbors, live)
+            hop = (self.forwarding.next_hop(job, tracked.visited, neighbors, live)
+                   if self.forwarding is not None else None)
             if hop is None:
+                actions += self._offer_cluster(tracked)
                 continue  # lap over; wait for the retry timer
             # Keep the job until the hop acknowledges it, in case this is lost.
             tracked.phase = _Phase.FORWARDING
             tracked.handoff_id = self._new_id("handoff")
-            forward = ForwardJob(job, tracked.visited, tracked.handoff_id)
+            tracked.handoff_kind = "forward"
+            tracked.handoff_to = hop
+            forward = self._local_forward(tracked, tracked.visited)
             actions += self._outbox.send(("forward", tracked.handoff_id), hop, forward)
             actions.append(Observe(JobForwarded(job.job_id, hop)))
         if actions:
@@ -549,7 +636,7 @@ class Scheduler:
         if tracked.phase is _Phase.STARTING and tracked.reservation_id is not None:
             return self._outbox.acknowledged(("start", tracked.reservation_id))
         if tracked.phase is _Phase.FORWARDING and tracked.handoff_id is not None:
-            return self._outbox.acknowledged(("forward", tracked.handoff_id))
+            return self._outbox.acknowledged((tracked.handoff_kind, tracked.handoff_id))
         return []
 
     # ==================================================
@@ -579,11 +666,11 @@ class Scheduler:
             if tracked is not None and tracked.reservation_id != ident:
                 tracked = None
             # `held` stays: the job may be running, and its finish still counts.
-        elif kind == "forward":
+        elif kind in ("forward", "cluster"):
             # With dynamic membership, the ring closes around a dead
             # successor once membership notices; with static membership,
             # the next lap tries the same node again.
-            assert isinstance(abandoned.msg, ForwardJob)
+            assert isinstance(abandoned.msg, (ForwardJob, ClusterForwardJob, ClusterOffer))
             tracked = self._jobs.get(abandoned.msg.job.job_id)
             if tracked is not None and tracked.handoff_id != ident:
                 tracked = None
@@ -702,7 +789,9 @@ class Scheduler:
             tracked.phase = _Phase.FORWARDING
             tracked.visited = visited
             tracked.handoff_id = self._new_id("handoff")
-            forward = ForwardJob(tracked.job, visited, tracked.handoff_id)
+            tracked.handoff_kind = "forward"
+            tracked.handoff_to = hop
+            forward = self._local_forward(tracked, visited)
             actions += self._outbox.send(("forward", tracked.handoff_id), hop, forward)
             actions.append(Observe(JobForwarded(tracked.job.job_id, hop)))
         return actions

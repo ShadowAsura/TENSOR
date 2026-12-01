@@ -2,9 +2,13 @@ import pytest
 
 from torchsched.hierarchy.gateway import GatewayMembership
 from torchsched.node import NodeContext
+from torchsched.codec import encode
 from torchsched.runtime.assignment import SQLiteAssignments
-from torchsched.types.events import Boot, TimerFired
-from torchsched.types.models import GatewayRecord, NodeSpec
+from torchsched.types.actions import Send
+from torchsched.types.events import Boot, GatewayDirectory, Received, TimerFired
+from torchsched.types.messages import (ClusterOffer, ClusterOfferAck, ClusterTransfer,
+                                       ClusterTransferAck, GatewayEnvelope, JoinReply)
+from torchsched.types.models import GatewayRecord, Job, Member, NodeSpec
 
 
 def test_gateway_election_reelects_with_new_overlay_incarnation():
@@ -59,3 +63,57 @@ def test_gateway_bootstrap_response_is_bounded_and_excludes_local_cluster(tmp_pa
         assert all(peer.cluster_id != assignment.cluster_id for peer in peers)
     assert len(peers) == 3
     assert len(store.gateways(now=2)) == 8
+
+
+def test_gateway_acknowledges_retried_offer_without_forwarding_it_again():
+    ctx = NodeContext(NodeSpec("a"), 1, 0, "http://a")
+    ctx.cluster_id = "cluster-0"
+    ctx._live = lambda: frozenset({"a", "b"})
+    gateway = GatewayMembership(ctx, "cluster-0")
+    gateway.handle(Boot(), 0)
+    peer = GatewayRecord("cluster-1", "c", "http://c", 1, 1)
+    gateway.handle(GatewayDirectory((peer,)), 0)
+    join_reply = JoinReply((Member("c", boot=1, address="http://c"),))
+    gateway.handle(Received("c", GatewayEnvelope("cluster-1", "http://c", encode(join_reply).decode())), 0)
+    job = Job("j", 1, 0, {"A100": 1})
+    offer = ClusterOffer(job, "b:1:cluster-1", ("cluster-0",))
+    actions = gateway.handle(Received("b", offer), 0)
+    assert any(isinstance(a, Send) and isinstance(a.msg, ClusterTransfer) and a.to == "c" for a in actions)
+    assert gateway.handle(Received("wrong", ClusterTransferAck("j", offer.handoff_id, True)), 0) == []
+    ack = gateway.handle(Received("c", ClusterTransferAck("j", offer.handoff_id, True)), 0)
+    assert any(isinstance(a, Send) and a.msg == ClusterOfferAck("j", offer.handoff_id, True) for a in ack)
+    retry = gateway.handle(Received("b", offer), 1)
+    assert retry == [Send("b", ClusterOfferAck("j", offer.handoff_id, True))]
+
+
+def test_gateway_rejects_exhausted_cluster_budget():
+    ctx = NodeContext(NodeSpec("a"), 1, 0, "http://a")
+    ctx.cluster_id = "cluster-0"
+    ctx.max_cluster_visits = 1
+    ctx._live = lambda: frozenset({"a"})
+    gateway = GatewayMembership(ctx, "cluster-0")
+    gateway.handle(Boot(), 0)
+    offer = ClusterOffer(Job("j", 1, 0, {"A100": 1}), "h", ("cluster-0",))
+    assert gateway.handle(Received("a", offer), 0) == [Send("a", ClusterOfferAck("j", "h", False))]
+
+
+def test_gateway_rotates_across_unvisited_clusters():
+    ctx = NodeContext(NodeSpec("a"), 1, 0, "http://a")
+    ctx.cluster_id = "cluster-0"
+    ctx._live = lambda: frozenset({"a"})
+    gateway = GatewayMembership(ctx, "cluster-0")
+    gateway.handle(Boot(), 0)
+    peers = (GatewayRecord("cluster-1", "b", "http://b", 1, 1),
+             GatewayRecord("cluster-2", "c", "http://c", 1, 1))
+    gateway.handle(GatewayDirectory(peers), 0)
+    members = (Member("b", boot=1, address="http://b"), Member("c", boot=1, address="http://c"))
+    for peer in peers:
+        reply = GatewayEnvelope(peer.cluster_id, peer.address, encode(JoinReply(members)).decode())
+        gateway.handle(Received(peer.node_id, reply), 0)
+    job = Job("j", 1, 0, {"A100": 1})
+    targets = []
+    for handoff_id in ("h1", "h2"):
+        actions = gateway.handle(Received("a", ClusterOffer(job, handoff_id, ("cluster-0",))), 0)
+        targets.extend(action.to for action in actions if isinstance(action, Send)
+                       and isinstance(action.msg, ClusterTransfer))
+    assert targets == ["b", "c"]

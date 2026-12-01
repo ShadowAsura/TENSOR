@@ -55,6 +55,39 @@ class GatewayHint(Message):
     records: tuple[GatewayRecord, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class ClusterOffer(Message):
+    """Ask the local gateway to transfer a job to another cluster."""
+
+    job: Job
+    handoff_id: str
+    visited_clusters: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ClusterOfferAck(Message):
+    job_id: JobId
+    handoff_id: str
+    accepted: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ClusterTransfer(Message):
+    """Transfer ownership from a gateway to a remote gateway's scheduler."""
+
+    job: Job
+    handoff_id: str
+    visited_clusters: tuple[str, ...]
+    source_address: str
+
+
+@dataclass(frozen=True, slots=True)
+class ClusterTransferAck(Message):
+    job_id: JobId
+    handoff_id: str
+    accepted: bool
+
+
 # ==================================================
 # Worker protocol: scheduler <-> worker
 # ==================================================
@@ -244,6 +277,16 @@ class ForwardJob(Message):
     # Unique per handoff and repeated when the same handoff is resent, so the
     # receiver can tell a resend (ignore) from the job coming around again.
     handoff_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ClusterForwardJob(Message):
+    """A local scheduler handoff that preserves the cluster visit history."""
+
+    job: Job
+    visited: tuple[NodeId, ...]
+    handoff_id: str
+    visited_clusters: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)

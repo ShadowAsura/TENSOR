@@ -38,6 +38,9 @@ class NodeContext:
         # How other nodes reach this one, for membership to advertise. None
         # when every runtime already knows it (for example, the simulator).
         self.address = address
+        # Set by hierarchical bootstrap; flat nodes have no cluster routing.
+        self.cluster_id: str | None = None
+        self.max_cluster_visits: int = 8
         self._seed = seed
         self._rngs: dict[str, Random] = {}
         self._neighbors: Callable[[], frozenset[NodeId]] | None = None

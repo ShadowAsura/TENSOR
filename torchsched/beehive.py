@@ -6,7 +6,7 @@ from torchsched.placement.first_fit import FirstFit
 from torchsched.scheduler import Scheduler, _Phase
 from torchsched.types.actions import CancelTimer, Observe, Send, SetTimer
 from torchsched.types.events import Leave, Received, TimerFired
-from torchsched.types.messages import ForwardJob, ReleaseReply, ReleaseRequest, ReserveReply, ReserveRequest
+from torchsched.types.messages import ReleaseReply, ReleaseRequest, ReserveReply, ReserveRequest
 from torchsched.types.metrics import JobForwarded, PlacementRetried, ReservationRejected
 
 
@@ -187,11 +187,16 @@ class BeehiveScheduler(Scheduler):
             return []
         hop = self.forwarding.next_hop(tracked.job, tracked.visited, self.ctx.neighbors(), self.ctx.live())
         if hop is None:
-            return []
+            actions = self._offer_cluster(tracked)
+            if actions:
+                self._blocked.discard(job_id)
+            return actions
         self._blocked.discard(job_id)
         tracked.phase = _Phase.FORWARDING
         tracked.handoff_id = self._new_id("handoff")
-        msg = ForwardJob(tracked.job, tracked.visited, tracked.handoff_id)
+        tracked.handoff_kind = "forward"
+        tracked.handoff_to = hop
+        msg = self._local_forward(tracked, tracked.visited)
         actions = self._outbox.send(("forward", tracked.handoff_id), hop, msg)
         return [*actions, Observe(JobForwarded(job_id, hop))]
 
@@ -205,6 +210,8 @@ class BeehiveScheduler(Scheduler):
             self._blocked.discard(job_id)
             self._arrived[job_id] = self._now
             tracked.visited = (self.ctx.node_id,)
+            if self.ctx.cluster_id is not None:
+                tracked.visited_clusters = (self.ctx.cluster_id,)
             actions.append(Observe(PlacementRetried(job_id, "no capacity found")))
         actions += self._request_round()
         return actions + self._round_step_done()
@@ -224,6 +231,14 @@ class BeehiveScheduler(Scheduler):
             self._arrived.pop(job_id, None)
             self._blocked.discard(job_id)
             self._route_pending.discard(job_id)
+        return actions
+
+    def _cluster_offer_acked(self, sender, ack):
+        actions = super()._cluster_offer_acked(sender, ack)
+        if ack.job_id not in self._jobs:
+            self._arrived.pop(ack.job_id, None)
+            self._blocked.discard(ack.job_id)
+            self._route_pending.discard(ack.job_id)
         return actions
 
     def _stop_in_flight(self, tracked):

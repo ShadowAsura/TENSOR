@@ -327,9 +327,19 @@ if the introducer is temporarily unavailable. `GET /metrics` reports gateway
 status and its cluster-level view. The introducer remains a single point of
 failure for new assignments and fresh bootstrap records.
 
-Intercluster job routing is not implemented yet, so jobs cannot use capacity
-in another group. The simulator does not yet bootstrap groups or maintain the
-gateway directory. Do not use this mode when jobs need remote capacity.
+When local forwarding is exhausted, the scheduler asks its local gateway to
+transfer the job to another cluster. The originating scheduler retains the
+job until the destination scheduler acknowledges ownership. Gateway relays
+retry on lost messages and cycle through known remote clusters; if none is
+available, the job waits and retries. `--max-cluster-visits` bounds the
+number of distinct clusters in one attempt, including the starting cluster
+(default 8). Set the same limit on all nodes. After an unsuccessful attempt,
+a later retry may revisit clusters. As with other handoffs, a lost response
+or failed node can cause duplicate executions. Independent scheduler copies
+may each report completion, so clients must deduplicate by job ID.
+
+The simulator does not yet bootstrap groups or maintain the gateway directory,
+so hierarchical comparisons currently require the HTTP runtime.
 
 See [ROADMAP.md](ROADMAP.md) for what is done and what is next.
 

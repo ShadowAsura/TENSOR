@@ -69,7 +69,7 @@ from torchsched.types.events import (
     Received,
     TimerFired,
 )
-from torchsched.types.messages import GatewayEnvelope, Message
+from torchsched.types.messages import ClusterTransfer, ClusterTransferAck, GatewayEnvelope, Message
 from torchsched.types.models import GatewayRecord, Job, NodeId, ReservationId
 
 log = logging.getLogger(__name__)
@@ -121,11 +121,14 @@ class HttpRuntime:
         assignment_store: SQLiteAssignments | None = None,
         assignment_url: str | None = None,
         gateway_factory: Callable[[NodeContext, str], GatewayRole] = GatewayMembership,
+        max_cluster_visits: int = 8,
     ):
         if execution_scale <= 0:
             raise ValueError("execution_scale must be positive")
         if leave_grace < 0:
             raise ValueError("leave_grace must be nonnegative")
+        if isinstance(max_cluster_visits, bool) or not isinstance(max_cluster_visits, int) or max_cluster_visits < 1:
+            raise ValueError("max_cluster_visits must be a positive integer")
         self.leave_grace = leave_grace
         self.assignment_store = assignment_store
         self.assignment_url = assignment_url.rstrip("/") if assignment_url else None
@@ -135,6 +138,7 @@ class HttpRuntime:
         self._leave_lock = asyncio.Lock()
         self.left = False  # left the cluster: no longer handles events
         self.node = node
+        self.node.ctx.max_cluster_visits = max_cluster_visits
         self.addresses = {node_id: url.rstrip("/") for node_id, url in addresses.items()}
         self.execution_scale = execution_scale
         self._client = client
@@ -233,6 +237,7 @@ class HttpRuntime:
                     log.warning("assignment service unavailable: %s", error)
                     await asyncio.sleep(1.0)
         self.cluster_id = assignment.cluster_id
+        self.node.ctx.cluster_id = assignment.cluster_id
         self.node.ctx.address = address
         local = {peer.node_id: peer.address for peer in peers
                  if peer.node_id != self.node_id and peer.address}
@@ -411,7 +416,7 @@ class HttpRuntime:
         kind = type(msg).__name__
         # Hierarchical bootstrap addresses are only initial contacts. A
         # restarted member may advertise a new address through local SWIM.
-        if isinstance(msg, GatewayEnvelope) and self.node.gateway is not None:
+        if isinstance(msg, (GatewayEnvelope, ClusterTransfer, ClusterTransferAck)) and self.node.gateway is not None:
             url = self.node.gateway.address_of(to)
         elif self.cluster_id is not None:
             url = self.node.address_of(to) or self.addresses.get(to)
@@ -601,6 +606,20 @@ def create_app(runtime: HttpRuntime) -> FastAPI:
             if (runtime.cluster_id is None or runtime.node.gateway is None
                     or request.headers.get(CLUSTER_HEADER) != msg.cluster_id):
                 raise HTTPException(409, "invalid gateway cluster")
+        elif isinstance(msg, (ClusterTransfer, ClusterTransferAck)):
+            origin_cluster = request.headers.get(CLUSTER_HEADER)
+            gateway = runtime.node.gateway
+            if (runtime.cluster_id is None or gateway is None or not origin_cluster
+                    or origin_cluster == runtime.cluster_id):
+                raise HTTPException(409, "invalid intercluster transfer")
+            if isinstance(msg, ClusterTransfer):
+                if not gateway.active or not msg.visited_clusters or msg.visited_clusters[-1] != origin_cluster:
+                    raise HTTPException(409, "gateway is unavailable or transfer origin is invalid")
+                try:
+                    address = _bootstrap_address(msg.source_address)
+                except ValueError as error:
+                    raise HTTPException(422, str(error)) from None
+                gateway.remember_peer(sender, origin_cluster, address)
         elif runtime.cluster_id is not None and request.headers.get(CLUSTER_HEADER) != runtime.cluster_id:
             raise HTTPException(409, "sender belongs to a different local cluster")
         runtime.messages_received[type(msg).__name__] += 1
@@ -791,6 +810,8 @@ def main() -> None:
     parser.add_argument("--assignment-db", help="enable the assignment service using this SQLite file")
     parser.add_argument("--local-cluster-size", type=int, help="maximum members per local cluster")
     parser.add_argument("--assignment-url", help="introducer base URL for local SWIM bootstrap")
+    parser.add_argument("--max-cluster-visits", type=int, default=8,
+                        help="maximum clusters per placement attempt, including the starting cluster")
     parser.add_argument("--node-spec", help="JSON file describing this worker (id and gpus)")
     parser.add_argument("--advertise-address", help="this node's HTTP base URL for other nodes")
     args = parser.parse_args()
@@ -811,6 +832,7 @@ def main() -> None:
         assignment_store=(SQLiteAssignments(args.assignment_db, args.local_cluster_size)
                           if args.assignment_db is not None else None),
         assignment_url=args.assignment_url,
+        max_cluster_visits=args.max_cluster_visits,
         node_spec=json.loads(Path(args.node_spec).read_text()) if args.node_spec else None,
         advertised_address=args.advertise_address,
     )
