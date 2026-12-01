@@ -16,6 +16,7 @@ from torchsched.runtime.http import SENDER_HEADER, CLUSTER_HEADER, HttpRuntime, 
 from torchsched.runtime.assignment import SQLiteAssignments
 from torchsched.codec import encode
 from torchsched.types.messages import Ping
+from torchsched.scenarios import MessageLoss
 
 CENTRALIZED = {
     "design": "centralized",
@@ -278,6 +279,76 @@ def test_new_nodes_find_each_other_when_previous_local_peer_is_down(tmp_path):
             for runtime in nodes:
                 await runtime.close()
             await introducer.close()
+            await client.aclose()
+    asyncio.run(run())
+
+
+def test_gateway_overlay_discovers_clusters_and_replaces_failed_gateway(tmp_path):
+    async def run():
+        config = {"design": "gossip", "gossip": {
+            "membership": {"kind": "swim", "period": 0.1, "ping_timeout": 0.03,
+                           "suspicion_timeout": 0.2, "join_retry": 0.1},
+            "topology": "stable-ring", "interval": 0.1, "max_staleness": 1, "retry_interval": 0.1,
+        }}
+        spec = lambda name: {"id": name, "gpus": [{"gpu_type": "L40", "count": 2, "vram_gb": 48}]}
+        transport = RoutingTransport()
+        client = httpx.AsyncClient(transport=transport, timeout=0.3)
+        store = SQLiteAssignments(tmp_path / "gateway.sqlite", 2)
+        intro = HttpRuntime(from_config(GOSSIP)[0], {}, assignment_store=store, client=client)
+        runtimes = {name: load_runtime(config, name, node_spec=spec(name), advertised_address=f"http://{name}",
+                                      assignment_url="http://intro", client=client, fault_injection=True)
+                    for name in ("a", "b", "c", "d")}
+        transport.apps["intro"] = create_app(intro)
+        for name, runtime in runtimes.items():
+            transport.apps[name] = create_app(runtime)
+
+        async def wait_for(predicate, timeout=10):
+            deadline = asyncio.get_running_loop().time() + timeout
+            while not predicate():
+                if asyncio.get_running_loop().time() > deadline:
+                    pytest.fail("gateway overlay did not converge")
+                await asyncio.sleep(0.05)
+
+        try:
+            await intro.start()
+            for runtime in runtimes.values():
+                await runtime.start()
+            await wait_for(lambda: runtimes["a"].node.gateway.active and
+                           not runtimes["b"].node.gateway.active and
+                           runtimes["c"].node.gateway.active and
+                           not runtimes["d"].node.gateway.active and
+                           "cluster-1" in runtimes["a"].node.gateway.view() and
+                           "cluster-0" in runtimes["c"].node.gateway.view())
+            # A local partition can elect two gateways; a healed view must
+            # converge back to one without suppressing the cluster entirely.
+            runtimes["a"].inject([MessageLoss(receivers=frozenset({"b"}))])
+            runtimes["b"].inject([MessageLoss(receivers=frozenset({"a"}))])
+            await wait_for(lambda: runtimes["a"].node.gateway.active and
+                           runtimes["b"].node.gateway.active and any(
+                               member.node_id == "b" for member in
+                               runtimes["c"].node.gateway.view().get("cluster-0", ())))
+            runtimes["a"].inject([])
+            runtimes["b"].inject([])
+            await wait_for(lambda: runtimes["a"].node.gateway.active and
+                           not runtimes["b"].node.gateway.active)
+            await wait_for(lambda: any(record.node_id == "c" for record in runtimes["b"].node.gateway._hints))
+            # The replacement can bootstrap from local hints while the
+            # introducer is unavailable.
+            del transport.apps["intro"]
+            await runtimes["a"].close()  # crash, with no graceful departure
+            del transport.apps["a"]
+            await wait_for(lambda: runtimes["b"].node.gateway.active and any(
+                member.node_id == "b" for member in runtimes["c"].node.gateway.view().get("cluster-0", ())))
+            await wait_for(lambda: all(member.node_id != "a" for member in
+                                       runtimes["c"].node.gateway.view().get("cluster-0", ())))
+            assert runtimes["b"].metrics()["gateway"]["active"]
+            # Existing SWIM membership remains usable while bootstrap is down.
+            await asyncio.sleep(0.7)
+            assert "cluster-1" in runtimes["b"].node.gateway.view()
+        finally:
+            for runtime in runtimes.values():
+                await runtime.close()
+            await intro.close()
             await client.aclose()
     asyncio.run(run())
 

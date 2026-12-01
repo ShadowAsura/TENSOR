@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from torchsched.types.actions import TimerKey
 from torchsched.types.messages import Message
-from torchsched.types.models import Job, NodeId, ReservationId
+from torchsched.types.models import GatewayRecord, Job, NodeId, ReservationId
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,4 +64,11 @@ class ExecutionFinished:
     reason: str | None = None
 
 
-Event = Boot | Leave | Received | TimerFired | JobSubmitted | ExecutionFinished
+@dataclass(frozen=True, slots=True)
+class GatewayDirectory:
+    """A runtime-delivered snapshot of gateway bootstrap endpoints."""
+
+    records: tuple[GatewayRecord, ...]
+
+
+Event = Boot | Leave | Received | TimerFired | JobSubmitted | ExecutionFinished | GatewayDirectory

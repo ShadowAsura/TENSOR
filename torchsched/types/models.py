@@ -18,6 +18,17 @@ GroupIndex = int
 
 
 @dataclass(frozen=True, slots=True)
+class GatewayRecord:
+    """A gateway endpoint advertised to other local clusters."""
+
+    cluster_id: str
+    node_id: NodeId
+    address: str
+    incarnation: int
+    generation: int
+
+
+@dataclass(frozen=True, slots=True)
 class GpuGroup:
     """
     Identical GPUs on one node that a single job may span.

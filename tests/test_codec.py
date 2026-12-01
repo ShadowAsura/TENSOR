@@ -18,6 +18,8 @@ from torchsched.types.messages import (
     FinishedAck,
     ForwardAck,
     ForwardJob,
+    GatewayEnvelope,
+    GatewayHint,
     Heartbeat,
     JobFinished,
     Join,
@@ -40,7 +42,7 @@ from torchsched.types.messages import (
     StatusChanged,
     StatusPush,
 )
-from torchsched.types.models import GpuGroup, Job, Member, MemberState, NodeSpec, Status
+from torchsched.types.models import GatewayRecord, GpuGroup, Job, Member, MemberState, NodeSpec, Status
 
 SPEC = NodeSpec("w1", [GpuGroup("A100", 2, 80.0), GpuGroup("L40", 1, 48.0)])
 STATUS = Status(SPEC, (1, 0), incarnation=2, version=7, observed_at=3.25)
@@ -68,6 +70,8 @@ SAMPLES = {
     LookupReply: LookupReply("l1", (STATUS,)),
     ForwardJob: ForwardJob(JOB, ("a", "b"), "a:1:handoff-3"),
     ForwardAck: ForwardAck("j1", "a:1:handoff-3"),
+    GatewayEnvelope: GatewayEnvelope("cluster-0", "http://w1", '{"type":"Ping","body":{"seq":"s","updates":[]}}'),
+    GatewayHint: GatewayHint((GatewayRecord("cluster-1", "w2", "http://w2", 2, 1),)),
     Ping: Ping("w1:1:3", (MEMBER, LEFT)),
     PingReq: PingReq("w1:1:4", "w2", (MEMBER,)),
     Ack: Ack("w1:1:4", "w2", ()),

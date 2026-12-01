@@ -318,10 +318,18 @@ leaves gracefully. A restarted node keeps its assignment unless it previously
 left. Assignment fencing uses node incarnations derived from boot time, so
 restarts of the same node ID require a strictly later system clock.
 
-This is only the local-membership stage of hierarchical networking: groups
-are currently isolated, with no intercluster gateway or job routing. The
-simulator does not yet bootstrap groups this way. Do not use this mode when jobs need
-capacity in another group.
+Each local group elects the smallest live node ID as its gateway. Gateways
+register expiring bootstrap records with the introducer and run a separate
+SWIM overlay. Membership views can disagree during failures or partitions,
+so a group can temporarily have multiple gateways. Each gateway shares a
+few remote bootstrap contacts locally; a replacement can use those contacts
+if the introducer is temporarily unavailable. `GET /metrics` reports gateway
+status and its cluster-level view. The introducer remains a single point of
+failure for new assignments and fresh bootstrap records.
+
+Intercluster job routing is not implemented yet, so jobs cannot use capacity
+in another group. The simulator does not yet bootstrap groups or maintain the
+gateway directory. Do not use this mode when jobs need remote capacity.
 
 See [ROADMAP.md](ROADMAP.md) for what is done and what is next.
 

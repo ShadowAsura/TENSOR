@@ -10,6 +10,7 @@ from random import Random
 from torchsched.interfaces.component import (
     Component,
     DisseminationRole,
+    GatewayRole,
     MembershipRole,
     SchedulerRole,
     WorkerRole,
@@ -113,15 +114,17 @@ class Node:
         dissemination: DisseminationRole,
         scheduler: SchedulerRole | None = None,
         worker: WorkerRole | None = None,
+        gateway: GatewayRole | None = None,
     ):
         self.ctx = ctx
         self.worker = worker
         self.membership = membership
         self.dissemination = dissemination
         self.scheduler = scheduler
+        self.gateway = gateway
         self.rebuild: Callable[[int], Node] | None = None
         self.components: tuple[Component, ...] = tuple(
-            c for c in (worker, membership, dissemination, scheduler) if c is not None
+            c for c in (worker, membership, dissemination, scheduler, gateway) if c is not None
         )
 
         self._by_name: dict[str, Component] = {}

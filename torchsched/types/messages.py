@@ -9,6 +9,7 @@ from typing import ClassVar
 
 from torchsched.types.models import (
     GroupIndex,
+    GatewayRecord,
     Job,
     JobId,
     Member,
@@ -36,6 +37,22 @@ class Message:
         ):
             raise TypeError(f"duplicate message type {cls.__name__}")
         Message.registry[cls.__name__] = cls
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayEnvelope(Message):
+    """Namespace a gateway SWIM message separately from local SWIM."""
+
+    cluster_id: str
+    address: str
+    payload: str
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayHint(Message):
+    """A few remote bootstrap gateways shared with local members."""
+
+    records: tuple[GatewayRecord, ...]
 
 
 # ==================================================

@@ -7,6 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 from torchsched.hierarchy.assignment import Assignment, ClusterAssignments
+from torchsched.types.models import GatewayRecord
 
 
 class SQLiteAssignments:
@@ -37,6 +38,8 @@ class SQLiteAssignments:
                                ((i, counts.get(f"cluster-{i}", 0)) for i in range(next_cluster)))
             db.execute("CREATE INDEX IF NOT EXISTS assignments_cluster ON assignments(cluster_id, node_id)")
             db.execute("CREATE TABLE IF NOT EXISTS assignment_incarnations (node_id TEXT PRIMARY KEY, incarnation INTEGER NOT NULL, active INTEGER NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS gateways (node_id TEXT PRIMARY KEY, cluster_id TEXT NOT NULL, address TEXT NOT NULL, incarnation INTEGER NOT NULL, generation INTEGER NOT NULL, expires REAL NOT NULL, active INTEGER NOT NULL)")
+            db.execute("CREATE INDEX IF NOT EXISTS gateways_bootstrap ON gateways(active, cluster_id, node_id)")
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path, timeout=30)
@@ -105,8 +108,49 @@ class SQLiteAssignments:
                 return False
             db.execute("DELETE FROM assignments WHERE node_id = ?", (node_id,))
             db.execute("UPDATE assignment_groups SET occupancy = occupancy - 1 WHERE ordinal = ?", (int(row[0][8:]),))
+            db.execute("UPDATE gateways SET active = 0 WHERE node_id = ?", (node_id,))
             return True
 
     def members(self, cluster_id: str) -> tuple[Assignment, ...]:
         with closing(self._connect()) as db:
             return self._members(db, cluster_id)
+
+    def register_gateway(self, record: GatewayRecord, *, now: float, ttl: float) -> tuple[GatewayRecord, ...]:
+        """Register a promoted gateway and return unexpired bootstrap peers."""
+        self._validate(record.node_id, record.address, record.incarnation)
+        if (not record.cluster_id or isinstance(record.generation, bool)
+                or not isinstance(record.generation, int) or not 1 <= record.generation <= 2**63 - 1
+                or ttl <= 0):
+            raise ValueError("invalid gateway registration")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            assignment = db.execute("SELECT a.cluster_id, a.address, i.incarnation, i.active FROM assignments a JOIN assignment_incarnations i ON a.node_id = i.node_id WHERE a.node_id = ?", (record.node_id,)).fetchone()
+            if assignment != (record.cluster_id, record.address, record.incarnation, 1):
+                raise ValueError("gateway does not own an active assignment")
+            previous = db.execute("SELECT incarnation, generation, active FROM gateways WHERE node_id = ?", (record.node_id,)).fetchone()
+            key = (record.incarnation, record.generation)
+            if previous and (key < previous[:2] or (key == previous[:2] and not previous[2])):
+                raise ValueError("stale gateway generation")
+            db.execute("INSERT INTO gateways VALUES (?, ?, ?, ?, ?, ?, 1) ON CONFLICT(node_id) DO UPDATE SET cluster_id=excluded.cluster_id, address=excluded.address, incarnation=excluded.incarnation, generation=excluded.generation, expires=excluded.expires, active=1", (record.node_id, record.cluster_id, record.address, record.incarnation, record.generation, now + ttl))
+            # Each gateway only needs a few bootstrap contacts. SWIM spreads
+            # the remaining overlay membership without returning the entire
+            # directory to every gateway on every refresh.
+            return tuple(GatewayRecord(cluster, node, address, incarnation, generation)
+                         for cluster, node, address, incarnation, generation in db.execute(
+                             "SELECT cluster_id, node_id, address, incarnation, generation FROM gateways WHERE active = 1 AND expires > ? AND cluster_id != ? ORDER BY cluster_id, node_id LIMIT 3",
+                             (now, record.cluster_id)))
+
+    def withdraw_gateway(self, record: GatewayRecord) -> bool:
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return db.execute("UPDATE gateways SET active = 0 WHERE node_id = ? AND incarnation = ? AND generation = ?", (record.node_id, record.incarnation, record.generation)).rowcount == 1
+
+    @staticmethod
+    def _gateways(db: sqlite3.Connection, now: float) -> tuple[GatewayRecord, ...]:
+        return tuple(GatewayRecord(cluster, node, address, incarnation, generation)
+                     for cluster, node, address, incarnation, generation in db.execute(
+                         "SELECT cluster_id, node_id, address, incarnation, generation FROM gateways WHERE active = 1 AND expires > ? ORDER BY cluster_id, node_id", (now,)))
+
+    def gateways(self, *, now: float) -> tuple[GatewayRecord, ...]:
+        with closing(self._connect()) as db:
+            return self._gateways(db, now)

@@ -91,3 +91,15 @@ class SchedulerRole(Component, Protocol):
         Jobs this scheduler is responsible for and has not finished.
         """
         ...
+
+
+class GatewayRole(Component, Protocol):
+    """Elected local representative and its cluster-level membership view."""
+
+    active: bool
+    generation: int
+    cluster_id: str
+
+    def address_of(self, node_id: NodeId) -> str | None: ...
+
+    def view(self) -> Mapping[str, tuple[Member, ...]]: ...

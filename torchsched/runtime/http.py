@@ -30,7 +30,7 @@ import json
 import logging
 import time
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from random import Random
@@ -42,9 +42,11 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from torchsched.clusters import from_config, with_membership
 from torchsched.codec import decode, encode, from_data, to_data
 from torchsched.hierarchy.assignment import Assignment
+from torchsched.hierarchy.gateway import GatewayMembership
+from torchsched.interfaces.component import GatewayRole
 from torchsched.membership.static import StaticMembership
 from torchsched.membership.swim import SwimMembership
-from torchsched.node import Node
+from torchsched.node import Node, NodeContext
 from torchsched.runtime.assignment import SQLiteAssignments
 from torchsched.runtime.sim import Observation
 from torchsched.scenarios import MessageLoss, is_dropped, loss_from_data, loss_to_data
@@ -61,18 +63,21 @@ from torchsched.types.events import (
     Boot,
     Event,
     ExecutionFinished,
+    GatewayDirectory,
     JobSubmitted,
     Leave,
     Received,
     TimerFired,
 )
-from torchsched.types.messages import Message
-from torchsched.types.models import Job, NodeId, ReservationId
+from torchsched.types.messages import GatewayEnvelope, Message
+from torchsched.types.models import GatewayRecord, Job, NodeId, ReservationId
 
 log = logging.getLogger(__name__)
 
 SENDER_HEADER = "X-Torch-Sender"
 CLUSTER_HEADER = "X-Torch-Cluster"
+GATEWAY_LEASE = 5.0
+GATEWAY_REFRESH = 0.5
 
 
 def _bootstrap_address(address: object) -> str:
@@ -115,6 +120,7 @@ class HttpRuntime:
         leave_grace: float = 2.0,
         assignment_store: SQLiteAssignments | None = None,
         assignment_url: str | None = None,
+        gateway_factory: Callable[[NodeContext, str], GatewayRole] = GatewayMembership,
     ):
         if execution_scale <= 0:
             raise ValueError("execution_scale must be positive")
@@ -123,6 +129,7 @@ class HttpRuntime:
         self.leave_grace = leave_grace
         self.assignment_store = assignment_store
         self.assignment_url = assignment_url.rstrip("/") if assignment_url else None
+        self.gateway_factory = gateway_factory
         self.cluster_id: str | None = None
         self._assignment_released = False
         self._leave_lock = asyncio.Lock()
@@ -184,6 +191,8 @@ class HttpRuntime:
         self._queue = asyncio.Queue()
         self._consumer = asyncio.create_task(self._consume())
         self.deliver(Boot())
+        if self.cluster_id is not None:
+            self._spawn(self._gateway_directory())
 
     async def _join_local_cluster(self) -> None:
         """Obtain a stable assignment before starting local SWIM."""
@@ -236,7 +245,54 @@ class HttpRuntime:
                                           introducers=local, **options)
         self.node = Node(self.node.ctx, membership=local_membership,
                          dissemination=self.node.dissemination,
-                         scheduler=self.node.scheduler, worker=self.node.worker)
+                         scheduler=self.node.scheduler, worker=self.node.worker,
+                         gateway=self.gateway_factory(self.node.ctx, self.cluster_id))
+
+    async def _gateway_directory(self) -> None:
+        """Refresh gateway bootstrap records without blocking node events."""
+        previous: GatewayRecord | None = None
+        while not self.left:
+            gateway = self.node.gateway
+            assert gateway is not None
+            record = (GatewayRecord(gateway.cluster_id, self.node_id, self.node.ctx.address,
+                                    self.node.ctx.incarnation, gateway.generation)
+                      if gateway.active and self.node.ctx.address else None)
+            try:
+                if previous is not None and previous != record:
+                    await self._withdraw_gateway(previous)
+                    previous = None
+                if record is not None:
+                    records = await self._register_gateway(record)
+                    previous = record
+                    if gateway.active and gateway.generation == record.generation and not self.left:
+                        self.deliver(GatewayDirectory(records))
+            except (httpx.HTTPError, ValueError, OSError) as error:
+                log.warning("gateway directory unavailable: %s", error)
+            await asyncio.sleep(GATEWAY_REFRESH)
+        if previous is not None:
+            try:
+                await self._withdraw_gateway(previous)
+            except (httpx.HTTPError, ValueError, OSError) as error:
+                log.warning("gateway withdrawal failed: %s", error)
+
+    async def _register_gateway(self, record: GatewayRecord) -> tuple[GatewayRecord, ...]:
+        if self.assignment_store is not None:
+            return await asyncio.to_thread(self.assignment_store.register_gateway, record,
+                                           now=time.time(), ttl=GATEWAY_LEASE)
+        assert self._client is not None and self.assignment_url is not None
+        response = await self._client.post(f"{self.assignment_url}/hierarchy/gateway",
+                                           json=to_data(record), timeout=self._timeout)
+        response.raise_for_status()
+        return tuple(from_data(GatewayRecord, item) for item in response.json()["gateways"])
+
+    async def _withdraw_gateway(self, record: GatewayRecord) -> None:
+        if self.assignment_store is not None:
+            await asyncio.to_thread(self.assignment_store.withdraw_gateway, record)
+            return
+        assert self._client is not None and self.assignment_url is not None
+        response = await self._client.post(f"{self.assignment_url}/hierarchy/gateway/withdraw",
+                                           json=to_data(record), timeout=self._timeout)
+        response.raise_for_status()
 
     async def leave(self) -> None:
         """
@@ -355,7 +411,9 @@ class HttpRuntime:
         kind = type(msg).__name__
         # Hierarchical bootstrap addresses are only initial contacts. A
         # restarted member may advertise a new address through local SWIM.
-        if self.cluster_id is not None:
+        if isinstance(msg, GatewayEnvelope) and self.node.gateway is not None:
+            url = self.node.gateway.address_of(to)
+        elif self.cluster_id is not None:
             url = self.node.address_of(to) or self.addresses.get(to)
         else:
             url = self.addresses.get(to) or self.node.address_of(to)
@@ -424,6 +482,14 @@ class HttpRuntime:
         if self.cluster_id is not None:
             result["cluster_id"] = self.cluster_id
             result["assignment_release_pending"] = self.left and not self._assignment_released
+            gateway = self.node.gateway
+            if gateway is not None:
+                result["gateway"] = {
+                    "active": gateway.active,
+                    "generation": gateway.generation,
+                    "clusters": {cluster: [to_data(member) for member in members]
+                                 for cluster, members in gateway.view().items()},
+                }
         return result
 
 
@@ -492,6 +558,33 @@ def create_app(runtime: HttpRuntime) -> FastAPI:
             raise HTTPException(409, "node incarnation does not own the assignment")
         return {"released": True}
 
+    @app.post("/hierarchy/gateway")
+    async def register_gateway(request: Request) -> dict:
+        require_started()
+        if runtime.left or runtime.assignment_store is None:
+            raise HTTPException(404, "assignment service is unavailable")
+        try:
+            record = from_data(GatewayRecord, await request.json())
+            if _bootstrap_address(record.address) != record.address:
+                raise ValueError("gateway address must be normalized")
+            records = await asyncio.to_thread(runtime.assignment_store.register_gateway, record,
+                                              now=time.time(), ttl=GATEWAY_LEASE)
+        except (TypeError, ValueError) as error:
+            raise HTTPException(422, f"invalid gateway registration: {error}") from None
+        return {"gateways": [to_data(record) for record in records]}
+
+    @app.post("/hierarchy/gateway/withdraw")
+    async def withdraw_gateway(request: Request) -> dict:
+        require_started()
+        if runtime.left or runtime.assignment_store is None:
+            raise HTTPException(404, "assignment service is unavailable")
+        try:
+            record = from_data(GatewayRecord, await request.json())
+            await asyncio.to_thread(runtime.assignment_store.withdraw_gateway, record)
+        except (TypeError, ValueError) as error:
+            raise HTTPException(422, f"invalid gateway withdrawal: {error}") from None
+        return {"withdrawn": True}
+
     @app.post("/messages", status_code=202)
     async def receive(request: Request) -> Response:
         require_started()
@@ -500,12 +593,16 @@ def create_app(runtime: HttpRuntime) -> FastAPI:
         sender = request.headers.get(SENDER_HEADER)
         if not sender:
             raise HTTPException(400, f"missing {SENDER_HEADER} header")
-        if runtime.cluster_id is not None and request.headers.get(CLUSTER_HEADER) != runtime.cluster_id:
-            raise HTTPException(409, "sender belongs to a different local cluster")
         try:
             msg = decode(await request.body())
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
+        if isinstance(msg, GatewayEnvelope):
+            if (runtime.cluster_id is None or runtime.node.gateway is None
+                    or request.headers.get(CLUSTER_HEADER) != msg.cluster_id):
+                raise HTTPException(409, "invalid gateway cluster")
+        elif runtime.cluster_id is not None and request.headers.get(CLUSTER_HEADER) != runtime.cluster_id:
+            raise HTTPException(409, "sender belongs to a different local cluster")
         runtime.messages_received[type(msg).__name__] += 1
         runtime.deliver(Received(sender, msg))
         return Response(status_code=202)
