@@ -1,0 +1,22 @@
+{
+  "design": "gossip",
+  "membership": "static",
+  "seed": 2,
+  "execution_scale": 1.0,
+  "backend": "ssh",
+  "jobs": 100,
+  "completed": 98,
+  "lost": 2,
+  "delay": 12.31629298657787,
+  "p95_delay": 33.61049098968507,
+  "completion_time": 18.201767639238007,
+  "p95_completion_time": 40.87290750741959,
+  "makespan": 67.77675008773804,
+  "throughput": 1.4459235633626206,
+  "utilization": 0.5268458226007876,
+  "rejected": 34,
+  "retries": 150,
+  "interrupted": 4,
+  "messages": 5152,
+  "traffic_bytes": 1851340
+}

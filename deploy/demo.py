@@ -691,6 +691,7 @@ def metrics_row(
         "utilization": busy / (gpu_capacity * makespan),
         "rejected": sum(1 for o in seen if o["type"] == "ReservationRejected"),
         "retries": sum(1 for o in seen if o["type"] == "PlacementRetried"),
+        "interrupted": sum(1 for o in seen if o["type"] == "JobInterrupted"),
         "messages": sent,
         "traffic_bytes": size,
     }

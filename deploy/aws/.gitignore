@@ -2,3 +2,4 @@ out/
 .terraform/
 *.tfstate*
 .terraform.lock.hcl
+tfplan*

@@ -19,10 +19,12 @@ from torchsched.placement.sia import SiaPlacement
 from torchsched.runtime.sim import ServiceModel, Simulator
 from torchsched.types.metrics import (
     JobCompleted,
+    JobInterrupted,
     JobStarted,
     PlacementRetried,
     ReservationRejected,
 )
+from torchsched.scenarios import Scenario
 from torchsched.types.models import GpuGroup, NodeSpec
 from torchsched.workloads import PROFILES, heterogeneous_workload, poisson_workload
 
@@ -272,9 +274,15 @@ def percentile(values: Sequence[float], percent: float) -> float:
     return ordered[lower] * (1 - fraction) + ordered[upper] * fraction
 
 
-def simulate(case: Case, seed: int) -> dict:
+def simulate(case: Case, seed: int, scenario: Scenario | None = None) -> dict:
     """
     Run one seeded workload once and return flat metrics plus traffic by type.
+
+    With a `scenario` (see `torchsched.scenarios`), its faults are applied,
+    jobs are submitted only to nodes the scenario never crashes, cuts off or
+    removes (as `deploy/demo.py` does), and jobs lost with a crashed
+    scheduler are counted in `lost` instead of raising. Delay and completion
+    time then cover the jobs that completed.
     """
     case.setup.validate()
     setup = case.setup
@@ -291,6 +299,13 @@ def simulate(case: Case, seed: int) -> dict:
     )
     workload = generator(seed, case.setup.jobs, case.setup.arrival_rate)
     ids = list(sim.nodes)
+    workers = [node_id for node_id in ids if node_id != "coordinator"]
+    resolved = None
+    if scenario is not None:
+        resolved = scenario.resolve(seed, workers, horizon=workload[-1].at)
+        affected = resolved.crashed | resolved.partitioned | resolved.joined
+        affected |= {leave.node for leave in resolved.leaves}
+        ids = [node_id for node_id in ids if node_id not in affected]
     submission_nodes = (
         ["coordinator"] * len(workload)
         if case.design == "centralized"
@@ -300,12 +315,15 @@ def simulate(case: Case, seed: int) -> dict:
     for submission, node_id in zip(workload, submission_nodes):
         arrivals[submission.job.job_id] = submission.at
         sim.submit(submission.job, at=submission.at, node_id=node_id)
+    if resolved is not None:
+        sim.apply(resolved)
     result = sim.run(until=case.setup.time_limit, until_jobs_done=True)
 
     started: dict[str, float] = {}
     completed: dict[str, float] = {}
     rejected = 0
     retries = 0
+    interrupted = 0
     for observation in result.observations:
         metric = observation.metric
         if isinstance(metric, JobStarted):
@@ -316,9 +334,13 @@ def simulate(case: Case, seed: int) -> dict:
             rejected += 1
         elif isinstance(metric, PlacementRetried):
             retries += 1
+        elif isinstance(metric, JobInterrupted):
+            interrupted += 1
 
     missing = sorted(set(arrivals) - set(completed))
-    if missing:
+    if missing and scenario is not None:
+        arrivals = {job_id: at for job_id, at in arrivals.items() if job_id in completed}
+    elif missing:
         raise RuntimeError(
             f"{case.design}/{case.placement} seed {seed}: "
             f"{len(missing)} jobs did not complete, first {missing[:3]}"
@@ -359,6 +381,8 @@ def simulate(case: Case, seed: int) -> dict:
         "utilization": utilization,
         "rejected": rejected,
         "retries": retries,
+        "lost": len(missing),
+        "interrupted": interrupted,
         "messages": sum(result.messages.values()),
         "traffic_bytes": sum(result.message_bytes.values()),
         "max_node_busy": max_node_busy,

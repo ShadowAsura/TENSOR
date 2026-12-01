@@ -7,6 +7,8 @@ prints per-design means over seeds side by side.
 
     python -m experiments.compare_cloud results/aws --latency 0.0002
 
+For runs under faults, pass the same `--scenario` file the runs used.
+
 Use the round-trip time you measured between the VMs for `--latency` (the
 simulator's latency is one way, so half the round trip). The cluster must
 match: `--l40-nodes` and `--a100-nodes` default to the AWS deployment's 6
@@ -22,6 +24,7 @@ from pathlib import Path
 from statistics import mean
 
 from experiments.runner import Case, Setup, simulate
+from torchsched.scenarios import scenario_argument
 
 METRICS = (
     ("delay", "delay (s)", "{:.2f}"),
@@ -31,18 +34,21 @@ METRICS = (
     ("utilization", "utilization", "{:.3f}"),
     ("rejected", "rejected", "{:.0f}"),
     ("retries", "retries", "{:.0f}"),
+    ("lost", "jobs lost", "{:.1f}"),
+    ("interrupted", "interrupted runs", "{:.1f}"),
     ("messages", "messages", "{:.0f}"),
     ("traffic_bytes", "traffic (KB)", "{:.0f}"),
 )
 
 
-def simulated(run: dict, setup: Setup) -> dict:
+def simulated(run: dict, setup: Setup, scenario=None) -> dict:
     design = run["design"]
     placement = "beehive" if design == "beehive" else "backfill"
     membership = {"static": "static", "swim": "swim", "registry": "registry"}[
         run.get("membership", "static")
     ]
-    return simulate(Case(design, placement, membership, "baseline", None, setup), run["seed"])
+    case = Case(design, placement, membership, "baseline", None, setup)
+    return simulate(case, run["seed"], scenario)
 
 
 def main() -> None:
@@ -53,11 +59,18 @@ def main() -> None:
     parser.add_argument("--a100-nodes", type=int, default=6)
     parser.add_argument("--arrival-rate", type=float, default=5.0)
     parser.add_argument("--forward-hold", type=float, default=0.1)
+    parser.add_argument(
+        "--scenario",
+        type=scenario_argument,
+        help="the fault scenario the runs used (JSON); jobs lost with crashed nodes are kept",
+    )
     parser.add_argument("--format", choices=("text", "markdown"), default="text")
     args = parser.parse_args()
 
     runs = [json.loads(path.read_text()) for path in sorted(args.results.glob("*.json"))]
-    runs = [run for run in runs if run.get("lost", 0) == 0 and "design" in run]
+    runs = [run for run in runs if "design" in run]
+    if args.scenario is None:
+        runs = [run for run in runs if run.get("lost", 0) == 0]
     if not runs:
         parser.error(f"no result files in {args.results}")
 
@@ -74,7 +87,7 @@ def main() -> None:
         )
         key = f"{run['design']}"
         cloud[key].append(run)
-        sim[key].append(simulated(run, setup))
+        sim[key].append(simulated(run, setup, args.scenario))
 
     markdown = args.format == "markdown"
     for design in sorted(cloud):
@@ -84,7 +97,7 @@ def main() -> None:
         rows = []
         for key, label, fmt in METRICS:
             scale = 0.001 if key == "traffic_bytes" else 1.0
-            real = mean(r[key] for r in cloud[design]) * scale
+            real = mean(r.get(key, 0) for r in cloud[design]) * scale
             model = mean(r[key] for r in sim[design]) * scale
             gap = 100 * (real - model) / model if model else float("nan")
             rows.append((label, fmt.format(real), fmt.format(model), f"{gap:+.0f}%"))

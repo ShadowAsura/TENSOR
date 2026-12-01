@@ -1,0 +1,22 @@
+{
+  "design": "centralized",
+  "membership": "registry",
+  "seed": 3,
+  "execution_scale": 1.0,
+  "backend": "ssh",
+  "jobs": 100,
+  "completed": 100,
+  "lost": 0,
+  "delay": 7.00701226234436,
+  "p95_delay": 17.532606863975523,
+  "completion_time": 12.799085631370545,
+  "p95_completion_time": 25.590377926826477,
+  "makespan": 48.205652475357056,
+  "throughput": 2.0744455238132176,
+  "utilization": 0.7480558144261749,
+  "rejected": 0,
+  "retries": 0,
+  "interrupted": 2,
+  "messages": 2757,
+  "traffic_bytes": 475294
+}
