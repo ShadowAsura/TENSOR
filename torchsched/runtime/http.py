@@ -72,6 +72,19 @@ from torchsched.types.models import Job, NodeId, ReservationId
 log = logging.getLogger(__name__)
 
 SENDER_HEADER = "X-Torch-Sender"
+CLUSTER_HEADER = "X-Torch-Cluster"
+
+
+def _bootstrap_address(address: object) -> str:
+    if not isinstance(address, str) or not address:
+        raise ValueError("address must be a nonempty string")
+    try:
+        url = httpx.URL(address)
+    except httpx.InvalidURL as error:
+        raise ValueError(f"invalid address: {error}") from None
+    if url.scheme not in ("http", "https") or not url.host or url.query or url.fragment:
+        raise ValueError("address must be an absolute HTTP URL without a query or fragment")
+    return address.rstrip("/")
 
 
 class HttpRuntime:
@@ -111,6 +124,8 @@ class HttpRuntime:
         self.assignment_store = assignment_store
         self.assignment_url = assignment_url.rstrip("/") if assignment_url else None
         self.cluster_id: str | None = None
+        self._assignment_released = False
+        self._leave_lock = asyncio.Lock()
         self.left = False  # left the cluster: no longer handles events
         self.node = node
         self.addresses = {node_id: url.rstrip("/") for node_id, url in addresses.items()}
@@ -178,9 +193,11 @@ class HttpRuntime:
         address = self.node.ctx.address or self.addresses.get(self.node_id)
         if not address:
             raise ValueError("hierarchical bootstrap requires this node's address")
+        address = _bootstrap_address(address)
         if self.assignment_store is not None:
             assignment, peers = await asyncio.to_thread(
-                self.assignment_store.assign, self.node_id, address.rstrip("/")
+                self.assignment_store.assign, self.node_id, address,
+                incarnation=self.node.ctx.incarnation,
             )
         else:
             assert self._client is not None
@@ -188,10 +205,11 @@ class HttpRuntime:
                 try:
                     response = await self._client.post(
                         f"{self.assignment_url}/hierarchy/assign",
-                        json={"node_id": self.node_id, "address": address},
+                        json={"node_id": self.node_id, "address": address,
+                              "incarnation": self.node.ctx.incarnation},
                         timeout=self._timeout,
                     )
-                    if 400 <= response.status_code < 500:
+                    if 400 <= response.status_code < 500 and response.status_code != 404:
                         raise ValueError(f"assignment rejected: {response.status_code} {response.text}")
                     response.raise_for_status()
                     data = response.json()
@@ -226,14 +244,42 @@ class HttpRuntime:
         `leave_grace` seconds, then stop handling events. Does nothing if
         the node already left.
         """
-        if self.left or not self.started:
+        async with self._leave_lock:
+            if not self.started:
+                return
+            if not self.left:
+                self.deliver(Leave())
+                await asyncio.sleep(self.leave_grace)
+                self.left = True
+                for handle in self._timers.values():
+                    handle.cancel()
+                self._timers.clear()
+            if self.cluster_id is not None and not self._assignment_released:
+                await self._release_assignment()
+                self._assignment_released = True
+
+    async def _release_assignment(self) -> None:
+        """Retry a fenced release while the introducer is unavailable."""
+        incarnation = self.node.ctx.incarnation
+        if self.assignment_store is not None:
+            await asyncio.to_thread(self.assignment_store.release, self.node_id,
+                                    incarnation=incarnation)
             return
-        self.deliver(Leave())
-        await asyncio.sleep(self.leave_grace)
-        self.left = True
-        for handle in self._timers.values():
-            handle.cancel()
-        self._timers.clear()
+        assert self._client is not None and self.assignment_url is not None
+        while True:
+            try:
+                response = await self._client.post(
+                    f"{self.assignment_url}/hierarchy/release",
+                    json={"node_id": self.node_id, "incarnation": incarnation},
+                    timeout=self._timeout,
+                )
+                if response.status_code == 409:
+                    return  # a newer incarnation already owns the slot
+                response.raise_for_status()
+                return
+            except (httpx.TransportError, httpx.HTTPStatusError) as error:
+                log.warning("assignment release unavailable: %s", error)
+                await asyncio.sleep(1.0)
 
     async def close(self) -> None:
         for handle in self._timers.values():
@@ -327,10 +373,13 @@ class HttpRuntime:
             return
         assert self._client is not None
         try:
+            headers = {SENDER_HEADER: self.node_id, "Content-Type": "application/json"}
+            if self.cluster_id is not None:
+                headers[CLUSTER_HEADER] = self.cluster_id
             response = await self._client.post(
                 f"{url}/messages",
                 content=body,
-                headers={SENDER_HEADER: self.node_id, "Content-Type": "application/json"},
+                headers=headers,
             )
             response.raise_for_status()
         except httpx.HTTPError as error:
@@ -374,6 +423,7 @@ class HttpRuntime:
         }
         if self.cluster_id is not None:
             result["cluster_id"] = self.cluster_id
+            result["assignment_release_pending"] = self.left and not self._assignment_released
         return result
 
 
@@ -411,20 +461,36 @@ def create_app(runtime: HttpRuntime) -> FastAPI:
             raise HTTPException(404, "assignment service is unavailable")
         try:
             body = await request.json()
-            if not isinstance(body, dict) or set(body) != {"node_id", "address"}:
-                raise ValueError('expected {"node_id": ..., "address": ...}')
+            if not isinstance(body, dict) or set(body) != {"node_id", "address", "incarnation"}:
+                raise ValueError('expected node_id, address, and incarnation')
             node_id, address = body["node_id"], body["address"]
-            if not isinstance(address, str) or not address:
-                raise ValueError("address must be a nonempty string")
-            url = httpx.URL(address)
-            if url.scheme not in ("http", "https") or not url.host:
-                raise ValueError("address must be an absolute HTTP URL")
+            if body["incarnation"] is None:
+                raise ValueError("incarnation is required")
+            address = _bootstrap_address(address)
             assignment, peers = await asyncio.to_thread(
-                runtime.assignment_store.assign, node_id, address.rstrip("/")
+                runtime.assignment_store.assign, node_id, address,
+                incarnation=body["incarnation"],
             )
         except (TypeError, ValueError) as error:
             raise HTTPException(422, f"invalid assignment request: {error}") from None
         return {"assignment": to_data(assignment), "peers": [to_data(peer) for peer in peers]}
+
+    @app.post("/hierarchy/release")
+    async def release_cluster(request: Request) -> dict:
+        require_started()
+        if runtime.left or runtime.assignment_store is None:
+            raise HTTPException(404, "assignment service is unavailable")
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) != {"node_id", "incarnation"} or body["incarnation"] is None:
+                raise ValueError("expected node_id and incarnation")
+            released = await asyncio.to_thread(runtime.assignment_store.release,
+                                               body["node_id"], incarnation=body["incarnation"])
+        except (TypeError, ValueError) as error:
+            raise HTTPException(422, f"invalid release request: {error}") from None
+        if not released:
+            raise HTTPException(409, "node incarnation does not own the assignment")
+        return {"released": True}
 
     @app.post("/messages", status_code=202)
     async def receive(request: Request) -> Response:
@@ -434,6 +500,8 @@ def create_app(runtime: HttpRuntime) -> FastAPI:
         sender = request.headers.get(SENDER_HEADER)
         if not sender:
             raise HTTPException(400, f"missing {SENDER_HEADER} header")
+        if runtime.cluster_id is not None and request.headers.get(CLUSTER_HEADER) != runtime.cluster_id:
+            raise HTTPException(409, "sender belongs to a different local cluster")
         try:
             msg = decode(await request.body())
         except ValueError as error:
@@ -466,7 +534,7 @@ def create_app(runtime: HttpRuntime) -> FastAPI:
         `leave_grace` seconds later; the process keeps serving reads.
         """
         require_started()
-        if not runtime.left:
+        if not runtime.left or (runtime.cluster_id is not None and not runtime._assignment_released):
             asyncio.create_task(runtime.leave())
         return {"node_id": runtime.node_id, "leave_grace": runtime.leave_grace}
 
@@ -540,12 +608,28 @@ def create_app(runtime: HttpRuntime) -> FastAPI:
     return app
 
 
-def load_runtime(config: Mapping[str, Any], node_id: NodeId, **options) -> HttpRuntime:
+def load_runtime(config: Mapping[str, Any], node_id: NodeId, *,
+                 node_spec: Mapping[str, Any] | None = None,
+                 advertised_address: str | None = None, **options) -> HttpRuntime:
     """
     Build `node_id`'s runtime from a cluster config with an `"addresses"` map.
 
     `node_id` may be a worker or one of the config's joiners.
     """
+    if options.get("assignment_url"):
+        if node_spec is None:
+            node_spec = next((entry for entry in (*config.get("workers", []), *config.get("joiners", []))
+                              if str(entry["id"]) == node_id), None)
+        if not isinstance(node_spec, Mapping) or node_spec.get("id") != node_id:
+            raise ValueError("hierarchical bootstrap needs this node's matching node_spec")
+        if advertised_address is None:
+            advertised_address = config.get("addresses", {}).get(node_id)
+        if not advertised_address:
+            raise ValueError("hierarchical bootstrap needs an advertised address")
+        config = {**config, "workers": [node_spec], "joiners": [],
+                  "addresses": {node_id: advertised_address}}
+    elif node_spec is not None or advertised_address is not None:
+        raise ValueError("node_spec and advertised_address require hierarchical bootstrap")
     joiners = {str(entry["id"]) for entry in config.get("joiners", [])}
     built = from_config(config, include_joiners=node_id in joiners)
     nodes = {node.node_id: node for node in built}
@@ -572,7 +656,7 @@ def load_runtime(config: Mapping[str, Any], node_id: NodeId, **options) -> HttpR
         # A restarted process must outrank its earlier self, without
         # storing anything: boot time in milliseconds always grows (with
         # the loosely synchronized clocks staleness already assumes).
-        node = node.rebuild(int(time.time() * 1000))
+        node = node.rebuild(time.time_ns() if options.get("assignment_url") else int(time.time() * 1000))
     return HttpRuntime(node, addresses, **options)
 
 
@@ -610,6 +694,8 @@ def main() -> None:
     parser.add_argument("--assignment-db", help="enable the assignment service using this SQLite file")
     parser.add_argument("--local-cluster-size", type=int, help="maximum members per local cluster")
     parser.add_argument("--assignment-url", help="introducer base URL for local SWIM bootstrap")
+    parser.add_argument("--node-spec", help="JSON file describing this worker (id and gpus)")
+    parser.add_argument("--advertise-address", help="this node's HTTP base URL for other nodes")
     args = parser.parse_args()
     if (args.assignment_db is None) != (args.local_cluster_size is None):
         parser.error("--assignment-db and --local-cluster-size must be provided together")
@@ -628,6 +714,8 @@ def main() -> None:
         assignment_store=(SQLiteAssignments(args.assignment_db, args.local_cluster_size)
                           if args.assignment_db is not None else None),
         assignment_url=args.assignment_url,
+        node_spec=json.loads(Path(args.node_spec).read_text()) if args.node_spec else None,
+        advertised_address=args.advertise_address,
     )
     uvicorn.run(create_app(runtime), host=args.host, port=args.port, log_level="warning")
 

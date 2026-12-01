@@ -308,10 +308,19 @@ address in the config; local peer addresses are learned from the introducer.
 `GET /metrics` includes the assigned `cluster_id`. The assignment endpoint
 shares the node HTTP API's lack of authentication.
 
+Nodes need not be listed in the shared cluster config. Supply a JSON worker
+description with `--node-spec PATH` (the same `id` and `gpus` fields used in
+`workers`) and its reachable HTTP base URL with `--advertise-address URL`.
+Graceful departures release their assignment after the leave grace period;
+the node retries if the introducer is unavailable. If the process is killed
+before the release succeeds, its slot stays reserved until it rejoins and
+leaves gracefully. A restarted node keeps its assignment unless it previously
+left. Assignment fencing uses node incarnations derived from boot time, so
+restarts of the same node ID require a strictly later system clock.
+
 This is only the local-membership stage of hierarchical networking: groups
 are currently isolated, with no intercluster gateway or job routing. The
-simulator does not yet bootstrap groups this way, and assignments are not yet
-released automatically when nodes leave. Do not use this mode when jobs need
+simulator does not yet bootstrap groups this way. Do not use this mode when jobs need
 capacity in another group.
 
 See [ROADMAP.md](ROADMAP.md) for what is done and what is next.

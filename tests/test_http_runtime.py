@@ -12,8 +12,10 @@ import httpx
 import pytest
 
 from torchsched.clusters import from_config
-from torchsched.runtime.http import SENDER_HEADER, HttpRuntime, create_app
+from torchsched.runtime.http import SENDER_HEADER, CLUSTER_HEADER, HttpRuntime, create_app, load_runtime
 from torchsched.runtime.assignment import SQLiteAssignments
+from torchsched.codec import encode
+from torchsched.types.messages import Ping
 
 CENTRALIZED = {
     "design": "centralized",
@@ -121,7 +123,7 @@ def test_assignment_service_persists_and_returns_only_local_peers(tmp_path):
                                          base_url="http://introducer") as client:
                 async def assign(node_id):
                     return await client.post("/hierarchy/assign", json={
-                        "node_id": node_id, "address": f"http://{node_id}/"})
+                        "node_id": node_id, "address": f"http://{node_id}/", "incarnation": 1})
                 a = await assign("a")
                 b = await assign("b")
                 c = await assign("c")
@@ -130,9 +132,11 @@ def test_assignment_service_persists_and_returns_only_local_peers(tmp_path):
                 assert b.json()["assignment"]["address"] == "http://b"
                 assert [peer["node_id"] for peer in b.json()["peers"]] == ["a", "b"]
                 assert [peer["node_id"] for peer in c.json()["peers"]] == ["c"]
-                invalid = await client.post("/hierarchy/assign", json={"node_id": "d", "address": "not a url"})
+                invalid = await client.post("/hierarchy/assign", json={"node_id": "d", "address": "not a url", "incarnation": 1})
                 assert invalid.status_code == 422
-            assert SQLiteAssignments(path, 2).assign("a")[0].cluster_id == "cluster-0"
+                invalid = await client.post("/hierarchy/assign", json={"node_id": "d", "address": "http://host:abc", "incarnation": 1})
+                assert invalid.status_code == 422
+            assert SQLiteAssignments(path, 2).members("cluster-0")[0].node_id == "a"
         finally:
             await runtime.close()
     asyncio.run(run())
@@ -172,6 +176,9 @@ def test_hierarchical_bootstrap_scopes_swim_to_assigned_cluster(tmp_path):
             ]
             for runtime in runtimes:
                 assert set(runtime.addresses) <= set(runtime.node.membership.live())
+            rejected = await client.post(f"http://{ids[0]}/messages", content=encode(Ping("old")),
+                                         headers={SENDER_HEADER: ids[2], CLUSTER_HEADER: "cluster-1"})
+            assert rejected.status_code == 409
             response = await client.post(f"http://{ids[0]}/jobs", json=job("local-job", runtimes={"L40": 0.01}))
             assert response.status_code == 202
             for _ in range(100):
@@ -185,6 +192,92 @@ def test_hierarchical_bootstrap_scopes_swim_to_assigned_cluster(tmp_path):
         finally:
             for runtime in runtimes:
                 await runtime.close()
+            await client.aclose()
+    asyncio.run(run())
+
+
+def test_unlisted_node_recovers_bootstrap_and_leave_when_introducer_returns(tmp_path):
+    async def run():
+        config = {"design": "gossip", "gossip": {
+            "membership": "swim", "topology": "stable-ring", "interval": 0.05,
+            "max_staleness": 1, "retry_interval": 0.02,
+        }}
+        spec = lambda node_id: {"id": node_id, "gpus": [{"gpu_type": "L40", "count": 2, "vram_gb": 48}]}
+        transport = RoutingTransport()
+        client = httpx.AsyncClient(transport=transport, timeout=0.2)
+        store = SQLiteAssignments(tmp_path / "bootstrap.sqlite", 2)
+        introducer = load_runtime(config, "a", node_spec=spec("a"), advertised_address="http://a",
+                                  assignment_url="http://intro", assignment_store=store,
+                                  client=client, leave_grace=0)
+        joining = load_runtime(config, "new-node", node_spec=spec("new-node"),
+                               advertised_address="http://new-node", assignment_url="http://intro",
+                               client=client, leave_grace=0)
+        transport.apps["a"] = create_app(introducer)
+        transport.apps["new-node"] = create_app(joining)
+        pending = None
+        try:
+            await introducer.start()
+            pending = asyncio.create_task(joining.start())
+            await asyncio.sleep(0.05)
+            assert not pending.done()
+            transport.apps["intro"] = transport.apps["a"]
+            await asyncio.wait_for(pending, 3)
+            assert joining.cluster_id == introducer.cluster_id == "cluster-0"
+            del transport.apps["intro"]
+            pending = asyncio.create_task(joining.leave())
+            await asyncio.sleep(0.05)
+            assert joining.left and not pending.done()
+            assert joining.metrics()["assignment_release_pending"]
+            assert len(store.members("cluster-0")) == 2
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            transport.apps["intro"] = transport.apps["a"]
+            pending = asyncio.create_task(joining.leave())
+            await asyncio.wait_for(pending, 3)
+            assert not joining.metrics()["assignment_release_pending"]
+            assert [m.node_id for m in store.members("cluster-0")] == ["a"]
+            assert store.assign("replacement", "http://replacement", incarnation=1)[0].cluster_id == "cluster-0"
+        finally:
+            if pending and not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            await joining.close()
+            await introducer.close()
+            await client.aclose()
+    asyncio.run(run())
+
+
+def test_new_nodes_find_each_other_when_previous_local_peer_is_down(tmp_path):
+    async def run():
+        config = {"design": "gossip", "gossip": {
+            "membership": {"kind": "swim", "period": 0.1, "ping_timeout": 0.03, "join_retry": 0.1},
+            "topology": "stable-ring", "interval": 0.1, "max_staleness": 1, "retry_interval": 0.1,
+        }}
+        spec = lambda node_id: {"id": node_id, "gpus": [{"gpu_type": "L40", "count": 2, "vram_gb": 48}]}
+        store = SQLiteAssignments(tmp_path / "bootstrap.sqlite", 3)
+        store.assign("old", "http://old", incarnation=1)
+        transport = RoutingTransport()
+        client = httpx.AsyncClient(transport=transport, timeout=0.2)
+        introducer_node = from_config(GOSSIP)[0]
+        introducer = HttpRuntime(introducer_node, {}, assignment_store=store, client=client)
+        nodes = [load_runtime(config, name, node_spec=spec(name), advertised_address=f"http://{name}",
+                              assignment_url="http://intro", client=client) for name in ("b", "c")]
+        transport.apps["intro"] = create_app(introducer)
+        for runtime in nodes:
+            transport.apps[runtime.node_id] = create_app(runtime)
+        try:
+            await introducer.start()
+            for runtime in nodes:
+                await runtime.start()
+            for _ in range(100):
+                if all({"b", "c"} <= runtime.node.membership.live() for runtime in nodes):
+                    break
+                await asyncio.sleep(0.02)
+            assert all({"b", "c"} <= runtime.node.membership.live() for runtime in nodes)
+        finally:
+            for runtime in nodes:
+                await runtime.close()
+            await introducer.close()
             await client.aclose()
     asyncio.run(run())
 

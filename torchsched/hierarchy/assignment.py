@@ -77,19 +77,54 @@ class ClusterAssignments:
     def snapshot(self) -> dict[str, Assignment]:
         return dict(self._assignments)
 
+    def get(self, node_id: str) -> Assignment | None:
+        return self._assignments.get(node_id)
+
 
 class MemoryAssignments:
     """In-memory assignment service for deterministic simulations."""
 
     def __init__(self, target_size: int):
         self.policy = ClusterAssignments(target_size)
+        self._incarnations: dict[str, tuple[int, bool]] = {}
 
-    def assign(self, node_id: str, address: str | None = None) -> tuple[Assignment, tuple[Assignment, ...]]:
+    def assign(self, node_id: str, address: str | None = None, *, incarnation: int | None = None) -> tuple[Assignment, tuple[Assignment, ...]]:
+        _validate_incarnation(incarnation)
+        previous = self._incarnations.get(node_id)
+        if previous and incarnation is None:
+            raise ValueError("incarnation is required for this node")
+        if incarnation is not None and previous and (
+            incarnation < previous[0] or (incarnation == previous[0] and not previous[1])
+        ):
+            raise ValueError("stale node incarnation")
+        current = self.policy.get(node_id)
+        if (incarnation is not None and previous and previous[0] == incarnation and current
+                and current.address is not None and address is not None and address != current.address):
+            raise ValueError("address changed within the same incarnation")
         assignment = self.policy.assign(node_id, address)
+        if incarnation is not None:
+            self._incarnations[node_id] = (incarnation, True)
         return assignment, self.policy.members(assignment.cluster_id)
 
-    def release(self, node_id: str) -> bool:
+    def release(self, node_id: str, *, incarnation: int | None = None) -> bool:
+        _validate_incarnation(incarnation)
+        if node_id in self._incarnations and incarnation is None:
+            raise ValueError("incarnation is required for this node")
+        if incarnation is not None:
+            previous = self._incarnations.get(node_id)
+            if previous is None or previous[0] != incarnation:
+                return False
+            if not previous[1]:
+                return True
+            self._incarnations[node_id] = (incarnation, False)
         return self.policy.release(node_id)
 
     def members(self, cluster_id: str) -> tuple[Assignment, ...]:
         return self.policy.members(cluster_id)
+
+
+def _validate_incarnation(incarnation: int | None) -> None:
+    if incarnation is not None and (isinstance(incarnation, bool) or
+                                    not isinstance(incarnation, int) or incarnation < 0 or
+                                    incarnation > 2**63 - 1):
+        raise ValueError("incarnation must be a nonnegative 64-bit integer")
