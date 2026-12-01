@@ -57,6 +57,7 @@ METRICS = (
     ("rejected", "Mean rejected reservations", 1.0, ""),
     ("messages", "Mean network messages", 1.0, ""),
     ("traffic_bytes", "Mean network traffic", 0.001, "KB"),
+    ("max_node_busy", "Busiest node's load", 100.0, "%"),
 )
 
 ROW_FIELDS = (
@@ -77,6 +78,10 @@ ROW_FIELDS = (
     "retry_interval",
     "radius",
     "sample_size",
+    "forward_hold",
+    "forward_jitter",
+    "service_event",
+    "service_status",
     "time_limit",
     "workload",
     "completed",
@@ -90,6 +95,8 @@ ROW_FIELDS = (
     "rejected",
     "messages",
     "traffic_bytes",
+    "max_node_busy",
+    "mean_node_busy",
 )
 
 SUMMARY_FIELDS = (
@@ -109,6 +116,10 @@ SUMMARY_FIELDS = (
     "retry_interval",
     "radius",
     "sample_size",
+    "forward_hold",
+    "forward_jitter",
+    "service_event",
+    "service_status",
     "time_limit",
     "workload",
     "seeds",
@@ -134,6 +145,10 @@ SUMMARY_FIELDS = (
     "messages_ci95",
     "mean_traffic_bytes",
     "traffic_bytes_ci95",
+    "mean_max_node_busy",
+    "max_node_busy_ci95",
+    "mean_mean_node_busy",
+    "mean_node_busy_ci95",
 )
 
 
@@ -158,7 +173,7 @@ def parse_sweep(text: str) -> tuple[str, list[float | int]]:
         raise argparse.ArgumentTypeError("sweep values must be finite")
     if len(set(values)) != len(values):
         raise argparse.ArgumentTypeError("sweep values must be unique")
-    if canonical in ("radius", "sample_size"):
+    if canonical in ("radius", "sample_size", "nodes", "jobs"):
         if any(value != int(value) for value in values):
             raise argparse.ArgumentTypeError(f"{name} values must be integers")
         values = [int(value) for value in values]
@@ -201,6 +216,35 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--retry-interval", type=float, default=0.25)
     parser.add_argument("--radius", type=int, default=1)
     parser.add_argument("--sample-size", type=int, default=2)
+    parser.add_argument(
+        "--scale-load",
+        action="store_true",
+        help="when sweeping nodes, scale jobs and arrival rate with the cluster",
+    )
+    parser.add_argument(
+        "--service-event",
+        type=float,
+        default=0.0,
+        help="seconds a node is busy handling any event (default: instantaneous)",
+    )
+    parser.add_argument(
+        "--service-status",
+        type=float,
+        default=0.0,
+        help="extra seconds per status record an event carries or scans",
+    )
+    parser.add_argument(
+        "--forward-hold",
+        type=float,
+        default=0.0,
+        help="seconds a node keeps a job it cannot place before forwarding it",
+    )
+    parser.add_argument(
+        "--forward-jitter",
+        type=float,
+        default=0.0,
+        help="fraction (0-1) by which each hold varies, uniformly",
+    )
     parser.add_argument("--time-limit", type=float, default=10_000.0)
     parser.add_argument(
         "--sweep",
@@ -231,6 +275,11 @@ def arguments_to_setup(args: argparse.Namespace) -> Setup:
         retry_interval=args.retry_interval,
         radius=args.radius,
         sample_size=args.sample_size,
+        forward_hold=args.forward_hold,
+        forward_jitter=args.forward_jitter,
+        scale_load=args.scale_load,
+        service_event=args.service_event,
+        service_status=args.service_status,
         time_limit=args.time_limit,
         workload=args.workload,
     )
@@ -308,6 +357,12 @@ def write_baseline_charts(chart_dir: Path, summaries: list[dict]) -> list[str]:
     return written
 
 
+def baseline_value(summary: dict, parameter: str) -> float:
+    if parameter == "nodes":
+        return summary["l40_nodes"] + summary["a100_nodes"]
+    return summary[parameter]
+
+
 def write_sweep_charts(
     chart_dir: Path, summaries: list[dict], sweeps: dict[str, list[float | int]]
 ) -> list[str]:
@@ -325,7 +380,7 @@ def write_sweep_charts(
                     if not parameter_applies(parameter, summary["design"]):
                         continue
                     x = (
-                        summary[parameter]
+                        baseline_value(summary, parameter)
                         if summary["sweep"] == "baseline"
                         else float(summary["value"])
                     )
@@ -387,6 +442,7 @@ def write_html_report(
         ("mean_rejected", "Rejected"),
         ("mean_messages", "Messages"),
         ("mean_traffic_bytes", "Traffic (KB)"),
+        ("mean_max_node_busy", "Busiest node (load)"),
     )
 
     def table(rows: list[dict], *, include_sweep: bool = False) -> str:
@@ -541,6 +597,11 @@ def main() -> None:
         "retry_interval": args.retry_interval,
         "radius": args.radius,
         "sample_size": args.sample_size,
+        "forward_hold": args.forward_hold,
+        "forward_jitter": args.forward_jitter,
+        "scale_load": args.scale_load,
+        "service_event": args.service_event,
+        "service_status": args.service_status,
         "time_limit": args.time_limit,
         "sweeps": sweeps,
     }

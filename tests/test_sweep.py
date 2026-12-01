@@ -5,6 +5,7 @@ Tests for the experiment sweep runner, aggregation, and report files.
 import argparse
 import json
 import xml.etree.ElementTree as ET
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +23,7 @@ from experiments.runner import (
     run_cases,
     simulate,
     summarize,
+    vary,
 )
 from experiments.sweep import combine_sweeps, parse_sweep, write_outputs
 
@@ -234,3 +236,31 @@ def test_beehive_has_one_distinct_placement_case():
     cases = expand_cases(tiny_setup(), designs=["beehive"], placements=["strict", "backfill"])
     assert len(cases) == 1
     assert cases[0].placement == "beehive"
+
+
+def test_node_sweep_resizes_the_cluster_and_can_scale_the_load():
+    setup = Setup(jobs=100, arrival_rate=5.0, l40_nodes=6, a100_nodes=6)
+    bigger = vary(setup, "nodes", 48)
+    assert (bigger.l40_nodes, bigger.a100_nodes) == (24, 24)
+    assert (bigger.jobs, bigger.arrival_rate) == (100, 5.0)  # load unchanged
+
+    scaled = vary(replace(setup, scale_load=True), "nodes", 48)
+    assert (scaled.jobs, scaled.arrival_rate) == (400, 20.0)
+    assert vary(setup, "latency", 0.1).latency == 0.1
+
+
+def test_node_sweep_applies_to_every_design_and_skips_the_baseline_size():
+    setup = Setup(jobs=8, l40_nodes=2, a100_nodes=2)
+    cases = expand_cases(setup, placements=["backfill"], sweeps={"nodes": [4, 8]})
+    swept = [c for c in cases if c.sweep == "nodes"]
+    assert {c.design for c in swept} == set(DESIGNS)
+    assert {c.value for c in swept} == {8}  # 4 is the baseline
+    assert all(c.setup.l40_nodes + c.setup.a100_nodes == 8 for c in swept)
+
+
+def test_sweep_parser_accepts_scaling_parameters():
+    assert parse_sweep("nodes=24,96") == ("nodes", [24, 96])
+    assert parse_sweep("arrival-rate=2.5,5") == ("arrival_rate", [2.5, 5.0])
+    assert parse_sweep("jobs=100,200") == ("jobs", [100, 200])
+    with pytest.raises(argparse.ArgumentTypeError):
+        parse_sweep("nodes=24.5")

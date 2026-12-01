@@ -16,7 +16,7 @@ from torchsched.forwarding.ring import RingForwarding
 from torchsched.node import Node
 from torchsched.placement.first_fit import FirstFit
 from torchsched.placement.sia import SiaPlacement
-from torchsched.runtime.sim import Simulator
+from torchsched.runtime.sim import ServiceModel, Simulator
 from torchsched.types.metrics import JobCompleted, JobStarted, ReservationRejected
 from torchsched.types.models import GpuGroup, NodeSpec
 from torchsched.workloads import PROFILES, heterogeneous_workload, poisson_workload
@@ -47,12 +47,28 @@ SWEEP_PARAMETERS = {
     "staleness": "max_staleness",
     "sample-size": "sample_size",
     "radius": "radius",
+    "forward-hold": "forward_hold",
+    "forward-jitter": "forward_jitter",
+    "nodes": "nodes",
+    "arrival-rate": "arrival_rate",
+    "jobs": "jobs",
+    "latency": "latency",
+    "service-event": "service_event",
+    "service-status": "service_status",
 }
 PARAMETER_APPLICABILITY = {
     "interval": frozenset({"global-gossip", "gossip", "periodic"}),
     "max_staleness": frozenset({"global-gossip", "gossip", "periodic"}),
     "sample_size": frozenset({"sampling"}),
     "radius": frozenset({"gossip", "periodic", "sampling", "beehive"}),
+    "forward_hold": frozenset({"global-gossip", "gossip", "periodic", "sampling"}),
+    "forward_jitter": frozenset({"global-gossip", "gossip", "periodic", "sampling"}),
+    "nodes": frozenset(DESIGNS),
+    "arrival_rate": frozenset(DESIGNS),
+    "jobs": frozenset(DESIGNS),
+    "latency": frozenset(DESIGNS),
+    "service_event": frozenset(DESIGNS),
+    "service_status": frozenset(DESIGNS),
 }
 
 
@@ -72,6 +88,15 @@ class Setup:
     retry_interval: float = 0.25
     radius: int = 1
     sample_size: int = 2
+    forward_hold: float = 0.0
+    forward_jitter: float = 0.0
+    # When sweeping `nodes`, scale `jobs` and `arrival_rate` with the cluster
+    # so that each node sees the same load.
+    scale_load: bool = False
+    # Node service times in seconds (see `torchsched.runtime.sim.ServiceModel`).
+    # Both zero means handling is instantaneous.
+    service_event: float = 0.0
+    service_status: float = 0.0
     time_limit: float = 10_000.0
     workload: str = "legacy"
 
@@ -118,6 +143,14 @@ class Setup:
             raise ValueError("max_staleness must be nonnegative")
         if self.radius < 1:
             raise ValueError("radius must be positive")
+        if not math.isfinite(self.forward_hold) or self.forward_hold < 0:
+            raise ValueError("forward_hold must be finite and nonnegative")
+        if self.service_event < 0 or self.service_status < 0:
+            raise ValueError("service times must be nonnegative")
+        if not math.isfinite(self.service_event + self.service_status):
+            raise ValueError("service times must be finite")
+        if not 0 <= self.forward_jitter <= 1:
+            raise ValueError("forward_jitter must be between 0 and 1")
         if self.sample_size < 1:
             raise ValueError("sample_size must be at least 1")
 
@@ -185,14 +218,16 @@ def build_nodes(case: Case, seed: int) -> list[Node]:
         shared["membership"] = clusters.swim(
             topology=policy, introducers=ids[:1], seeds=ids
         )
-        shared["forwarding"] = RingForwarding(seed=seed)
+        shared["forwarding"] = RingForwarding(seed=seed, hold=setup.forward_hold, jitter=setup.forward_jitter)
     elif case.membership == "static":
         shared["neighborhoods"] = (
             topology.full_mesh(ids)
             if case.design == "global-gossip"
             else topology.ring_with_shortcuts(ids, radius=setup.radius, seed=seed)
         )
-        shared["forwarding"] = RingForwarding(ids)
+        shared["forwarding"] = RingForwarding(
+            ids, seed=seed, hold=setup.forward_hold, jitter=setup.forward_jitter
+        )
     else:
         raise ValueError(f"{case.design} cannot use {case.membership!r} membership")
     if case.design == "beehive":
@@ -237,7 +272,15 @@ def simulate(case: Case, seed: int) -> dict:
     Run one seeded workload once and return flat metrics plus traffic by type.
     """
     case.setup.validate()
-    sim = Simulator(build_nodes(case, seed), latency=case.setup.latency, seed=seed)
+    setup = case.setup
+    service = (
+        ServiceModel(setup.service_event, setup.service_status)
+        if setup.service_event or setup.service_status
+        else None
+    )
+    sim = Simulator(
+        build_nodes(case, seed), latency=setup.latency, seed=seed, service=service
+    )
     generator = (
         heterogeneous_workload if case.setup.workload == "heterogeneous" else poisson_workload
     )
@@ -285,6 +328,11 @@ def simulate(case: Case, seed: int) -> dict:
         spec.gpu_count for spec in cluster(case.setup.l40_nodes, case.setup.a100_nodes)
     )
     utilization = busy_gpu_seconds / (gpu_capacity * makespan)
+    # Share of the run each node spent handling events, as the busiest node
+    # and on average; zero unless a service model is set.
+    busy = result.busy_seconds
+    max_node_busy = max(busy.values(), default=0.0) / result.end_time
+    mean_node_busy = sum(busy.values()) / (len(sim.nodes) * result.end_time)
     row = {
         "design": case.design,
         "placement": case.placement,
@@ -304,6 +352,8 @@ def simulate(case: Case, seed: int) -> dict:
         "rejected": rejected,
         "messages": sum(result.messages.values()),
         "traffic_bytes": sum(result.message_bytes.values()),
+        "max_node_busy": max_node_busy,
+        "mean_node_busy": mean_node_busy,
         "message_counts": dict(result.messages),
         "message_bytes": dict(result.message_bytes),
     }
@@ -312,6 +362,35 @@ def simulate(case: Case, seed: int) -> dict:
 
 def parameter_applies(parameter: str, design: str) -> bool:
     return design in PARAMETER_APPLICABILITY[parameter]
+
+
+def current_value(setup: Setup, parameter: str) -> float | int:
+    """
+    The setup's value for a sweep parameter (`nodes` is the cluster total).
+    """
+    if parameter == "nodes":
+        return setup.l40_nodes + setup.a100_nodes
+    return getattr(setup, parameter)
+
+
+def vary(setup: Setup, parameter: str, value: float | int) -> Setup:
+    """
+    The setup with one sweep parameter changed.
+
+    `nodes` resizes the cluster keeping its L40/A100 ratio. With
+    `scale_load`, it also scales `jobs` and `arrival_rate` by the same
+    factor, so load per node stays constant while the cluster grows.
+    """
+    if parameter != "nodes":
+        return replace(setup, **{parameter: value})
+    base = setup.l40_nodes + setup.a100_nodes
+    total = int(value)
+    l40 = round(total * setup.l40_nodes / base)
+    changes: dict = {"l40_nodes": l40, "a100_nodes": total - l40}
+    if setup.scale_load:
+        changes["jobs"] = max(1, round(setup.jobs * total / base))
+        changes["arrival_rate"] = setup.arrival_rate * total / base
+    return replace(setup, **changes)
 
 
 def expand_cases(
@@ -355,9 +434,9 @@ def expand_cases(
                     if not parameter_applies(parameter, design):
                         continue
                     for value in values:
-                        if value == getattr(setup, parameter):
+                        if value == current_value(setup, parameter):
                             continue
-                        varied = replace(setup, **{parameter: value})
+                        varied = vary(setup, parameter, value)
                         varied.validate()
                         cases.append(
                             Case(design, placement, kind, parameter, value, varied)
@@ -429,6 +508,8 @@ def summarize(rows: Sequence[dict]) -> list[dict]:
         "rejected",
         "messages",
         "traffic_bytes",
+        "max_node_busy",
+        "mean_node_busy",
     )
     summaries = []
     for case_index in sorted(grouped):
@@ -453,6 +534,10 @@ def summarize(rows: Sequence[dict]) -> list[dict]:
                 "retry_interval",
                 "radius",
                 "sample_size",
+                "forward_hold",
+                "forward_jitter",
+                "service_event",
+                "service_status",
                 "time_limit",
                 "workload",
             )
