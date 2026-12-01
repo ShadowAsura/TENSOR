@@ -1,0 +1,70 @@
+"""
+Tests for the stateless cell graph.
+"""
+
+from collections import Counter
+
+import pytest
+
+from torchsched.topology import cell_links, cell_of
+
+
+def graph(cells, radius=1, seed=0):
+    return {c: cell_links(c, cells=cells, radius=radius, seed=seed) for c in range(cells)}
+
+
+def test_cell_of_is_stable_and_in_range():
+    ids = [f"n{i}" for i in range(50)]
+    first = [cell_of(i, cells=7, seed=3) for i in ids]
+    assert first == [cell_of(i, cells=7, seed=3) for i in ids]
+    assert all(0 <= c < 7 for c in first)
+    assert first != [cell_of(i, cells=7, seed=4) for i in ids]
+    with pytest.raises(ValueError):
+        cell_of("n0", cells=0, seed=0)
+
+
+def test_cell_of_spreads_nodes_roughly_evenly():
+    counts = Counter(cell_of(f"n{i}", cells=8, seed=0) for i in range(800))
+    assert len(counts) == 8
+    assert min(counts.values()) > 60 and max(counts.values()) < 140
+
+
+@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("radius", [1, 2])
+def test_links_are_symmetric_and_include_the_ring(seed, radius):
+    cells = 12
+    links = graph(cells, radius, seed)
+    for cell, peers in links.items():
+        assert cell not in peers
+        for peer in peers:
+            assert cell in links[peer]
+        for offset in range(1, radius + 1):
+            assert (cell + offset) % cells in peers
+            assert (cell - offset) % cells in peers
+
+
+@pytest.mark.parametrize("cells", [1, 2, 3, 5, 16, 64])
+def test_graph_is_connected_with_small_degree_and_diameter(cells):
+    links = graph(cells)
+    seen, frontier, hops = {0}, {0}, 0
+    while frontier:
+        frontier = {p for c in frontier for p in links[c]} - seen
+        seen |= frontier
+        hops += bool(frontier)
+    assert seen == set(range(cells))
+    if cells >= 16:
+        assert max(len(p) for p in links.values()) <= 6
+        assert hops < cells // 2  # shortcuts beat walking the ring
+
+
+def test_tiny_graphs():
+    assert cell_links(0, cells=1, radius=1, seed=0) == frozenset()
+    assert graph(2) == {0: {1}, 1: {0}}
+    assert graph(3) == {0: {1, 2}, 1: {0, 2}, 2: {0, 1}}
+
+
+def test_invalid_arguments():
+    with pytest.raises(ValueError):
+        cell_links(0, cells=4, radius=0, seed=0)
+    with pytest.raises(ValueError):
+        cell_links(4, cells=4, radius=1, seed=0)

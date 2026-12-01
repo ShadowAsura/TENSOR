@@ -5,11 +5,16 @@ Neighborhood layouts.
 its own live member set, so they follow churn. `ring_with_shortcuts` and
 `full_mesh` lay out a fixed list once, for static membership and for
 matching the legacy code.
+
+`cell_of` and `cell_links` split a cluster into a fixed number of cells and
+link the cells in a small world. Both are pure functions of the node id and
+the cell count, so no node needs a list of the others to compute them.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from functools import lru_cache
 from hashlib import blake2b
 from random import Random
 
@@ -139,3 +144,54 @@ class FullMesh:
 
     def neighbors(self, node_id: NodeId, live: frozenset[NodeId]) -> frozenset[NodeId]:
         return live - {node_id}
+
+
+def cell_of(node_id: NodeId, *, cells: int, seed: int) -> int:
+    """
+    The cell a node belongs to, from a hash of its id.
+
+    Any node can compute any other node's cell without knowing who else
+    exists, and a join or departure moves no one.
+    """
+    if cells < 1:
+        raise ValueError("cells must be positive")
+    return stable_hash(seed, "cell", node_id) % cells
+
+
+@lru_cache(maxsize=None)
+def cell_links(cell: int, *, cells: int, radius: int, seed: int) -> frozenset[int]:
+    """
+    The cells that `cell` links to: a small world over cell numbers.
+
+    Ring links: the `radius` nearest cells on either side, wrapping around.
+    Shortcut: each cell picks the cell outside its ring links with the
+    highest `stable_hash(seed, a, b)` for the unordered pair. A cell links
+    to its own pick and to every cell whose pick it is, so links are
+    symmetric. The result depends only on the arguments, so every node
+    computes the same graph and none stores it.
+    """
+    if radius < 1:
+        raise ValueError("radius must be positive")
+    if not 0 <= cell < cells:
+        raise ValueError(f"cell {cell} is not in range({cells})")
+    offsets = range(1, min(radius, cells - 1) + 1)
+
+    def ring(at: int) -> set[int]:
+        return {(at + sign * offset) % cells for offset in offsets for sign in (-1, 1)}
+
+    def pick(at: int) -> int | None:
+        excluded = ring(at) | {at}
+        choices = [other for other in range(cells) if other not in excluded]
+        if not choices:
+            return None
+        return max(
+            choices,
+            key=lambda other: (stable_hash(seed, "cell-link", *sorted((at, other))), other),
+        )
+
+    links = ring(cell)
+    own = pick(cell)
+    if own is not None:
+        links.add(own)
+    links |= {other for other in range(cells) if other != cell and pick(other) == cell}
+    return frozenset(links)
