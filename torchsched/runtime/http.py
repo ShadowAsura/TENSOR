@@ -41,8 +41,11 @@ from fastapi import FastAPI, HTTPException, Request, Response
 
 from torchsched.clusters import from_config, with_membership
 from torchsched.codec import decode, encode, from_data, to_data
+from torchsched.hierarchy.assignment import Assignment
 from torchsched.membership.static import StaticMembership
+from torchsched.membership.swim import SwimMembership
 from torchsched.node import Node
+from torchsched.runtime.assignment import SQLiteAssignments
 from torchsched.runtime.sim import Observation
 from torchsched.scenarios import MessageLoss, is_dropped, loss_from_data, loss_to_data
 from torchsched.types.actions import (
@@ -97,12 +100,17 @@ class HttpRuntime:
         timeout: float = 5.0,
         fault_injection: bool = False,
         leave_grace: float = 2.0,
+        assignment_store: SQLiteAssignments | None = None,
+        assignment_url: str | None = None,
     ):
         if execution_scale <= 0:
             raise ValueError("execution_scale must be positive")
         if leave_grace < 0:
             raise ValueError("leave_grace must be nonnegative")
         self.leave_grace = leave_grace
+        self.assignment_store = assignment_store
+        self.assignment_url = assignment_url.rstrip("/") if assignment_url else None
+        self.cluster_id: str | None = None
         self.left = False  # left the cluster: no longer handles events
         self.node = node
         self.addresses = {node_id: url.rstrip("/") for node_id, url in addresses.items()}
@@ -156,9 +164,61 @@ class HttpRuntime:
             self._client = httpx.AsyncClient(
                 timeout=self._timeout, limits=httpx.Limits(max_keepalive_connections=0)
             )
+        if self.assignment_url is not None:
+            await self._join_local_cluster()
         self._queue = asyncio.Queue()
         self._consumer = asyncio.create_task(self._consume())
         self.deliver(Boot())
+
+    async def _join_local_cluster(self) -> None:
+        """Obtain a stable assignment before starting local SWIM."""
+        membership = self.node.membership
+        if not isinstance(membership, SwimMembership):
+            raise ValueError("hierarchical bootstrap requires SWIM membership")
+        address = self.node.ctx.address or self.addresses.get(self.node_id)
+        if not address:
+            raise ValueError("hierarchical bootstrap requires this node's address")
+        if self.assignment_store is not None:
+            assignment, peers = await asyncio.to_thread(
+                self.assignment_store.assign, self.node_id, address.rstrip("/")
+            )
+        else:
+            assert self._client is not None
+            while True:
+                try:
+                    response = await self._client.post(
+                        f"{self.assignment_url}/hierarchy/assign",
+                        json={"node_id": self.node_id, "address": address},
+                        timeout=self._timeout,
+                    )
+                    if 400 <= response.status_code < 500:
+                        raise ValueError(f"assignment rejected: {response.status_code} {response.text}")
+                    response.raise_for_status()
+                    data = response.json()
+                    assignment = from_data(Assignment, data["assignment"])
+                    peers = tuple(from_data(Assignment, peer) for peer in data["peers"])
+                    if (assignment.node_id != self.node_id or assignment not in peers
+                            or len({peer.node_id for peer in peers}) != len(peers)
+                            or any(peer.cluster_id != assignment.cluster_id for peer in peers)):
+                        raise ValueError("invalid assignment response")
+                    break
+                except (httpx.TransportError, httpx.HTTPStatusError) as error:
+                    log.warning("assignment service unavailable: %s", error)
+                    await asyncio.sleep(1.0)
+        self.cluster_id = assignment.cluster_id
+        self.node.ctx.address = address
+        local = {peer.node_id: peer.address for peer in peers
+                 if peer.node_id != self.node_id and peer.address}
+        self.addresses = {self.node_id: address, **local}
+        options = {name: getattr(membership, name) for name in (
+            "period", "ping_timeout", "indirect_probes", "suspicion_timeout",
+            "piggyback_limit", "retransmit_mult", "join_retry", "dead_probe_every", "dead_ttl"
+        )}
+        local_membership = SwimMembership(self.node.ctx, topology=membership.topology,
+                                          introducers=local, **options)
+        self.node = Node(self.node.ctx, membership=local_membership,
+                         dissemination=self.node.dissemination,
+                         scheduler=self.node.scheduler, worker=self.node.worker)
 
     async def leave(self) -> None:
         """
@@ -247,7 +307,12 @@ class HttpRuntime:
 
     async def _send(self, to: NodeId, msg: Message) -> None:
         kind = type(msg).__name__
-        url = self.addresses.get(to) or self.node.address_of(to)
+        # Hierarchical bootstrap addresses are only initial contacts. A
+        # restarted member may advertise a new address through local SWIM.
+        if self.cluster_id is not None:
+            url = self.node.address_of(to) or self.addresses.get(to)
+        else:
+            url = self.addresses.get(to) or self.node.address_of(to)
         if url is None:
             self.send_failures[kind] += 1
             log.warning("node %s: no address for %s; dropped %s", self.node_id, to, kind)
@@ -292,7 +357,7 @@ class HttpRuntime:
         self._loss_rng = Random(seed)
 
     def metrics(self) -> dict[str, Any]:
-        return {
+        result = {
             "node_id": self.node_id,
             "uptime": self.now() - self._started_at,
             "messages_sent": dict(self.messages_sent),
@@ -307,6 +372,9 @@ class HttpRuntime:
                 for node_id, member in sorted(self.node.membership.view().items())
             },
         }
+        if self.cluster_id is not None:
+            result["cluster_id"] = self.cluster_id
+        return result
 
 
 def create_app(runtime: HttpRuntime) -> FastAPI:
@@ -334,6 +402,29 @@ def create_app(runtime: HttpRuntime) -> FastAPI:
     @app.get("/health")
     async def health() -> dict:
         return {"node_id": runtime.node_id, "ok": runtime.started}
+
+    @app.post("/hierarchy/assign")
+    async def assign_cluster(request: Request) -> dict:
+        """Assign a node and return its local bootstrap peers."""
+        require_started()
+        if runtime.left or runtime.assignment_store is None:
+            raise HTTPException(404, "assignment service is unavailable")
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) != {"node_id", "address"}:
+                raise ValueError('expected {"node_id": ..., "address": ...}')
+            node_id, address = body["node_id"], body["address"]
+            if not isinstance(address, str) or not address:
+                raise ValueError("address must be a nonempty string")
+            url = httpx.URL(address)
+            if url.scheme not in ("http", "https") or not url.host:
+                raise ValueError("address must be an absolute HTTP URL")
+            assignment, peers = await asyncio.to_thread(
+                runtime.assignment_store.assign, node_id, address.rstrip("/")
+            )
+        except (TypeError, ValueError) as error:
+            raise HTTPException(422, f"invalid assignment request: {error}") from None
+        return {"assignment": to_data(assignment), "peers": [to_data(peer) for peer in peers]}
 
     @app.post("/messages", status_code=202)
     async def receive(request: Request) -> Response:
@@ -462,7 +553,11 @@ def load_runtime(config: Mapping[str, Any], node_id: NodeId, **options) -> HttpR
         raise ValueError(f"node {node_id!r} is not in the cluster ({sorted(nodes)})")
     addresses = config.get("addresses", {})
     node = nodes[node_id]
-    if isinstance(node.membership, StaticMembership):
+    if options.get("assignment_url"):
+        if not isinstance(node.membership, SwimMembership):
+            raise ValueError("hierarchical bootstrap requires SWIM membership")
+        needed = {node_id}
+    elif isinstance(node.membership, StaticMembership):
         needed = set(nodes)
     else:
         # The rest are learned from membership.
@@ -512,7 +607,12 @@ def main() -> None:
         action="store_true",
         help="accept PUT /faults, which makes this node drop messages (chaos testing)",
     )
+    parser.add_argument("--assignment-db", help="enable the assignment service using this SQLite file")
+    parser.add_argument("--local-cluster-size", type=int, help="maximum members per local cluster")
+    parser.add_argument("--assignment-url", help="introducer base URL for local SWIM bootstrap")
     args = parser.parse_args()
+    if (args.assignment_db is None) != (args.local_cluster_size is None):
+        parser.error("--assignment-db and --local-cluster-size must be provided together")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     config = json.loads(Path(args.cluster).read_text())
     if args.design:
@@ -525,6 +625,9 @@ def main() -> None:
         execution_scale=args.execution_scale,
         fault_injection=args.allow_fault_injection,
         leave_grace=args.leave_grace,
+        assignment_store=(SQLiteAssignments(args.assignment_db, args.local_cluster_size)
+                          if args.assignment_db is not None else None),
+        assignment_url=args.assignment_url,
     )
     uvicorn.run(create_app(runtime), host=args.host, port=args.port, log_level="warning")
 

@@ -299,6 +299,21 @@ python -m torchsched.runtime.http --cluster deploy/cluster.json --design gossip 
 
 ## Status
 
+An experimental HTTP bootstrap can assign nodes to local SWIM groups. Start
+the chosen introducer with `--membership swim --assignment-db PATH
+--local-cluster-size N --assignment-url INTRODUCER_URL`, and the other nodes
+with `--membership swim --assignment-url INTRODUCER_URL`. The SQLite file
+must persist across introducer restarts. Nodes need their own advertised
+address in the config; local peer addresses are learned from the introducer.
+`GET /metrics` includes the assigned `cluster_id`. The assignment endpoint
+shares the node HTTP API's lack of authentication.
+
+This is only the local-membership stage of hierarchical networking: groups
+are currently isolated, with no intercluster gateway or job routing. The
+simulator does not yet bootstrap groups this way, and assignments are not yet
+released automatically when nodes leave. Do not use this mode when jobs need
+capacity in another group.
+
 See [ROADMAP.md](ROADMAP.md) for what is done and what is next.
 
 The earlier SimPy simulator (`simulator.py`, `distributed.py`,

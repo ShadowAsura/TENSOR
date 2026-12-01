@@ -13,6 +13,7 @@ import pytest
 
 from torchsched.clusters import from_config
 from torchsched.runtime.http import SENDER_HEADER, HttpRuntime, create_app
+from torchsched.runtime.assignment import SQLiteAssignments
 
 CENTRALIZED = {
     "design": "centralized",
@@ -107,6 +108,85 @@ def job(job_id, gpus=1, vram=24.0, runtimes=None):
         "min_vram_gb": vram,
         "runtime_by_gpu": runtimes or {"L40": 1.0, "A100": 0.75},
     }
+
+
+def test_assignment_service_persists_and_returns_only_local_peers(tmp_path):
+    async def run():
+        path = tmp_path / "assignments.sqlite"
+        node = from_config(GOSSIP)[0]
+        runtime = HttpRuntime(node, {}, assignment_store=SQLiteAssignments(path, 2))
+        await runtime.start()
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(create_app(runtime)),
+                                         base_url="http://introducer") as client:
+                async def assign(node_id):
+                    return await client.post("/hierarchy/assign", json={
+                        "node_id": node_id, "address": f"http://{node_id}/"})
+                a = await assign("a")
+                b = await assign("b")
+                c = await assign("c")
+                assert a.status_code == b.status_code == c.status_code == 200
+                assert a.json()["assignment"]["cluster_id"] == "cluster-0"
+                assert b.json()["assignment"]["address"] == "http://b"
+                assert [peer["node_id"] for peer in b.json()["peers"]] == ["a", "b"]
+                assert [peer["node_id"] for peer in c.json()["peers"]] == ["c"]
+                invalid = await client.post("/hierarchy/assign", json={"node_id": "d", "address": "not a url"})
+                assert invalid.status_code == 422
+            assert SQLiteAssignments(path, 2).assign("a")[0].cluster_id == "cluster-0"
+        finally:
+            await runtime.close()
+    asyncio.run(run())
+
+
+def test_hierarchical_bootstrap_scopes_swim_to_assigned_cluster(tmp_path):
+    async def run():
+        config = {
+            **GOSSIP,
+            "gossip": {**GOSSIP["gossip"], "membership": "swim", "topology": "stable-ring"},
+        }
+        nodes = from_config(config)
+        addresses = {node.node_id: f"http://{node.node_id}" for node in nodes}
+        transport = RoutingTransport()
+        client = httpx.AsyncClient(transport=transport, timeout=2)
+        runtimes = []
+        try:
+            for i, node in enumerate(nodes):
+                runtime = HttpRuntime(
+                    node, addresses, client=client, assignment_url="http://introducer",
+                    assignment_store=SQLiteAssignments(tmp_path / "assignment.sqlite", 2) if i == 0 else None,
+                )
+                runtimes.append(runtime)
+                transport.apps[node.node_id] = create_app(runtime)
+                if i == 0:
+                    transport.apps["introducer"] = transport.apps[node.node_id]
+                await runtime.start()
+            for _ in range(100):
+                views = [runtime.node.membership.live() for runtime in runtimes]
+                if all(len(view) == 2 for view in views):
+                    break
+                await asyncio.sleep(0.02)
+            ids = [node.node_id for node in nodes]
+            assert [runtime.cluster_id for runtime in runtimes] == ["cluster-0", "cluster-0", "cluster-1", "cluster-1"]
+            assert [runtime.node.membership.live() for runtime in runtimes] == [
+                frozenset(ids[:2]), frozenset(ids[:2]), frozenset(ids[2:]), frozenset(ids[2:])
+            ]
+            for runtime in runtimes:
+                assert set(runtime.addresses) <= set(runtime.node.membership.live())
+            response = await client.post(f"http://{ids[0]}/jobs", json=job("local-job", runtimes={"L40": 0.01}))
+            assert response.status_code == 202
+            for _ in range(100):
+                completed = [o for runtime in runtimes for o in runtime.observations
+                             if type(o.metric).__name__ == "JobCompleted"]
+                if completed:
+                    break
+                await asyncio.sleep(0.02)
+            assert len(completed) == 1
+            assert completed[0].node_id in ids[:2]
+        finally:
+            for runtime in runtimes:
+                await runtime.close()
+            await client.aclose()
+    asyncio.run(run())
 
 
 def test_centralized_cluster_runs_jobs_over_http():
