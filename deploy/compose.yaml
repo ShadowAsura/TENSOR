@@ -41,7 +41,7 @@ x-node: &node
     - --host=0.0.0.0
     - --port=8000
     - --cluster=deploy/cluster.json
-    - --design=${TORCH_DESIGN:?set TORCH_DESIGN to centralized, gossip, periodic or sampling}
+    - --design=${TORCH_DESIGN:?set TORCH_DESIGN to centralized, gossip, periodic, sampling or beehive}
     - --execution-scale=${TORCH_EXECUTION_SCALE:-0.1}
     - --membership=${TORCH_MEMBERSHIP:-static}
     # The demo's scenarios drop messages through PUT /faults. Ports bind to

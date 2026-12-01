@@ -342,3 +342,19 @@ def test_swim_joiner_is_reached_through_its_advertised_address_and_leave_spreads
             await client.aclose()
 
     asyncio.run(scenario())
+
+
+def test_beehive_reserves_neighbors_over_http():
+    config = {
+        "design": "beehive", "workers": [
+            {"id": "l40", "gpus": [{"gpu_type": "L40", "count": 2, "vram_gb": 48}]},
+            {"id": "a100", "gpus": [{"gpu_type": "A100", "count": 2, "vram_gb": 80}]},
+        ], "beehive": {"topology": "full", "retry_interval": 0.02},
+    }
+    async def scenario():
+        async with Cluster(config) as cluster:
+            response = await cluster.submit("l40", job("gpu-job", vram=64, runtimes={"A100": 0.5}))
+            assert response.status_code == 202
+            [done] = await cluster.wait_for_completions(1)
+            assert done["metric"]["worker"] == "a100"
+    asyncio.run(scenario())

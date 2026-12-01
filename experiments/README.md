@@ -15,8 +15,9 @@ python -m experiments.sweep --out results/sweeps --seeds 100 \
     --sweep sample-size=2,3,4 --sweep radius=1,2,3
 ```
 
-The default compares centralized, global gossip, ring gossip, periodic and
-sampling with both strict FIFO and backfill placement, each on static and
+The default compares centralized, global gossip, ring gossip, periodic,
+sampling and Beehive. The first five use strict FIFO and backfill placement;
+Beehive uses its own local-first scheduling strategy, each on static and
 dynamic membership. Every case uses the
 same workload for a given seed: centralized jobs enter through the
 coordinator, while peer-to-peer jobs enter round-robin over the workers.

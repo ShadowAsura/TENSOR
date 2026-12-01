@@ -14,7 +14,7 @@
   interval. A ledger of assumed placements that prevents double booking
   between status updates. Rejections carry the worker's current status.
 - **Designs.** Centralized, gossip (on a ring or a full mesh), periodic,
-  and sampling.
+  sampling, and the core Beehive adaptation.
 - **Checked against the legacy code.** The centralized baseline matches
   legacy job by job. The workload generator and ring layouts match exactly.
   For every peer-to-peer design, backfill placement matches legacy
@@ -71,7 +71,7 @@
    - timeouts (1 s) are fixed and conservative next to a 20 ms network
 2. **Lower traffic.** `ForwardJob` lapping is about 70% of bytes and full
    `NodeSpec`s in status records about 25% (see the experiments README).
-3. **Placement policies from the proposal.** Sia- and Beehive-style
+3. **Placement policies from the proposal.** Sia-style
    heterogeneity-aware placement, behind the `PlacementPolicy` interface.
 4. **Cloud deployment and real GPU work** for the proposal's
    real-deployment validation. Keep simulated execution as the test

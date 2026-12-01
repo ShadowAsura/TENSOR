@@ -17,6 +17,8 @@ from torchsched.types.messages import (
     JobFinished,
     ReserveReply,
     ReserveRequest,
+    ReleaseRequest,
+    ReleaseReply,
     StartReply,
     StartRequest,
     StatusChanged,
@@ -58,7 +60,7 @@ class Worker:
 
     name: ClassVar[str] = "worker"
     accepts: ClassVar[frozenset[type]] = frozenset(
-        {ReserveRequest, StartRequest, ExecutionFinished, FinishedAck}
+        {ReleaseRequest, ReserveRequest, StartRequest, ExecutionFinished, FinishedAck}
     )
 
     def __init__(
@@ -100,6 +102,8 @@ class Worker:
             case Leave():
                 self._leaving = True
                 return []
+            case Received(sender, ReleaseRequest(reservation_id)):
+                return self._release_request(sender, reservation_id, now)
             case Received(sender, ReserveRequest() as request):
                 return self._reserve(sender, request, now)
             case Received(sender, StartRequest() as request):
@@ -126,7 +130,7 @@ class Worker:
         existing = self._granted.get((sender, request.request_id))
         if existing is not None:
             held = self._reservations[existing]
-            return [Send(sender, self._grant_reply(request, existing, held))]
+            return [Send(sender, self._grant_reply(request, existing, held, now))]
 
         if self._leaving:
             group, reason = None, "node is leaving"
@@ -152,7 +156,7 @@ class Worker:
         self._reservations[reservation_id] = held
         self._granted[(sender, request.request_id)] = reservation_id
         return [
-            Send(sender, self._grant_reply(request, reservation_id, held)),
+            Send(sender, self._grant_reply(request, reservation_id, held, now)),
             SetTimer(("lease", reservation_id), self.lease_seconds),
             self._changed(now),
         ]
@@ -230,6 +234,14 @@ class Worker:
         self._release(reservation_id)
         return [self._changed(now)]
 
+    def _release_request(self, sender: NodeId, reservation_id: ReservationId, now: float) -> list[Action]:
+        held = self._reservations.get(reservation_id)
+        actions: list[Action] = [Send(sender, ReleaseReply(reservation_id))]
+        if held is not None and held.holder == sender and not held.running:
+            self._release(reservation_id)
+            actions += [CancelTimer(("lease", reservation_id)), self._changed(now)]
+        return actions
+
     def _release(self, reservation_id: ReservationId) -> None:
         held = self._reservations.pop(reservation_id)
         self._granted.pop((held.holder, held.request_id), None)
@@ -237,7 +249,7 @@ class Worker:
         self.version += 1
 
     def _grant_reply(
-        self, request: ReserveRequest, reservation_id: ReservationId, held: _Reservation
+        self, request: ReserveRequest, reservation_id: ReservationId, held: _Reservation, now: float
     ) -> ReserveReply:
         return ReserveReply(
             request.request_id,
@@ -246,6 +258,7 @@ class Worker:
             reservation_id,
             held.group,
             order_key=held.granted_key,
+            status=self.status(now) if request.group is None else None,
         )
 
     def _changed(self, now: float) -> Send:

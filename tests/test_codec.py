@@ -31,6 +31,8 @@ from torchsched.types.messages import (
     ProbeReply,
     ProbeRequest,
     ReserveReply,
+    ReleaseRequest,
+    ReleaseReply,
     ReportStatus,
     ReserveRequest,
     StartReply,
@@ -50,6 +52,8 @@ LEFT = Member("w2", boot=1, state=MemberState.LEFT)
 SAMPLES = {
     ReserveRequest: ReserveRequest("r1", JOB, 1),
     ReserveReply: ReserveReply("r1", "j1", True, "res-1", 0, order_key=(2, 8)),
+    ReleaseRequest: ReleaseRequest("res-1"),
+    ReleaseReply: ReleaseReply("res-1"),
     StartRequest: StartRequest("res-1"),
     StartReply: StartReply("res-1", False, "expired"),
     JobFinished: JobFinished("j1", "res-1", True, (2, 9), None),

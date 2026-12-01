@@ -20,9 +20,9 @@ from torchsched.types.metrics import JobCompleted, JobStarted, ReservationReject
 from torchsched.types.models import GpuGroup, NodeSpec
 from torchsched.workloads import PROFILES, poisson_workload
 
-DESIGNS = ("centralized", "global-gossip", "gossip", "periodic", "sampling")
+DESIGNS = ("centralized", "global-gossip", "gossip", "periodic", "sampling", "beehive")
 PLACEMENTS = ("strict", "backfill")
-PEER_DESIGNS = ("global-gossip", "gossip", "periodic", "sampling")
+PEER_DESIGNS = ("global-gossip", "gossip", "periodic", "sampling", "beehive")
 # "dynamic" is SWIM for peer-to-peer designs and the registry for centralized.
 MEMBERSHIPS = ("static", "dynamic")
 
@@ -50,7 +50,7 @@ PARAMETER_APPLICABILITY = {
     "interval": frozenset({"global-gossip", "gossip", "periodic"}),
     "max_staleness": frozenset({"global-gossip", "gossip", "periodic"}),
     "sample_size": frozenset({"sampling"}),
-    "radius": frozenset({"gossip", "periodic", "sampling"}),
+    "radius": frozenset({"gossip", "periodic", "sampling", "beehive"}),
 }
 
 
@@ -187,6 +187,10 @@ def build_nodes(case: Case, seed: int) -> list[Node]:
         shared["forwarding"] = RingForwarding(ids)
     else:
         raise ValueError(f"{case.design} cannot use {case.membership!r} membership")
+    if case.design == "beehive":
+        shared.pop("placement")
+        shared.pop("forwarding")
+        return clusters.beehive(specs, **shared)
     if case.design == "sampling":
         return clusters.sampling(specs, sample_size=setup.sample_size, **shared)
     if case.design in ("global-gossip", "gossip"):
@@ -319,6 +323,10 @@ def expand_cases(
     cases: list[Case] = []
     sweeps = sweeps or {}
     memberships = list(memberships)
+    placements = list(placements)
+    for placement in placements:
+        if placement not in PLACEMENTS:
+            raise ValueError(f"unknown placement {placement!r}")
     for membership in memberships:
         if membership not in MEMBERSHIPS:
             raise ValueError(f"unknown membership {membership!r}")
@@ -328,9 +336,7 @@ def expand_cases(
     for design in designs:
         if design not in DESIGNS:
             raise ValueError(f"unknown design {design!r}")
-        for placement in placements:
-            if placement not in PLACEMENTS:
-                raise ValueError(f"unknown placement {placement!r}")
+        for placement in (["beehive"] if design == "beehive" and placements else placements):
             for membership in memberships:
                 kind = membership_for(design, membership)
                 cases.append(Case(design, placement, kind, "baseline", None, setup))

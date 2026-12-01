@@ -53,5 +53,14 @@
     "a100-1": "http://127.0.0.1:8103",
     "mixed-1": "http://127.0.0.1:8104",
     "a100-2": "http://127.0.0.1:8105"
+  },
+  "beehive": {
+    "topology": "ring",
+    "radius": 1,
+    "probe_count": 2,
+    "probe_timeout": 1.0,
+    "route_wait": 0.005,
+    "max_hops": 20,
+    "retry_interval": 0.25
   }
 }

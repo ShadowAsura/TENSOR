@@ -41,7 +41,7 @@ def test_sweep_expansion_is_one_factor_at_a_time_and_design_specific():
             "radius": [2],
         },
     )
-    assert len(cases) == len(DESIGNS) + 3 + 3 + 1 + 3
+    assert len(cases) == len(DESIGNS) + 3 + 3 + 1 + 4
     varied = {
         (case.design, case.sweep, case.value)
         for case in cases
@@ -228,3 +228,9 @@ def test_write_outputs_creates_machine_readable_results_and_report(tmp_path):
     assert (tmp_path / "charts" / "baseline_traffic_composition.svg").exists()
     assert (tmp_path / "charts" / "sweep_interval_backfill_delay.svg").exists()
     ET.parse(tmp_path / "charts" / "sweep_interval_backfill_delay.svg")
+
+
+def test_beehive_has_one_distinct_placement_case():
+    cases = expand_cases(tiny_setup(), designs=["beehive"], placements=["strict", "backfill"])
+    assert len(cases) == 1
+    assert cases[0].placement == "beehive"
