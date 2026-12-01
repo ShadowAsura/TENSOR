@@ -29,6 +29,21 @@ Independent runs
 use up to four worker processes by default; raise or lower that with
 `--processes`.
 
+Use `--placement sia` to run the Sia-style fixed-size placement policy, or
+`--placement all` to include it alongside strict FIFO and backfill. The
+default `--placement both` retains the original comparison. Beehive always
+uses its own policy. The opt-in `--workload heterogeneous` keeps the legacy
+arrival times and job profiles but assigns seeded, job-specific A100/L40
+runtime ratios, so GPU-type preferences differ across jobs. For example:
+
+```sh
+python -m experiments.sweep --designs centralized gossip --placement all \
+    --workload heterogeneous --seeds 30 --out results/sia
+```
+
+Runs of Sia-style placement use known fixed-size job runtimes as a throughput
+proxy, not training goodput. Solver wall time does not advance simulator time.
+
 `--membership static|dynamic|both` (default `both`) picks membership.
 Static is the legacy fixed ring with shortcuts (or a full mesh) with job
 heartbeats. Dynamic is SWIM for the peer-to-peer designs, over a stable

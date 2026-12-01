@@ -35,6 +35,17 @@ full mesh. In all of them:
 - Placement is first fit, either strict FIFO or with backfill. Beehive uses
   its own local-first reservation strategy.
 
+Centralized, gossip, periodic, and sampling can instead select Sia-style
+placement with `"placement": {"kind": "sia"}` in the cluster config.
+It jointly chooses placements for waiting jobs using their known runtimes on
+each GPU type and a normalized utility inspired by Sia. Jobs keep their fixed
+GPU count and stay within one GPU group; there is no training goodput model,
+resizing, or migration. The optimizer uses the current capacity view, so
+workers still reject reservations based on stale information. It uses an
+integer solver with a 10,000-node search limit and falls back to first-fit
+backfill if no valid solution is available. The default remains first fit;
+`{"backfill": true}` continues to select first-fit backfill.
+
 Every design tolerates lost messages and crashed nodes:
 
 - Requests between nodes (reserve, start, job handoffs, completions) are

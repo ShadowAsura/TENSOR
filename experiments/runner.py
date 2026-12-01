@@ -15,13 +15,15 @@ from torchsched import clusters, topology
 from torchsched.forwarding.ring import RingForwarding
 from torchsched.node import Node
 from torchsched.placement.first_fit import FirstFit
+from torchsched.placement.sia import SiaPlacement
 from torchsched.runtime.sim import Simulator
 from torchsched.types.metrics import JobCompleted, JobStarted, ReservationRejected
 from torchsched.types.models import GpuGroup, NodeSpec
-from torchsched.workloads import PROFILES, poisson_workload
+from torchsched.workloads import PROFILES, heterogeneous_workload, poisson_workload
 
 DESIGNS = ("centralized", "global-gossip", "gossip", "periodic", "sampling", "beehive")
-PLACEMENTS = ("strict", "backfill")
+PLACEMENTS = ("strict", "backfill", "sia")
+DEFAULT_PLACEMENTS = ("strict", "backfill")
 PEER_DESIGNS = ("global-gossip", "gossip", "periodic", "sampling", "beehive")
 # "dynamic" is SWIM for peer-to-peer designs and the registry for centralized.
 MEMBERSHIPS = ("static", "dynamic")
@@ -71,8 +73,11 @@ class Setup:
     radius: int = 1
     sample_size: int = 2
     time_limit: float = 10_000.0
+    workload: str = "legacy"
 
     def validate(self) -> None:
+        if self.workload not in ("legacy", "heterogeneous"):
+            raise ValueError(f"unknown workload {self.workload!r}")
         if self.jobs < 1:
             raise ValueError("jobs must be positive")
         if self.arrival_rate <= 0:
@@ -156,7 +161,10 @@ def build_nodes(case: Case, seed: int) -> list[Node]:
     """
     setup = case.setup
     specs = cluster(setup.l40_nodes, setup.a100_nodes)
-    placement = FirstFit(backfill=case.placement == "backfill")
+    placement = (
+        SiaPlacement() if case.placement == "sia"
+        else FirstFit(backfill=case.placement == "backfill")
+    )
     if case.design == "centralized":
         return clusters.centralized(
             specs, placement=placement, seed=seed, membership=case.membership
@@ -230,7 +238,10 @@ def simulate(case: Case, seed: int) -> dict:
     """
     case.setup.validate()
     sim = Simulator(build_nodes(case, seed), latency=case.setup.latency, seed=seed)
-    workload = poisson_workload(seed, case.setup.jobs, case.setup.arrival_rate)
+    generator = (
+        heterogeneous_workload if case.setup.workload == "heterogeneous" else poisson_workload
+    )
+    workload = generator(seed, case.setup.jobs, case.setup.arrival_rate)
     ids = list(sim.nodes)
     submission_nodes = (
         ["coordinator"] * len(workload)
@@ -306,7 +317,7 @@ def parameter_applies(parameter: str, design: str) -> bool:
 def expand_cases(
     setup: Setup,
     designs: Iterable[str] = DESIGNS,
-    placements: Iterable[str] = PLACEMENTS,
+    placements: Iterable[str] = DEFAULT_PLACEMENTS,
     sweeps: Mapping[str, Sequence[float | int]] | None = None,
     memberships: Iterable[str] = ("static",),
 ) -> list[Case]:
@@ -443,6 +454,7 @@ def summarize(rows: Sequence[dict]) -> list[dict]:
                 "radius",
                 "sample_size",
                 "time_limit",
+                "workload",
             )
         }
         summary["seeds"] = len(rows_for_case)

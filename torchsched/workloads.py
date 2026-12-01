@@ -51,3 +51,24 @@ def poisson_workload(seed: int, count: int, arrival_rate: float) -> list[Submiss
         )
         submissions.append(Submission(at, job))
     return submissions
+
+
+def heterogeneous_workload(seed: int, count: int, arrival_rate: float) -> list[Submission]:
+    """Legacy arrivals and profiles with seeded, job-specific A100 speedups."""
+    workload = poisson_workload(seed, count, arrival_rate)
+    rng = Random(f"heterogeneous-speedups:{seed}")
+    return [
+        Submission(
+            submission.at,
+            Job(
+                submission.job.job_id,
+                submission.job.gpu_count,
+                submission.job.min_vram_gb,
+                {
+                    "L40": submission.job.runtime_by_gpu["L40"],
+                    "A100": submission.job.runtime_by_gpu["L40"] * rng.choice((0.35, 0.6, 0.9)),
+                },
+            ),
+        )
+        for submission in workload
+    ]

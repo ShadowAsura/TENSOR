@@ -422,7 +422,7 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
       "design": "centralized" | "gossip" | "periodic" | "sampling" | "beehive",
       "seed": 0,                              # optional
       "lease_seconds": 30,                    # optional
-      "placement": {"backfill": false},       # optional
+      "placement": {"kind": "first-fit" | "sia", "backfill": false}, # optional
       "workers": [
         {"id": "w1", "gpus": [{"gpu_type": "A100", "count": 2, "vram_gb": 80}]}
       ],
@@ -474,7 +474,16 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
     design = config.get("design")
     seed = int(config.get("seed", 0))
     lease_seconds = float(config.get("lease_seconds", 30.0))
-    placement = FirstFit(backfill=bool(config.get("placement", {}).get("backfill", False)))
+    placement_options = config.get("placement", {})
+    placement_kind = placement_options.get("kind", "first-fit")
+    if placement_kind == "first-fit":
+        placement = FirstFit(backfill=bool(placement_options.get("backfill", False)))
+    elif placement_kind == "sia":
+        from torchsched.placement.sia import SiaPlacement
+
+        placement = SiaPlacement()
+    else:
+        raise ValueError(f"unknown placement kind {placement_kind!r}")
     workers = _specs(config.get("workers", []))
     if not workers:
         raise ValueError("config needs at least one worker")
