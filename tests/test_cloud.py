@@ -1,0 +1,151 @@
+"""
+Tests for the SSH cluster control and the demo's results row.
+"""
+
+import json
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from deploy.cloud import SshControl, main, nodes_to_run
+from deploy.demo import metrics_row
+from torchsched.types.models import Job
+from torchsched.workloads import Submission
+
+HOSTS = {"w1": "ec2-user@10.0.0.1", "w2": "ec2-user@10.0.0.2", "coordinator": "ec2-user@10.0.0.9"}
+
+
+class FakeRun:
+    def __init__(self, fail_on=None):
+        self.calls = []
+        self.fail_on = fail_on
+
+    def __call__(self, command, **options):
+        self.calls.append(command)
+        if self.fail_on and self.fail_on in command[-1]:
+            raise subprocess.CalledProcessError(1, command, stderr="boom")
+        return SimpleNamespace(stdout="ok")
+
+
+def remote_commands(run):
+    return [(call[-2], call[-1]) for call in run.calls]
+
+
+def test_kill_and_restart_target_the_nodes_container():
+    run = FakeRun()
+    control = SshControl(HOSTS, key="id", run=run)
+    control.kill("w1")
+    control.restart("w1")
+    assert remote_commands(run) == [
+        ("ec2-user@10.0.0.1", "sudo docker kill torch"),
+        ("ec2-user@10.0.0.1", "sudo docker start torch"),
+    ]
+    assert run.calls[0][0] == "ssh"
+    assert ["-i", "id"] == run.calls[0][run.calls[0].index("-i") : run.calls[0].index("-i") + 2]
+
+
+def test_launch_runs_chosen_nodes_and_clears_the_rest():
+    run = FakeRun()
+    control = SshControl(HOSTS, run=run)
+    control.launch(
+        ["w1", "w2"],
+        image="repo/torch:1",
+        design="gossip",
+        membership="swim",
+        execution_scale=0.5,
+    )
+    by_host = dict(remote_commands(run))
+    for host, node in (("ec2-user@10.0.0.1", "w1"), ("ec2-user@10.0.0.2", "w2")):
+        command = by_host[host]
+        assert "docker run -d --name torch --network host" in command
+        assert f"--node={node}" in command
+        assert "--design=gossip" in command
+        assert "--membership=swim" in command
+        assert "--execution-scale=0.5" in command
+        assert "--allow-fault-injection" in command
+        assert "repo/torch:1" in command
+    # The coordinator is not part of this design: nothing runs there.
+    assert "docker run" not in by_host["ec2-user@10.0.0.9"]
+    assert "docker rm -f torch" in by_host["ec2-user@10.0.0.9"]
+
+
+def test_launch_rejects_unknown_nodes_and_reports_remote_failures():
+    control = SshControl(HOSTS, run=FakeRun())
+    with pytest.raises(ValueError):
+        control.launch(["nope"], image="i", design="gossip")
+    failing = SshControl(HOSTS, run=FakeRun(fail_on="docker run"))
+    with pytest.raises(RuntimeError, match="boom"):
+        failing.launch(["w1"], image="i", design="gossip")
+
+
+def test_netem_adds_and_removes_delay():
+    run = FakeRun()
+    SshControl({"w1": "h"}, run=run).netem(10, jitter_ms=2)
+    commands = [call[-1] for call in run.calls]
+    assert "tc qdisc del" in commands[0]
+    assert "netem delay 10ms 2ms" in commands[1]
+    run = FakeRun()
+    SshControl({"w1": "h"}, run=run).netem(None)
+    assert len(run.calls) == 1
+
+
+def test_only_centralized_runs_the_coordinator():
+    config = {"workers": [{"id": "w1"}, {"id": "w2"}], "centralized": {"coordinator": "c"}}
+    assert nodes_to_run(config, "gossip") == ["w1", "w2"]
+    assert nodes_to_run(config, "centralized") == ["w1", "w2", "c"]
+
+
+def test_cli_needs_the_generated_ssh_map(tmp_path):
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps({"workers": []}))
+    with pytest.raises(SystemExit):
+        main(["--config", str(path), "stop"])
+
+
+# ==================================================
+# Results row
+# ==================================================
+
+
+def ob(time, kind, node="w1", **metric):
+    return {"time": time, "node_id": node, "type": kind, "metric": metric}
+
+
+def test_metrics_row_matches_the_simulator_definitions():
+    jobs = [Job("a", 2, 24, {"L40": 5.0}), Job("b", 1, 24, {"L40": 5.0})]
+    workload = [Submission(0.0, jobs[0]), Submission(1.0, jobs[1])]
+    seen = [
+        ob(10.0, "JobAccepted", job_id="a"),
+        ob(11.0, "JobAccepted", job_id="b"),
+        ob(10.5, "ReservationRejected", job_id="a"),
+        ob(10.6, "PlacementRetried", job_id="a"),
+        ob(11.0, "JobStarted", node="w1", job_id="a", worker="w1", gpu_type="L40"),
+        ob(14.0, "JobStarted", node="w2", job_id="b", worker="w2", gpu_type="L40"),
+        ob(16.0, "JobCompleted", node="w1", job_id="a", worker="w1"),
+        ob(20.0, "JobCompleted", node="w2", job_id="b", worker="w2"),
+    ]
+    row = metrics_row(workload, seen, set(), sent=100, size=5000, gpu_capacity=4, design="gossip")
+    assert row["design"] == "gossip"
+    assert row["completed"] == 2 and row["lost"] == 0
+    assert row["delay"] == pytest.approx((1.0 + 3.0) / 2)
+    assert row["completion_time"] == pytest.approx((6.0 + 9.0) / 2)
+    assert row["makespan"] == pytest.approx(10.0)  # first arrival 10 to last finish 20
+    assert row["throughput"] == pytest.approx(0.2)
+    # busy: 2 GPUs for 5 s plus 1 GPU for 6 s, over 4 GPUs for 10 s
+    assert row["utilization"] == pytest.approx(16 / 40)
+    assert (row["rejected"], row["retries"]) == (1, 1)
+    assert (row["messages"], row["traffic_bytes"]) == (100, 5000)
+
+
+def test_metrics_row_uses_the_run_that_completed_after_a_crash():
+    job = Job("a", 1, 24, {"L40": 5.0})
+    seen = [
+        ob(0.0, "JobAccepted", job_id="a"),
+        ob(1.0, "JobStarted", node="w1", job_id="a", worker="w1", gpu_type="L40"),  # crashed
+        ob(4.0, "JobStarted", node="w2", job_id="a", worker="w2", gpu_type="L40"),
+        ob(9.0, "JobCompleted", node="w2", job_id="a", worker="w2"),
+    ]
+    row = metrics_row([Submission(0.0, job)], seen, set(), sent=0, size=0, gpu_capacity=2)
+    assert row["delay"] == pytest.approx(4.0)  # to the start that finished
+    assert row["completion_time"] == pytest.approx(9.0)

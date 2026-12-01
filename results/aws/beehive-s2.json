@@ -1,0 +1,21 @@
+{
+  "design": "beehive",
+  "membership": "static",
+  "seed": 2,
+  "execution_scale": 1.0,
+  "backend": "ssh",
+  "jobs": 100,
+  "completed": 100,
+  "lost": 0,
+  "delay": 4.350490038394928,
+  "p95_delay": 15.459513318538656,
+  "completion_time": 10.162745161056518,
+  "p95_completion_time": 24.08924468755722,
+  "makespan": 46.95435428619385,
+  "throughput": 2.129727935144949,
+  "utilization": 0.7649733189836431,
+  "rejected": 21998,
+  "retries": 741,
+  "messages": 43534,
+  "traffic_bytes": 11825751
+}
