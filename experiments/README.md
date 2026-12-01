@@ -60,6 +60,46 @@ mean something: interval and staleness to gossip/periodic designs, sample
 size to sampling, and radius to ring-topology designs. Repeat `--sweep` for
 several parameters. Values equal to the baseline are not rerun.
 
+### Scaling the cluster
+
+`--sweep nodes=24,96,384,1536` resizes the cluster (keeping the L40/A100
+ratio) for every design. By default the workload stays fixed, so a larger
+cluster just gets emptier. Add `--scale-load` to scale `--jobs` and
+`--arrival-rate` with the node count, so every node sees the same load
+and the sizes are comparable. `arrival-rate`, `jobs` and `latency` can be
+swept too.
+
+`--forward-hold SECONDS` makes a node keep a job it cannot place for that
+long before forwarding it (`--forward-jitter` varies it). Without it, an
+unplaceable job circulates continuously and about 96% of all messages are
+`ForwardJob` and its ack. 0.1 s cuts messages about 5x at 96 and 384 nodes
+with about the same mean delay, and jitter made no measurable difference.
+The default is 0 (the legacy behavior); use 0.1 for scaling experiments.
+
+### Node service time
+
+By default a node handles an event instantly, so a centralized coordinator
+looks free at any scale. `--service-event` and `--service-status` give every
+node a single-server queue: handling an event takes `service-event` seconds
+plus `service-status` for each `Status` record it carries or scans (a
+pushed or reported status, or each candidate in a lookup reply). The
+coordinator therefore pays for every update it ingests and for scanning
+every worker when it plans, while a node with a small neighborhood pays for
+its neighbors only. Messages a node sends leave when its work finishes.
+
+The report adds the busiest node's load: the share of the run it spent
+handling events (`mean_max_node_busy`). A value near 100% means a
+bottleneck. With 100 microseconds per event and 5 microseconds per status
+and constant load per node, the coordinator's load was 5% at 96 nodes, 17%
+at 384 and 62% at 1,536, while every distributed design's busiest node stayed
+under 1%.
+
+These costs are assumptions, not measurements. The simulator's own handlers
+take about 2 microseconds per event and 1 to 4 per status, because it does
+no HTTP or JSON work, so they cannot calibrate a real deployment. Sweep
+`service-event` and `service-status` and calibrate them against the HTTP
+runtime or the cloud deployment.
+
 The output directory contains:
 
 | File | Contents |

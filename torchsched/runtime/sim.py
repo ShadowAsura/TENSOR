@@ -32,6 +32,13 @@ from torchsched.types.events import (
     Received,
     TimerFired,
 )
+from torchsched.types.messages import (
+    LookupReply,
+    ProbeReply,
+    ReserveReply,
+    StatusChanged,
+    StatusPush,
+)
 from torchsched.types.metrics import JobCompleted, JobFailed, Metric
 from torchsched.types.models import GroupIndex, Job, NodeId, NodeSpec
 
@@ -68,6 +75,8 @@ class SimResult:
     # so the HTTP runtime) would send them.
     message_bytes: Counter[str] = field(default_factory=Counter)
     undeliverable: int = 0  # messages addressed to unknown nodes
+    # seconds each node spent handling events, under a `ServiceModel`
+    busy_seconds: Counter[NodeId] = field(default_factory=Counter)
     # network messages dropped by `MessageLoss` or because the receiver was
     # down, by type (also in `messages`)
     dropped: Counter[str] = field(default_factory=Counter)
@@ -75,6 +84,49 @@ class SimResult:
     # down), unless another scheduler later completed a copy of them.
     # TODO: add a retry policy, for example client resubmission.
     lost_jobs: set[str] = field(default_factory=set)
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceModel:
+    """
+    How long a node is busy handling one event, in seconds.
+
+    Handling costs `per_event`, plus `per_status` for every `Status`
+    record the event carries or has to scan: a pushed or reported status,
+    or each candidate in a lookup reply. A coordinator that keeps the
+    whole cluster's state therefore pays for every update it ingests and
+    scans every worker when it plans; a node with a small neighborhood
+    pays for its neighbors only.
+
+    Each node serves one event at a time, in arrival order. Whatever the
+    event makes the node send leaves when the work is done. GPU job
+    completions are not node work and cost nothing.
+    """
+
+    per_event: float = 0.0
+    per_status: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.per_event < 0 or self.per_status < 0:
+            raise ValueError("service times must be nonnegative")
+
+    def cost(self, event: Event) -> float:
+        return self.per_event + self.per_status * _status_count(event)
+
+
+def _status_count(event: Event) -> int:
+    if not isinstance(event, Received):
+        return 0
+    msg = event.msg
+    if isinstance(msg, StatusPush):
+        return len(msg.statuses)
+    if isinstance(msg, LookupReply):
+        return len(msg.candidates)
+    if isinstance(msg, (StatusChanged, ProbeReply)):
+        return 1
+    if isinstance(msg, ReserveReply) and msg.status is not None:
+        return 1
+    return 0
 
 
 @dataclass(frozen=True)
@@ -116,6 +168,10 @@ class Simulator:
 
     `add_node` brings a new node up partway through a run, and `leave`
     asks a node to leave gracefully and takes it down `grace` seconds later.
+
+    With a `service` model, nodes take time to handle events and queue the
+    ones that arrive meanwhile (see `ServiceModel`). Without one, handling
+    is instantaneous.
     """
 
     def __init__(
@@ -126,6 +182,7 @@ class Simulator:
         losses: Iterable[MessageLoss] = (),
         partitions: Iterable[Partition] = (),
         seed: int = 0,
+        service: ServiceModel | None = None,
     ):
         if latency < 0:
             raise ValueError("latency must be nonnegative")
@@ -146,6 +203,8 @@ class Simulator:
         self._unfinished: set[str] = set()  # submitted jobs not yet completed or failed
         self._running: dict[tuple[NodeId, str], tuple[Job, GroupIndex, float]] = {}
         self._down: set[NodeId] = set()
+        self.service = service
+        self._busy: dict[NodeId, float] = {}  # when each node finishes its current event
         for node_id in self.nodes:
             self._schedule(0.0, node_id, Boot())
 
@@ -243,6 +302,13 @@ class Simulator:
             if until_jobs_done and not self._unfinished:
                 break
             time, _, node_id, event, timer_token = heapq.heappop(self._pq)
+            serviced = self.service is not None and not isinstance(
+                event, _Crash | _Restart | _Start | ExecutionFinished
+            )
+            if serviced and self._busy.get(node_id, 0.0) > time:
+                # The node is busy: wait in line, keeping arrival order.
+                self._schedule(self._busy[node_id], node_id, event, timer_token)
+                continue
             if isinstance(event, TimerFired):
                 key = (node_id, event.key)
                 if self._timers.get(key) != timer_token:
@@ -259,7 +325,15 @@ class Simulator:
                 if (node_id, event.reservation_id) not in self._running:
                     continue  # a run that a crash already ended
                 self._record_execution(node_id, event.reservation_id)
-            self._apply(node_id, self.nodes[node_id].handle(event, time))
+            actions = self.nodes[node_id].handle(event, time)
+            if serviced:
+                assert self.service is not None
+                cost = self.service.cost(event)
+                if cost > 0:
+                    # The node's output leaves when the work is done.
+                    self._busy[node_id] = self.now = time + cost
+                    self.result.busy_seconds[node_id] += cost
+            self._apply(node_id, actions)
         self.result.end_time = self.now
         return self.result
 
@@ -278,6 +352,7 @@ class Simulator:
         if node_id in self._down:
             return
         self._down.add(node_id)
+        self._busy.pop(node_id, None)
         for key in [key for key in self._timers if key[0] == node_id]:
             del self._timers[key]
         for key in [key for key in self._running if key[0] == node_id]:

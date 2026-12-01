@@ -16,7 +16,7 @@ from torchsched.forwarding.ring import RingForwarding
 from torchsched.node import Node
 from torchsched.placement.first_fit import FirstFit
 from torchsched.placement.sia import SiaPlacement
-from torchsched.runtime.sim import Simulator
+from torchsched.runtime.sim import ServiceModel, Simulator
 from torchsched.types.metrics import JobCompleted, JobStarted, ReservationRejected
 from torchsched.types.models import GpuGroup, NodeSpec
 from torchsched.workloads import PROFILES, heterogeneous_workload, poisson_workload
@@ -53,6 +53,8 @@ SWEEP_PARAMETERS = {
     "arrival-rate": "arrival_rate",
     "jobs": "jobs",
     "latency": "latency",
+    "service-event": "service_event",
+    "service-status": "service_status",
 }
 PARAMETER_APPLICABILITY = {
     "interval": frozenset({"global-gossip", "gossip", "periodic"}),
@@ -65,6 +67,8 @@ PARAMETER_APPLICABILITY = {
     "arrival_rate": frozenset(DESIGNS),
     "jobs": frozenset(DESIGNS),
     "latency": frozenset(DESIGNS),
+    "service_event": frozenset(DESIGNS),
+    "service_status": frozenset(DESIGNS),
 }
 
 
@@ -89,6 +93,10 @@ class Setup:
     # When sweeping `nodes`, scale `jobs` and `arrival_rate` with the cluster
     # so that each node sees the same load.
     scale_load: bool = False
+    # Node service times in seconds (see `torchsched.runtime.sim.ServiceModel`).
+    # Both zero means handling is instantaneous.
+    service_event: float = 0.0
+    service_status: float = 0.0
     time_limit: float = 10_000.0
     workload: str = "legacy"
 
@@ -137,6 +145,10 @@ class Setup:
             raise ValueError("radius must be positive")
         if not math.isfinite(self.forward_hold) or self.forward_hold < 0:
             raise ValueError("forward_hold must be finite and nonnegative")
+        if self.service_event < 0 or self.service_status < 0:
+            raise ValueError("service times must be nonnegative")
+        if not math.isfinite(self.service_event + self.service_status):
+            raise ValueError("service times must be finite")
         if not 0 <= self.forward_jitter <= 1:
             raise ValueError("forward_jitter must be between 0 and 1")
         if self.sample_size < 1:
@@ -260,7 +272,15 @@ def simulate(case: Case, seed: int) -> dict:
     Run one seeded workload once and return flat metrics plus traffic by type.
     """
     case.setup.validate()
-    sim = Simulator(build_nodes(case, seed), latency=case.setup.latency, seed=seed)
+    setup = case.setup
+    service = (
+        ServiceModel(setup.service_event, setup.service_status)
+        if setup.service_event or setup.service_status
+        else None
+    )
+    sim = Simulator(
+        build_nodes(case, seed), latency=setup.latency, seed=seed, service=service
+    )
     generator = (
         heterogeneous_workload if case.setup.workload == "heterogeneous" else poisson_workload
     )
@@ -308,6 +328,11 @@ def simulate(case: Case, seed: int) -> dict:
         spec.gpu_count for spec in cluster(case.setup.l40_nodes, case.setup.a100_nodes)
     )
     utilization = busy_gpu_seconds / (gpu_capacity * makespan)
+    # Share of the run each node spent handling events, as the busiest node
+    # and on average; zero unless a service model is set.
+    busy = result.busy_seconds
+    max_node_busy = max(busy.values(), default=0.0) / result.end_time
+    mean_node_busy = sum(busy.values()) / (len(sim.nodes) * result.end_time)
     row = {
         "design": case.design,
         "placement": case.placement,
@@ -327,6 +352,8 @@ def simulate(case: Case, seed: int) -> dict:
         "rejected": rejected,
         "messages": sum(result.messages.values()),
         "traffic_bytes": sum(result.message_bytes.values()),
+        "max_node_busy": max_node_busy,
+        "mean_node_busy": mean_node_busy,
         "message_counts": dict(result.messages),
         "message_bytes": dict(result.message_bytes),
     }
@@ -481,6 +508,8 @@ def summarize(rows: Sequence[dict]) -> list[dict]:
         "rejected",
         "messages",
         "traffic_bytes",
+        "max_node_busy",
+        "mean_node_busy",
     )
     summaries = []
     for case_index in sorted(grouped):
@@ -507,6 +536,8 @@ def summarize(rows: Sequence[dict]) -> list[dict]:
                 "sample_size",
                 "forward_hold",
                 "forward_jitter",
+                "service_event",
+                "service_status",
                 "time_limit",
                 "workload",
             )

@@ -57,6 +57,7 @@ METRICS = (
     ("rejected", "Mean rejected reservations", 1.0, ""),
     ("messages", "Mean network messages", 1.0, ""),
     ("traffic_bytes", "Mean network traffic", 0.001, "KB"),
+    ("max_node_busy", "Busiest node's load", 100.0, "%"),
 )
 
 ROW_FIELDS = (
@@ -79,6 +80,8 @@ ROW_FIELDS = (
     "sample_size",
     "forward_hold",
     "forward_jitter",
+    "service_event",
+    "service_status",
     "time_limit",
     "workload",
     "completed",
@@ -92,6 +95,8 @@ ROW_FIELDS = (
     "rejected",
     "messages",
     "traffic_bytes",
+    "max_node_busy",
+    "mean_node_busy",
 )
 
 SUMMARY_FIELDS = (
@@ -113,6 +118,8 @@ SUMMARY_FIELDS = (
     "sample_size",
     "forward_hold",
     "forward_jitter",
+    "service_event",
+    "service_status",
     "time_limit",
     "workload",
     "seeds",
@@ -138,6 +145,10 @@ SUMMARY_FIELDS = (
     "messages_ci95",
     "mean_traffic_bytes",
     "traffic_bytes_ci95",
+    "mean_max_node_busy",
+    "max_node_busy_ci95",
+    "mean_mean_node_busy",
+    "mean_node_busy_ci95",
 )
 
 
@@ -211,6 +222,18 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="when sweeping nodes, scale jobs and arrival rate with the cluster",
     )
     parser.add_argument(
+        "--service-event",
+        type=float,
+        default=0.0,
+        help="seconds a node is busy handling any event (default: instantaneous)",
+    )
+    parser.add_argument(
+        "--service-status",
+        type=float,
+        default=0.0,
+        help="extra seconds per status record an event carries or scans",
+    )
+    parser.add_argument(
         "--forward-hold",
         type=float,
         default=0.0,
@@ -255,6 +278,8 @@ def arguments_to_setup(args: argparse.Namespace) -> Setup:
         forward_hold=args.forward_hold,
         forward_jitter=args.forward_jitter,
         scale_load=args.scale_load,
+        service_event=args.service_event,
+        service_status=args.service_status,
         time_limit=args.time_limit,
         workload=args.workload,
     )
@@ -417,6 +442,7 @@ def write_html_report(
         ("mean_rejected", "Rejected"),
         ("mean_messages", "Messages"),
         ("mean_traffic_bytes", "Traffic (KB)"),
+        ("mean_max_node_busy", "Busiest node (load)"),
     )
 
     def table(rows: list[dict], *, include_sweep: bool = False) -> str:
@@ -574,6 +600,8 @@ def main() -> None:
         "forward_hold": args.forward_hold,
         "forward_jitter": args.forward_jitter,
         "scale_load": args.scale_load,
+        "service_event": args.service_event,
+        "service_status": args.service_status,
         "time_limit": args.time_limit,
         "sweeps": sweeps,
     }
