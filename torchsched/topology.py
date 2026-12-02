@@ -174,6 +174,35 @@ def cell_members(
     }
 
 
+def cell_contacts(
+    node_ids: Sequence[NodeId], *, cells: int, radius: int, contacts: int, seed: int
+) -> dict[NodeId, frozenset[NodeId]]:
+    """
+    Each node's contacts in the cells its own cell links to, for static
+    membership: up to `contacts` per linked cell. Each node ranks a linked
+    cell's members by `stable_hash(seed, node, member)`, so different nodes
+    of one cell reach different members and no member is everyone's contact.
+    A linked cell with no nodes yields none.
+    """
+    if contacts < 1:
+        raise ValueError("contacts must be positive")
+    groups: dict[int, list[NodeId]] = {}
+    for node_id in node_ids:
+        groups.setdefault(cell_of(node_id, cells=cells, seed=seed), []).append(node_id)
+    out: dict[NodeId, frozenset[NodeId]] = {}
+    for node_id in node_ids:
+        mine = cell_of(node_id, cells=cells, seed=seed)
+        chosen: set[NodeId] = set()
+        for other in cell_links(mine, cells=cells, radius=radius, seed=seed):
+            ranked = sorted(
+                groups.get(other, ()),
+                key=lambda member: (stable_hash(seed, "contact", node_id, member), member),
+            )
+            chosen.update(ranked[:contacts])
+        out[node_id] = frozenset(chosen)
+    return out
+
+
 @lru_cache(maxsize=None)
 def cell_links(cell: int, *, cells: int, radius: int, seed: int) -> frozenset[int]:
     """

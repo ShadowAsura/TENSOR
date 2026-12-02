@@ -154,6 +154,7 @@ def gossip(
     *,
     neighborhoods: Mapping[NodeId, frozenset[NodeId]] | None = None,
     members: Mapping[NodeId, frozenset[NodeId]] | None = None,
+    links: Mapping[NodeId, frozenset[NodeId]] | None = None,
     membership: MembershipFactory | None = None,
     addresses: Mapping[NodeId, str] | None = None,
     placement: PlacementPolicy,
@@ -181,6 +182,7 @@ def gossip(
         workers,
         neighborhoods=neighborhoods,
         members=members,
+        links=links,
         membership=membership,
         addresses=addresses,
         placement=placement,
@@ -199,6 +201,7 @@ def periodic(
     *,
     neighborhoods: Mapping[NodeId, frozenset[NodeId]] | None = None,
     members: Mapping[NodeId, frozenset[NodeId]] | None = None,
+    links: Mapping[NodeId, frozenset[NodeId]] | None = None,
     membership: MembershipFactory | None = None,
     addresses: Mapping[NodeId, str] | None = None,
     placement: PlacementPolicy,
@@ -217,6 +220,7 @@ def periodic(
         workers,
         neighborhoods=neighborhoods,
         members=members,
+        links=links,
         membership=membership,
         addresses=addresses,
         placement=placement,
@@ -235,6 +239,7 @@ def sampling(
     *,
     neighborhoods: Mapping[NodeId, frozenset[NodeId]] | None = None,
     members: Mapping[NodeId, frozenset[NodeId]] | None = None,
+    links: Mapping[NodeId, frozenset[NodeId]] | None = None,
     membership: MembershipFactory | None = None,
     addresses: Mapping[NodeId, str] | None = None,
     placement: PlacementPolicy,
@@ -253,6 +258,7 @@ def sampling(
         workers,
         neighborhoods=neighborhoods,
         members=members,
+        links=links,
         membership=membership,
         addresses=addresses,
         placement=placement,
@@ -270,6 +276,7 @@ def beehive(
     workers: Sequence[NodeSpec], *,
     neighborhoods: Mapping[NodeId, frozenset[NodeId]] | None = None,
     members: Mapping[NodeId, frozenset[NodeId]] | None = None,
+    links: Mapping[NodeId, frozenset[NodeId]] | None = None,
     membership: MembershipFactory | None = None,
     addresses: Mapping[NodeId, str] | None = None,
     probe_count: int = 2,
@@ -282,7 +289,7 @@ def beehive(
 ) -> list[Node]:
     """Build a local-first Beehive cluster with reservation-based probing."""
     return _peer_to_peer(
-        workers, neighborhoods=neighborhoods, members=members, membership=membership,
+        workers, neighborhoods=neighborhoods, members=members, links=links, membership=membership,
         addresses=addresses,
         placement=FirstFit(), forwarding=None, retry_interval=retry_interval,
         seed=seed, lease_seconds=lease_seconds,
@@ -299,6 +306,7 @@ def _peer_to_peer(
     *,
     neighborhoods: Mapping[NodeId, frozenset[NodeId]] | None,
     members: Mapping[NodeId, frozenset[NodeId]] | None,
+    links: Mapping[NodeId, frozenset[NodeId]] | None,
     membership: MembershipFactory | None,
     addresses: Mapping[NodeId, str] | None,
     placement: PlacementPolicy,
@@ -316,7 +324,7 @@ def _peer_to_peer(
     layout) or `membership` (a factory, for example `swim(...)`). With
     `neighborhoods`, `members` may map each node to the nodes it counts as
     live, itself included (for example its cell). By default that is every
-    worker.
+    worker. `links` maps each node to its contacts in other neighborhoods.
     """
     if (neighborhoods is None) == (membership is None):
         raise ValueError("pass exactly one of neighborhoods and membership")
@@ -326,11 +334,13 @@ def _peer_to_peer(
             raise ValueError(f"no neighborhood for {sorted(missing)}")
         layout = neighborhoods
         everyone = frozenset(spec.node_id for spec in workers)
-        scopes = members or {}
+        scopes, contacts = members or {}, links or {}
 
         def membership(ctx: NodeContext) -> MembershipRole:
             return StaticMembership(
-                layout[ctx.node_id], members=scopes.get(ctx.node_id, everyone)
+                layout[ctx.node_id],
+                members=scopes.get(ctx.node_id, everyone),
+                links=contacts.get(ctx.node_id, ()),
             )
 
         # Static membership knows no failures, so job heartbeats detect them.
@@ -485,6 +495,7 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
         "topology": "ring" | "stable-ring" | "full" | "cells",  # optional, see below
         "radius": 1,                   # optional, rings only
         "cells": 4,                    # required for "cells": how many cells
+        "contacts": 2,                 # optional, cells: links per linked cell
         "forwarding": "ring" | null,   # optional, default "ring"
         "forward_hold": 0.0,           # optional: seconds to hold a job that
         "forward_jitter": 0.0,         #   fits nowhere; jitter is a 0-1 fraction
@@ -517,7 +528,10 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
     no one outside its cell, so no node holds the whole member list. With
     swim, each cell runs SWIM on its own: introducers default to the first
     three workers of each cell, and listed ones apply to their own cell.
-    With static membership, each cell is a fixed group. Jobs cannot yet
+    With static membership, each cell is a fixed group. Cells link to each
+    other in a small world (`radius` cells either side, plus one shortcut),
+    and a node keeps `contacts` links into each linked cell. Only static
+    membership has links so far, and nothing uses them yet: jobs cannot
     leave their cell.
 
     `joiners` are nodes that are not part of the initial cluster: they
@@ -568,15 +582,17 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
         )
     if design in ("gossip", "periodic", "sampling", "beehive"):
         options = config.get(design, {})
-        neighborhoods, members, membership, forwarding = _peer_layout(workers, options, seed)
+        neighborhoods, members, links, membership, forwarding = _peer_layout(
+            workers, options, seed
+        )
         if joiners and include_joiners and membership is None:
             raise ValueError("joiners need dynamic membership")
         if include_joiners:
             workers = [*workers, *joiners]
         if design == "beehive":
             return beehive(
-                workers, neighborhoods=neighborhoods, members=members, membership=membership,
-                addresses=addresses, seed=seed, lease_seconds=lease_seconds,
+                workers, neighborhoods=neighborhoods, members=members, links=links,
+                membership=membership, addresses=addresses, seed=seed, lease_seconds=lease_seconds,
                 probe_count=int(options.get("probe_count", 2)),
                 probe_timeout=float(options.get("probe_timeout", 1.0)),
                 route_wait=float(options.get("route_wait", 0.005)),
@@ -586,6 +602,7 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
         shared = dict(
             neighborhoods=neighborhoods,
             members=members,
+            links=links,
             membership=membership,
             addresses=addresses,
             placement=placement,
@@ -664,13 +681,15 @@ def _peer_layout(
 ) -> tuple[
     dict[NodeId, frozenset[NodeId]] | None,
     dict[NodeId, frozenset[NodeId]] | None,
+    dict[NodeId, frozenset[NodeId]] | None,
     MembershipFactory | None,
     ForwardingPolicy | None,
 ]:
     """
-    Neighborhoods and each node's members (static) or a membership factory
-    (dynamic), and forwarding, from a peer-to-peer design's config section.
-    Static members are None unless the layout scopes them, as cells do.
+    Neighborhoods, each node's members and each node's links (static) or a
+    membership factory (dynamic), and forwarding, from a peer-to-peer
+    design's config section. Static members and links are None unless the
+    layout has them, as cells do.
     """
     ids = [spec.node_id for spec in workers]
     kind, membership_options = _membership_section(options.get("membership", "static"))
@@ -684,7 +703,7 @@ def _peer_layout(
 
     if kind == "static":
         layout = options.get("topology", "ring")
-        scopes = None
+        scopes = contacts = None
         if layout == "ring":
             neighborhoods = topology.ring_with_shortcuts(ids, radius=radius, seed=seed)
         elif layout == "full":
@@ -692,6 +711,10 @@ def _peer_layout(
         elif layout == "cells":
             scopes = topology.cell_members(ids, cells=_cell_count(options), seed=seed)
             neighborhoods = {node: cell - {node} for node, cell in scopes.items()}
+            contacts = topology.cell_contacts(
+                ids, cells=_cell_count(options), radius=radius,
+                contacts=int(options.get("contacts", 2)), seed=seed,
+            )
         else:
             raise ValueError(f"unknown topology {layout!r} for static membership")
         # In cells each node knows only its cell, so its ring is over that.
@@ -699,7 +722,7 @@ def _peer_layout(
         if ring:
             order = None if scopes else ids
             forwarding = RingForwarding(order, seed=seed, hold=hold, jitter=jitter)
-        return neighborhoods, scopes, None, forwarding
+        return neighborhoods, scopes, contacts, None, forwarding
 
     layout = options.get("topology", "stable-ring")
     policy: TopologyPolicy
@@ -726,7 +749,7 @@ def _peer_layout(
         **swim_options,
     )
     forwarding = RingForwarding(seed=seed, hold=hold, jitter=jitter) if ring else None
-    return None, None, factory, forwarding
+    return None, None, None, factory, forwarding
 
 
 def _cell_count(options: Mapping[str, Any]) -> int:

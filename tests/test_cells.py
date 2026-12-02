@@ -6,7 +6,7 @@ from collections import Counter
 
 import pytest
 
-from torchsched.topology import cell_links, cell_of
+from torchsched.topology import cell_contacts, cell_links, cell_of
 
 
 def graph(cells, radius=1, seed=0):
@@ -68,3 +68,36 @@ def test_invalid_arguments():
         cell_links(0, cells=4, radius=0, seed=0)
     with pytest.raises(ValueError):
         cell_links(4, cells=4, radius=1, seed=0)
+
+
+IDS = [f"n{i}" for i in range(60)]
+
+
+def contacts(contacts=2, cells=8, radius=1, seed=0):
+    return cell_contacts(IDS, cells=cells, radius=radius, contacts=contacts, seed=seed)
+
+
+def test_contacts_lie_only_in_linked_cells_and_never_in_the_own_cell():
+    out = contacts()
+    for node, links in out.items():
+        mine = cell_of(node, cells=8, seed=0)
+        linked = cell_links(mine, cells=8, radius=1, seed=0)
+        assert {cell_of(n, cells=8, seed=0) for n in links} == linked
+        assert node not in links
+        for other in linked:
+            count = sum(cell_of(n, cells=8, seed=0) == other for n in links)
+            assert 1 <= count <= 2
+
+
+def test_contacts_are_deterministic_and_spread_over_a_cell():
+    assert contacts() == contacts()
+    assert contacts() != contacts(seed=1)
+    chosen = {n for links in contacts().values() for n in links}
+    assert len(chosen) > len(IDS) // 2  # not everyone picks the same few nodes
+
+
+def test_contacts_skip_empty_cells_and_check_arguments():
+    few = cell_contacts(["a", "b"], cells=16, radius=1, contacts=2, seed=0)
+    assert set().union(*few.values()) <= {"a", "b"}
+    with pytest.raises(ValueError, match="contacts must be positive"):
+        contacts(contacts=0)

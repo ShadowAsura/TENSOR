@@ -2,6 +2,8 @@
 SWIM scoped to cells: each node tracks only its own cell.
 """
 
+from collections import Counter
+
 import pytest
 
 from torchsched import clusters
@@ -9,7 +11,7 @@ from torchsched.membership.swim import SwimMembership
 from torchsched.node import NodeContext
 from torchsched.runtime.sim import Simulator
 from torchsched.scenarios import Crash, Scenario
-from torchsched.topology import FullMesh, StableRing, cell_of
+from torchsched.topology import FullMesh, StableRing, cell_links, cell_of
 from torchsched.types.events import Received
 from torchsched.types.messages import Ping
 from torchsched.types.metrics import JobCompleted, JobStarted
@@ -115,8 +117,10 @@ def test_static_cells_are_fixed_groups_that_know_only_their_cell():
     for node in nodes:
         assert node.membership.live() == members_of(node.node_id)
         assert node.membership.neighbors() == members_of(node.node_id) - {node.node_id}
-        assert node.membership.links() == frozenset()
         assert set(node.membership.view()) == members_of(node.node_id)
+        # contacts are not members: they are not live and not in the view
+        assert not node.membership.links() & members_of(node.node_id)
+        assert not node.membership.links() & set(node.membership.view())
         # static membership learns no failures, so job heartbeats do
         assert node.scheduler.heartbeat_timeout is not None
 
@@ -152,3 +156,27 @@ def test_jobs_run_within_their_cell(config):
     # no job left the cell it was submitted to
     submitted = {f"j{index}": node_id for index, node_id in enumerate(IDS)}
     assert all(cell(m.worker) == cell(submitted[m.job_id]) for m in started)
+
+
+def test_static_cells_link_to_the_cells_the_graph_names():
+    linked = {c: cell_links(c, cells=CELLS, radius=1, seed=SEED) for c in range(CELLS)}
+    for node in clusters.from_config(STATIC):
+        mine = cell(node.node_id)
+        reached = {cell(n) for n in node.membership.links()}
+        assert reached == {c for c in linked[mine] if any(cell(n) == c for n in IDS)}
+        for other in reached:
+            assert 1 <= sum(cell(n) == other for n in node.membership.links()) <= 2
+
+
+def test_contacts_option_sets_links_per_cell_and_is_checked():
+    config = {**STATIC, "gossip": {**STATIC["gossip"], "contacts": 1}}
+    for node in clusters.from_config(config):
+        per_cell = Counter(cell(n) for n in node.membership.links())
+        assert all(count == 1 for count in per_cell.values())
+    bad = {**STATIC, "gossip": {**STATIC["gossip"], "contacts": 0}}
+    with pytest.raises(ValueError, match="contacts must be positive"):
+        clusters.from_config(bad)
+
+
+def test_swim_cells_have_no_links_yet():
+    assert all(not n.membership.links() for n in clusters.from_config(CONFIG))
