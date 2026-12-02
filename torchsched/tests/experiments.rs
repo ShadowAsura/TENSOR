@@ -1,6 +1,7 @@
 //! Experiment runner: case expansion, setup validation, rows and metrics.
 
 use torch::experiments::runner::*;
+use torch::runtime::sim::Simulator;
 
 fn tiny() -> Setup {
     Setup { jobs: 8, l40_nodes: 1, a100_nodes: 1, ..Setup::default() }
@@ -325,4 +326,91 @@ fn static_ring_is_hashed_not_grouped_by_gpu_type() {
             assert!(node.membership.neighbors().contains(&next), "{} lacks {next}", node.node_id());
         }
     }
+}
+
+/// 48 nodes in cells of about 12, each cell a ring inside.
+fn ringed_cells() -> Setup {
+    Setup { jobs: 24, l40_nodes: 24, a100_nodes: 24, cell_size: 12, cell_topology: "ring".into(), ..Setup::default() }
+}
+
+#[test]
+fn a_ring_inside_cells_narrows_neighborhoods_but_not_membership() {
+    let setup = ringed_cells();
+    for membership in ["static", "dynamic"] {
+        let built = build_nodes(&one(&setup, "cells-gossip", membership), 3).unwrap();
+        let mut sim = Simulator::new(built.nodes, setup.latency, 3, None);
+        sim.run(Some(3.0), false);
+        let cell = |id| torch::topology::cell_of(id, setup.cells(), 3).unwrap();
+        for node in sim.nodes.values() {
+            let me = node.node_id();
+            let mates: Vec<_> = sim.nodes.keys().copied().filter(|&n| cell(n) == cell(me)).collect();
+            let near = node.membership.neighbors();
+            let order = torch::topology::ring_order(mates.iter().copied(), 3);
+            let at = order.iter().position(|&n| n == me).unwrap();
+            assert!(near.contains(&order[(at + 1) % order.len()]), "{membership} {me}");
+            assert!(near.iter().all(|&n| cell(n) == cell(me) && n != me), "{membership} {me}");
+            assert!(mates.iter().all(|n| node.membership.live().contains(n)), "{membership} {me}");
+        }
+        let degrees: usize = sim.nodes.values().map(|n| n.membership.neighbors().len()).sum();
+        let full: usize = sim.nodes.values().map(|n| n.membership.live().len() - 1).sum();
+        assert!(degrees < full / 2, "{membership}: {degrees} of {full}");
+    }
+}
+
+#[test]
+fn cell_designs_complete_every_job_with_a_ring_inside() {
+    for design in CELL_DESIGNS {
+        for membership in ["static", "dynamic"] {
+            let row = simulate(&one(&ringed_cells(), design, membership), 1, None).unwrap();
+            assert_eq!(row.completed, 24, "{design} {membership}");
+            assert_eq!((row.cell_topology.as_deref(), row.inner_radius), (Some("ring"), Some(1)));
+        }
+    }
+}
+
+#[test]
+fn a_single_ringed_cell_still_reaches_its_only_fitting_node() {
+    // One cell, so there is nowhere to cross to, and one A100 that most
+    // nodes do not neighbor.
+    let setup = Setup {
+        jobs: 12,
+        l40_nodes: 11,
+        a100_nodes: 1,
+        cell_size: 100,
+        cell_topology: "ring".into(),
+        ..Setup::default()
+    };
+    assert_eq!(setup.cells(), 1);
+    for design in CELL_DESIGNS {
+        for seed in 0..3 {
+            assert_eq!(simulate(&one(&setup, design, "static"), seed, None).unwrap().completed, 12, "{design} {seed}");
+        }
+    }
+}
+
+#[test]
+fn a_ring_inside_changes_the_default_hops_and_can_be_swept() {
+    let full = Setup { cell_topology: "full".into(), ..ringed_cells() };
+    for (design, flat, ringed) in
+        [("cells-gossip", 0, 1), ("cells-periodic", 0, 1), ("cells-sampling", 2, 2), ("cells-beehive", 2, 2)]
+    {
+        assert_eq!((full.hops_in_cell(design), ringed_cells().hops_in_cell(design)), (flat, ringed), "{design}");
+    }
+    assert_eq!(Setup { cell_hops: Some(0), ..ringed_cells() }.hops_in_cell("cells-gossip"), 0);
+    let row = simulate(&one(&full, "cells-gossip", "static"), 0, None).unwrap();
+    assert_eq!((row.cell_topology.as_deref(), row.inner_radius), (Some("full"), None));
+    let flat = simulate(&one(&full, "gossip", "static"), 0, None).unwrap();
+    assert_eq!((flat.cell_topology, flat.inner_radius), (None, None));
+    let swept = expand_cases(
+        &ringed_cells(),
+        &["gossip", "cells-gossip"],
+        &["backfill"],
+        &sweeps(&[("inner_radius", &[2.0])]),
+        &["static"],
+    )
+    .unwrap();
+    assert_eq!(swept.len(), 3);
+    assert_eq!(swept[2].setup.inner_radius, 2);
+    assert!(Setup { cell_topology: "star".into(), ..full.clone() }.validate().is_err());
+    assert!(Setup { inner_radius: 0, ..full }.validate().is_err());
 }

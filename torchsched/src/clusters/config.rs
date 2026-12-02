@@ -15,11 +15,13 @@
 //!   "gossip": {"interval": 0.5, "max_staleness": 3.0, "retry_interval": 0.25,
 //!              "topology": "ring" | "stable-ring" | "full" | "cells",
 //!              "radius": 1, "cells": 4, "contacts": 5, "cell_hops": 2,
+//!              "cell_topology": "full" | "ring", "inner_radius": 1,
 //!              "forwarding": "ring" | null, "forward_hold": 0.0, "forward_jitter": 0.0,
 //!              "membership": "static" | "swim" | {"kind": "swim", ...swim options}},
 //!   "periodic": {same keys as gossip},
 //!   "beehive": {"probe_count": 2, "probe_timeout": 1.0, "route_wait": 0.005,
-//!               "max_hops": 20, "retry_interval": 0.25, "topology", "radius", "membership"},
+//!               "max_hops": 20, "retry_interval": 0.25, "topology", "radius", "membership",
+//!               plus the cells keys above},
 //!   "sampling": {"sample_size": 2, "retry_interval": 0.25, "probe_timeout": 1.0,
 //!                "topology", "radius", "forwarding"}
 //! }
@@ -33,7 +35,7 @@ use std::rc::Rc;
 use serde_json::{Map, Value};
 
 use crate::clusters::{
-    self, Addresses, BeehiveOptions, CentralizedMembership, CentralizedOptions, DisseminationSpec, ForwardingSpec,
+    self, Addresses, BeehiveOptions, CellTopology, CentralizedMembership, CentralizedOptions, DisseminationSpec, ForwardingSpec,
     Layout, PeerOptions, PlacementKind, SwimSetup, TopologyKind,
 };
 use crate::interfaces::NodeSet;
@@ -325,11 +327,17 @@ fn cell_count(options: &Map<String, Value>) -> Result<usize> {
     Ok(cells as usize)
 }
 
+/// The topology inside each cell: the options `cell_topology` ("full", the
+/// default, or "ring") and `inner_radius`.
+fn cell_topology(options: &Map<String, Value>) -> Result<CellTopology> {
+    CellTopology::parse(text(options, "cell_topology", "full")?, uint(options, "inner_radius", 1)? as usize)
+}
+
 /// How many nodes of its cell a design tries a job on before it leaves:
 /// the option `cell_hops` (null: the whole cell), or the design's default.
 fn cell_hops(options: &Map<String, Value>, design: &str) -> Result<Option<usize>> {
     match options.get("cell_hops") {
-        None => Ok(Some(clusters::default_cell_hops(design))),
+        None => Ok(Some(cell_topology(options)?.default_hops(design))),
         Some(Value::Null) => Ok(None),
         Some(v) => match v.as_u64() {
             Some(n) => Ok(Some(n as usize)),
@@ -370,14 +378,7 @@ fn peer_layout(
             "cells" => {
                 let cells = cell_count(options)?;
                 let scopes = topology::cell_members(&ids, cells, seed)?;
-                let neighborhoods = scopes
-                    .iter()
-                    .map(|(n, cell)| {
-                        let mut c = cell.clone();
-                        c.shift_remove(n);
-                        (*n, c)
-                    })
-                    .collect();
+                let neighborhoods = cell_topology(options)?.neighborhoods(&scopes, seed)?;
                 members = Some(scopes);
                 links = Some(topology::cell_contacts(&ids, cells, radius, contact_count(options)?, seed)?);
                 neighborhoods
@@ -407,7 +408,7 @@ fn peer_layout(
         "full" => TopologyKind::FullMesh,
         "cells" => {
             cells = Some(cell_count(options)?);
-            TopologyKind::FullMesh // within a cell, everyone is a neighbor
+            cell_topology(options)?.policy(seed)
         }
         other => return Err(format!("unknown topology {other:?} for swim membership")),
     };
@@ -727,6 +728,29 @@ mod tests {
             );
             let e = load_node(&short, node.node_id().name()).err().unwrap();
             assert!(e.contains(gone.name()), "{e}");
+        }
+    }
+
+    #[test]
+    fn cells_can_be_rings_inside() {
+        for membership in ["static", "swim"] {
+            let mut config = cells_config(membership);
+            let full: usize = from_config(&config, false).unwrap().iter().map(|n| needed_addresses(n).len()).sum();
+            config["gossip"]["cell_topology"] = json!("ring");
+            let nodes = from_config(&config, false).unwrap();
+            assert_eq!(nodes.len(), 18);
+            if membership == "static" {
+                let narrow = nodes.iter().filter(|n| n.membership.neighbors().len() + 1 < n.membership.live().len());
+                assert!(narrow.count() > 0);
+                // membership is still the whole cell, so addresses do not shrink below it
+                assert!(nodes.iter().map(|n| needed_addresses(n).len()).sum::<usize>() <= full);
+            }
+            let mut bad = config.clone();
+            bad["gossip"]["cell_topology"] = json!("star");
+            assert!(from_config(&bad, false).err().unwrap().contains("unknown cell topology"));
+            bad["gossip"]["cell_topology"] = json!("ring");
+            bad["gossip"]["inner_radius"] = json!(0);
+            assert!(from_config(&bad, false).err().unwrap().contains("inner_radius"));
         }
     }
 

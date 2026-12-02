@@ -100,7 +100,7 @@ The default is 0 (the legacy behavior); use 0.1 for scaling experiments.
 `cells-gossip`, `cells-periodic`, `cells-sampling` and `cells-beehive` run
 the same design inside cells (`"topology": "cells"`, see `torchsched/src/clusters/`): the
 cluster is split into `round(nodes / cell-size)` cells by hashing node ids,
-each cell is a full mesh with its own SWIM (when dynamic), and cells link
+each cell has its own SWIM (when dynamic), and cells link
 in a ring with shortcuts through `--contacts` fixed contacts per linked
 cell. A job that fits nowhere in its cell moves on to another cell. They
 are opt-in: the default `--designs` leaves them out.
@@ -112,9 +112,16 @@ python -m experiments.sweep --out results/cells \
     --forward-hold 0.1 --scale-load --sweep nodes=24,96,384
 ```
 
+Inside a cell everyone is a neighbor (`--cell-topology full`, the default),
+or the cell is a ring with shortcuts (`--cell-topology ring`, with
+`--inner-radius`, default 1). One run uses one cell topology, so compare
+them with two runs on the same seeds. With a ring, gossip and periodic
+default to one hop inside the cell instead of none (see the main README).
+
 `--cell-size` (default 8) and `--contacts` (default 5) set the baseline;
 `--sweep cell-size=...`, `--sweep contacts=...` and `--sweep radius=...`
-vary them for the cell designs only. Because the cell count follows the
+vary them for the cell designs only (as does `--sweep inner-radius=...`, with
+a ring inside). Because the cell count follows the
 node count, a `nodes` sweep keeps cells the same size as the cluster grows.
 
 Every row reports the records each node holds about others when the run

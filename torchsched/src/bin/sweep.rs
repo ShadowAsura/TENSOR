@@ -24,7 +24,8 @@ const USAGE: &str = "usage: torch-sweep --out DIR [options]
   --out DIR             output directory (required)
   setup: --jobs --workload --arrival-rate --l40-nodes --a100-nodes --latency --interval
          --max-staleness --retry-interval --radius --sample-size --cell-size --contacts
-         --cell-hops --forward-hold --forward-jitter --service-event --service-status --time-limit";
+         --cell-hops --cell-topology full|ring --inner-radius
+         --forward-hold --forward-jitter --service-event --service-status --time-limit";
 
 fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("torch-sweep: error: {msg}\n\n{USAGE}");
@@ -86,6 +87,8 @@ fn main() {
             "--cell-size" => setup.cell_size = parse(&flag, v),
             "--contacts" => setup.contacts = parse(&flag, v),
             "--cell-hops" => setup.cell_hops = Some(parse(&flag, v)),
+            "--cell-topology" => setup.cell_topology = value.clone(),
+            "--inner-radius" => setup.inner_radius = parse(&flag, v),
             "--forward-hold" => setup.forward_hold = parse(&flag, v),
             "--forward-jitter" => setup.forward_jitter = parse(&flag, v),
             "--service-event" => setup.service_event = parse(&flag, v),
@@ -118,6 +121,9 @@ fn main() {
         if !ALL_DESIGNS.contains(&d.as_str()) {
             fail(format!("unknown design {d:?}"));
         }
+    }
+    if setup.cell_topology != "ring" && sweeps.iter().any(|(p, _)| p == "inner_radius") {
+        fail("sweeping inner-radius needs --cell-topology ring");
     }
     for (parameter, _) in &sweeps {
         if !designs.iter().any(|d| parameter_applies(parameter, d)) {

@@ -30,7 +30,9 @@ use crate::node::{Node, NodeInfo};
 use crate::placement::first_fit::FirstFit;
 use crate::placement::sia::SiaPlacement;
 use crate::scheduler::{Scheduler, SchedulerConfig};
-use crate::topology::{cell_groups, cell_links, cell_of, node_contacts, FullMesh, StableRing};
+use crate::topology::{
+    cell_groups, cell_links, cell_of, node_contacts, ring_order, ring_with_shortcuts, FullMesh, StableRing,
+};
 use crate::types::NodeSpec;
 use crate::util::{ord_set, FxSet, OrdMap};
 use crate::worker::{Worker, WorkerConfig};
@@ -52,6 +54,71 @@ pub fn default_cell_hops(base: &str) -> usize {
 }
 
 // ---- policy specs -------------------------------------------------------
+
+/// Which nodes of its own cell a node is a neighbor of. Membership still
+/// covers the whole cell either way; only the neighborhood differs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CellTopology {
+    /// Every other node of the cell.
+    #[default]
+    Full,
+    /// A ring of `radius` nodes either side plus shortcuts, as in a flat
+    /// ring, over the cell's members in hashed order.
+    Ring { radius: usize },
+}
+
+impl CellTopology {
+    /// `"full"` or `"ring"`; `radius` only matters for a ring.
+    pub fn parse(name: &str, radius: usize) -> Result<CellTopology, String> {
+        match name {
+            "full" => Ok(CellTopology::Full),
+            "ring" if radius < 1 => Err("inner_radius must be positive".into()),
+            "ring" => Ok(CellTopology::Ring { radius }),
+            other => Err(format!("unknown cell topology {other:?}")),
+        }
+    }
+
+    /// Fixed neighborhoods for static membership. `cells` maps each node to
+    /// its whole cell, itself included (see [`crate::topology::cell_members`]).
+    pub fn neighborhoods(
+        self,
+        cells: &OrdMap<NodeId, NodeSet>,
+        seed: u64,
+    ) -> Result<OrdMap<NodeId, NodeSet>, String> {
+        let mut out: OrdMap<NodeId, NodeSet> = crate::util::ord_map();
+        for (&node, cell) in cells {
+            match self {
+                CellTopology::Full => {
+                    out.insert(node, cell.iter().copied().filter(|&n| n != node).collect());
+                }
+                CellTopology::Ring { radius } if !out.contains_key(&node) => {
+                    let order = ring_order(cell.iter().copied(), seed);
+                    out.extend(ring_with_shortcuts(&order, radius, seed)?);
+                }
+                CellTopology::Ring { .. } => {} // laid out with its cell-mate
+            }
+        }
+        Ok(out)
+    }
+
+    /// The neighbor policy SWIM applies to a cell's live members.
+    pub fn policy(self, seed: u64) -> TopologyKind {
+        match self {
+            CellTopology::Full => TopologyKind::FullMesh,
+            CellTopology::Ring { radius } => TopologyKind::StableRing { radius, seed },
+        }
+    }
+
+    /// Default hops inside a cell for a base design. In a ring no node sees
+    /// its whole cell, so every design takes at least one hop: a job then
+    /// moves round the ring on successive laps even with no cell to cross to.
+    pub fn default_hops(self, base: &str) -> usize {
+        match self {
+            CellTopology::Full => default_cell_hops(base),
+            CellTopology::Ring { .. } => default_cell_hops(base).max(1),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlacementKind {

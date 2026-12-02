@@ -129,6 +129,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--contacts", type=int, help="links per neighboring cell (cells-* designs)")
     add("--cell-hops", type=int, help="nodes of its cell a job is passed to before it "
         "leaves for another cell (cells-* designs)")
+    add("--cell-topology", choices=("full", "ring"),
+        help="neighbors inside a cell (cells-* designs; default full)")
+    add("--inner-radius", type=int, help="ring radius inside a cell, with --cell-topology ring")
     add("--scale-load", action="store_true",
         help="when sweeping nodes, scale jobs and arrival rate with the cluster")
     add("--service-event", type=float,
@@ -161,7 +164,8 @@ def binary_arguments(args: argparse.Namespace) -> list[str]:
     for name in (
         "jobs", "workload", "arrival_rate", "l40_nodes", "a100_nodes", "latency",
         "interval", "max_staleness", "retry_interval", "radius", "sample_size",
-        "cell_size", "contacts", "cell_hops", "service_event", "service_status",
+        "cell_size", "contacts", "cell_hops", "cell_topology", "inner_radius",
+        "service_event", "service_status",
         "forward_hold", "forward_jitter", "time_limit", "processes", "scenario",
     ):
         value = getattr(args, name)
@@ -197,7 +201,8 @@ def build_config(args: argparse.Namespace, rows: list[dict]) -> dict:
             for key in (
                 "jobs", "workload", "arrival_rate", "l40_nodes", "a100_nodes", "latency",
                 "interval", "max_staleness", "retry_interval", "radius", "sample_size",
-                "cell_size", "contacts", "cell_hops", "forward_hold", "forward_jitter",
+                "cell_size", "contacts", "cell_hops", "cell_topology", "inner_radius",
+                "forward_hold", "forward_jitter",
             )
         },
         "scale_load": args.scale_load,

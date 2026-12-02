@@ -8,8 +8,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::clusters::{
-    self, BeehiveOptions, CentralizedMembership, CentralizedOptions, ForwardingSpec, Layout, NodeBuilder,
-    PeerOptions, PlacementKind, SwimSetup, TopologyKind,
+    self, BeehiveOptions, CellTopology, CentralizedMembership, CentralizedOptions, ForwardingSpec, Layout,
+    NodeBuilder, PeerOptions, PlacementKind, SwimSetup, TopologyKind,
 };
 use crate::forwarding::cells::DEFAULT_CELL_HOPS;
 use crate::types::ids::{JobId, NodeId};
@@ -73,12 +73,13 @@ pub fn sweep_parameter(name: &str) -> Option<&'static str> {
         "cell-size" => "cell_size",
         "contacts" => "contacts",
         "cell-hops" => "cell_hops",
+        "inner-radius" => "inner_radius",
         _ => return None,
     })
 }
 
 pub fn is_integer_parameter(parameter: &str) -> bool {
-    matches!(parameter, "radius" | "sample_size" | "nodes" | "jobs" | "cell_size" | "contacts" | "cell_hops")
+    matches!(parameter, "radius" | "sample_size" | "nodes" | "jobs" | "cell_size" | "contacts" | "cell_hops" | "inner_radius")
 }
 
 fn is_cell_design(d: &str) -> bool {
@@ -106,7 +107,7 @@ pub fn parameter_applies(parameter: &str, design: &str) -> bool {
         "nodes" | "arrival_rate" | "jobs" | "latency" | "service_event" | "service_status" => {
             ALL_DESIGNS.contains(&design)
         }
-        "cell_size" | "contacts" | "cell_hops" => is_cell_design(design),
+        "cell_size" | "contacts" | "cell_hops" | "inner_radius" => is_cell_design(design),
         _ => false,
     }
 }
@@ -134,6 +135,10 @@ pub struct Setup {
     pub contacts: usize,
     /// Nodes of its cell a job visits before leaving. `None`: the design's default.
     pub cell_hops: Option<usize>,
+    /// Neighbors inside a cell: "full" or "ring".
+    pub cell_topology: String,
+    /// Ring radius inside a cell, when `cell_topology` is "ring".
+    pub inner_radius: usize,
     pub forward_hold: f64,
     pub forward_jitter: f64,
     /// When sweeping `nodes`, scale `jobs` and `arrival_rate` with the cluster.
@@ -160,6 +165,8 @@ impl Default for Setup {
             cell_size: 8,
             contacts: 5,
             cell_hops: None,
+            cell_topology: "full".into(),
+            inner_radius: 1,
             forward_hold: 0.0,
             forward_jitter: 0.0,
             scale_load: false,
@@ -239,13 +246,22 @@ impl Setup {
         if self.contacts < 1 {
             return Err("contacts must be at least 1".into());
         }
+        if self.inner_radius < 1 {
+            return Err("inner_radius must be at least 1".into());
+        }
+        CellTopology::parse(&self.cell_topology, self.inner_radius)?;
         Ok(())
     }
 
     /// Nodes of its cell a cell design passes a job to before it leaves.
     pub fn hops_in_cell(&self, design: &str) -> usize {
         self.cell_hops
-            .unwrap_or_else(|| clusters::default_cell_hops(design.strip_prefix("cells-").unwrap_or(design)))
+            .unwrap_or_else(|| self.inner_topology().default_hops(design.strip_prefix("cells-").unwrap_or(design)))
+    }
+
+    /// The topology inside each cell (the setup must be valid).
+    pub fn inner_topology(&self) -> CellTopology {
+        CellTopology::parse(&self.cell_topology, self.inner_radius).expect("validated cell topology")
     }
 
     /// How many cells the cell designs split the cluster into.
@@ -335,8 +351,8 @@ fn placement_kind(name: &str) -> PlacementKind {
 /// in the hashed order of [`topology::ring_order`]. SWIM uses a stable ring over the live members
 /// (or a full mesh), with ring forwarding in the same hashed order; every
 /// node starts knowing the cluster. The cell designs split the cluster into
-/// `setup.cells()` cells, each a full mesh of its own (with its own SWIM, if
-/// dynamic), linked through a few contacts per neighboring cell.
+/// `setup.cells()` cells, each a full mesh or a ring of its own
+/// (`setup.cell_topology`; with its own SWIM, if dynamic), linked through a few contacts per neighboring cell.
 pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
     let setup = &case.setup;
     let specs = cluster(setup.l40_nodes, setup.a100_nodes);
@@ -361,7 +377,7 @@ pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
     let (hold, jitter) = (setup.forward_hold, setup.forward_jitter);
     let cell_fwd = ForwardingSpec::Cells { cells, seed, hops, hold, jitter };
     let (layout, forwarding) = if celled && case.membership == "swim" {
-        let mut s = SwimSetup::new(TopologyKind::FullMesh, None, ids.clone());
+        let mut s = SwimSetup::new(setup.inner_topology().policy(seed), None, ids.clone());
         s.cells = Some(cells);
         s.cell_seed = seed;
         s.cell_radius = setup.radius;
@@ -369,14 +385,7 @@ pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
         (Layout::Dynamic(clusters::swim(s)?), cell_fwd)
     } else if celled && case.membership == "static" {
         let groups = topology::cell_members(&ids, cells, seed)?;
-        let neighborhoods = groups
-            .iter()
-            .map(|(n, cell)| {
-                let mut c = cell.clone();
-                c.shift_remove(n);
-                (*n, c)
-            })
-            .collect();
+        let neighborhoods = setup.inner_topology().neighborhoods(&groups, seed)?;
         let links = topology::cell_contacts(&ids, cells, setup.radius, setup.contacts, seed)?;
         (Layout::Static { neighborhoods, members: Some(groups), links: Some(links) }, cell_fwd)
     } else if case.membership == "swim" {
@@ -482,6 +491,10 @@ pub struct Row {
     pub contacts: usize,
     /// The hops this design actually used (None for non-cell designs).
     pub cell_hops: Option<usize>,
+    /// None for non-cell designs.
+    pub cell_topology: Option<String>,
+    /// None unless the design has a ring inside its cells.
+    pub inner_radius: Option<usize>,
     pub forward_hold: f64,
     pub forward_jitter: f64,
     pub scale_load: bool,
@@ -518,7 +531,7 @@ pub struct Row {
 }
 
 /// The columns of `rows.csv` (experiments/stats.py `ROW_FIELDS`).
-pub const ROW_FIELDS: [&str; 46] = [
+pub const ROW_FIELDS: [&str; 48] = [
     "case_index",
     "design",
     "placement",
@@ -536,6 +549,8 @@ pub const ROW_FIELDS: [&str; 46] = [
     "retry_interval",
     "radius",
     "sample_size",
+    "cell_topology",
+    "inner_radius",
     "forward_hold",
     "forward_jitter",
     "service_event",
@@ -728,6 +743,8 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         cell_size: setup.cell_size,
         contacts: setup.contacts,
         cell_hops: is_cell_design(&case.design).then(|| setup.hops_in_cell(&case.design)),
+        cell_topology: is_cell_design(&case.design).then(|| setup.cell_topology.clone()),
+        inner_radius: (is_cell_design(&case.design) && setup.cell_topology == "ring").then_some(setup.inner_radius),
         forward_hold: setup.forward_hold,
         forward_jitter: setup.forward_jitter,
         scale_load: setup.scale_load,
@@ -784,6 +801,7 @@ pub fn current_value(setup: &Setup, parameter: &str, design: &str) -> f64 {
         "service_status" => setup.service_status,
         "cell_size" => setup.cell_size as f64,
         "contacts" => setup.contacts as f64,
+        "inner_radius" => setup.inner_radius as f64,
         _ => f64::NAN,
     }
 }
@@ -820,6 +838,7 @@ pub fn vary(setup: &Setup, parameter: &str, value: f64) -> Setup {
         "cell_size" => s.cell_size = value as usize,
         "contacts" => s.contacts = value as usize,
         "cell_hops" => s.cell_hops = Some(value as usize),
+        "inner_radius" => s.inner_radius = value as usize,
         other => panic!("unknown sweep parameter {other:?}"),
     }
     s

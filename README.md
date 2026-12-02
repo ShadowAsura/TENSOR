@@ -107,10 +107,12 @@ removes that, so what a node holds stays the same size as the cluster grows.
 
 - **Cells.** A node's cell is a hash of its id modulo `cells`, which any node
   can compute for any other without a list. Cells come out uneven.
-- **Inside a cell** everyone is a neighbor, as on a full mesh. Each cell runs
-  its own SWIM (or, with static membership, is a fixed group), and gossip,
-  periodic, sampling and Beehive run within it exactly as they do on a whole
-  cluster. A node's member list is its cell.
+- **Inside a cell** everyone is a neighbor by default, as on a full mesh.
+  `"cell_topology": "ring"` makes the cell a ring with shortcuts instead
+  (`inner_radius` nodes either side, default 1, in hashed order). Either way
+  each cell runs its own SWIM (or, with static membership, is a fixed group),
+  a node's member list is its whole cell, and gossip, periodic, sampling and
+  Beehive run among its neighbors there as they do on a whole cluster.
 - **Between cells.** Cells are linked in a small world: a ring of `radius`
   cells either side, plus one hashed shortcut each. The graph is computed
   from the cell count alone. A node keeps up to `contacts` links (default 5)
@@ -122,6 +124,10 @@ removes that, so what a node holds stays the same size as the cluster grows.
   waiting jobs retry. The default is 0 for gossip and periodic, whose nodes
   already see their whole cell, so a second node would add nothing, and 2 for
   sampling and Beehive, which only sampled it. `null` walks the whole cell.
+  With a ring inside, no node sees its whole cell, so the default for gossip
+  and periodic is 1. Setting 0 there often schedules faster when there are
+  many cells, but in a single cell a job could then never move past the
+  neighbors of the node holding it.
 
 With SWIM, cells also handle churn:
 
@@ -148,7 +154,8 @@ With SWIM, cells also handle churn:
 }
 ```
 
-`radius` is the cell graph's ring. The SWIM options `directory_size`,
+`radius` is the cell graph's ring (`inner_radius` is the one inside a cell).
+The SWIM options `directory_size`,
 `redirect_size`, `link_probe_every`, `link_misses`, `contact_retry` and
 `contact_retry_max` tune the above; see `torchsched/src/clusters/config.rs`.
 [deploy/cluster-cells.json](deploy/cluster-cells.json) is a working example.
