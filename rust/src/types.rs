@@ -13,6 +13,27 @@ pub struct GpuGroup {
     pub vram_gb: f64, // per GPU
 }
 
+impl GpuGroup {
+    /// Validating constructor (Python `GpuGroup.__post_init__`).
+    pub fn new(gpu_type: GpuType, count: u32, vram_gb: f64) -> Result<GpuGroup, String> {
+        let g = GpuGroup { gpu_type, count, vram_gb };
+        g.validate()?;
+        Ok(g)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.gpu_type.name().is_empty() {
+            return Err("gpu_type must be nonempty".into());
+        }
+        if self.count < 1 {
+            return Err("count must be positive".into());
+        }
+        if !(self.vram_gb > 0.0) {
+            return Err("vram_gb must be positive".into());
+        }
+        Ok(())
+    }
+}
+
 /// Static description of one node's hardware. Cheap to clone.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NodeSpec {
@@ -26,6 +47,18 @@ impl NodeSpec {
     }
     pub fn gpu_count(&self) -> u32 {
         self.gpus.iter().map(|g| g.count).sum()
+    }
+    /// Validating constructor (Python `NodeSpec.__post_init__`, plus group checks).
+    pub fn checked(node_id: NodeId, gpus: Vec<GpuGroup>) -> Result<NodeSpec, String> {
+        let s = NodeSpec::new(node_id, gpus);
+        s.validate()?;
+        Ok(s)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.node_id.name().is_empty() {
+            return Err("node_id must be nonempty".into());
+        }
+        self.gpus.iter().try_for_each(|g| g.validate())
     }
 }
 
@@ -41,6 +74,32 @@ pub struct Job {
 }
 
 impl Job {
+    /// Validating constructor (Python `Job.__post_init__`).
+    pub fn checked(
+        job_id: JobId,
+        gpu_count: u32,
+        min_vram_gb: f64,
+        runtime_by_gpu: Vec<(GpuType, f64)>,
+    ) -> Result<Job, String> {
+        let j = Job { job_id, gpu_count, min_vram_gb, runtime_by_gpu };
+        j.validate()?;
+        Ok(j)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.job_id.name().is_empty() {
+            return Err("job_id must be nonempty".into());
+        }
+        if self.gpu_count < 1 {
+            return Err("gpu_count must be positive".into());
+        }
+        if !(self.min_vram_gb >= 0.0) {
+            return Err("min_vram_gb must be nonnegative".into());
+        }
+        if self.runtime_by_gpu.is_empty() || self.runtime_by_gpu.iter().any(|(_, t)| !(*t > 0.0)) {
+            return Err("runtime_by_gpu must be nonempty with positive runtimes".into());
+        }
+        Ok(())
+    }
     pub fn runtime_on(&self, gpu_type: GpuType) -> Option<f64> {
         self.runtime_by_gpu.iter().find(|(t, _)| *t == gpu_type).map(|(_, r)| *r)
     }
@@ -66,6 +125,29 @@ pub struct Status {
 }
 
 impl Status {
+    /// Validating constructor (Python `Status.__post_init__`).
+    pub fn checked(
+        spec: NodeSpec,
+        free_gpus: Vec<u32>,
+        incarnation: u64,
+        version: u64,
+        observed_at: f64,
+    ) -> Result<Status, String> {
+        let s = Status { spec, free_gpus, incarnation, version, observed_at };
+        s.validate()?;
+        Ok(s)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.free_gpus.len() != self.spec.gpus.len() {
+            return Err("free_gpus must have one entry per GPU group".into());
+        }
+        for (free, group) in self.free_gpus.iter().zip(self.spec.gpus.iter()) {
+            if *free > group.count {
+                return Err("free_gpus entries must be within each group's count".into());
+            }
+        }
+        Ok(())
+    }
     pub fn node_id(&self) -> NodeId {
         self.spec.node_id
     }
@@ -134,3 +216,7 @@ impl Member {
         matches!(self.state, MemberState::Alive | MemberState::Suspect)
     }
 }
+
+#[cfg(test)]
+#[path = "types_tests.rs"]
+mod tests;

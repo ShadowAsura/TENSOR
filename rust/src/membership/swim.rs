@@ -995,6 +995,9 @@ impl Component for SwimMembership {
 }
 
 impl MembershipRole for SwimMembership {
+    fn directory_len(&self) -> usize {
+        self.directory.values().map(|b| b.len()).sum()
+    }
     fn view_len(&self) -> usize {
         self.members.len()
     }

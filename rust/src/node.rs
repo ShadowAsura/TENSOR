@@ -15,11 +15,13 @@ pub struct StateSize {
     pub members: usize,
     pub links: usize,
     pub statuses: usize,
+    /// Best-effort nodes of other cells kept to redirect joiners.
+    pub directory: usize,
 }
 
 impl StateSize {
     pub fn total(&self) -> usize {
-        self.members + self.links + self.statuses
+        self.members + self.links + self.statuses + self.directory
     }
 }
 
@@ -122,6 +124,7 @@ impl Node {
             members: self.membership.view_len(),
             links: self.membership.links().len(),
             statuses: self.dissemination.view_len(),
+            directory: self.membership.directory_len(),
         }
     }
 

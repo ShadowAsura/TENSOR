@@ -300,10 +300,11 @@ pub fn cluster(l40_nodes: usize, a100_nodes: usize) -> Vec<NodeSpec> {
     let mut out = Vec::new();
     for (gpu_type, count, vram) in [("L40", l40_nodes, 48.0), ("A100", a100_nodes, 80.0)] {
         for i in 0..count {
-            out.push(NodeSpec::new(
-                NodeId::new(&format!("{}-{}", gpu_type.to_lowercase(), i + 1)),
-                vec![GpuGroup { gpu_type: crate::ids::GpuType::new(gpu_type), count: 2, vram_gb: vram }],
-            ));
+            let group = GpuGroup::new(crate::ids::GpuType::new(gpu_type), 2, vram).expect("valid group");
+            out.push(
+                NodeSpec::checked(NodeId::new(&format!("{}-{}", gpu_type.to_lowercase(), i + 1)), vec![group])
+                    .expect("valid spec"),
+            );
         }
     }
     out
