@@ -20,9 +20,9 @@ pub fn gained_capacity(old: Option<&Status>, new: &Status) -> bool {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use crate::component::{Component, Ctx, WorkerRole};
-    use crate::events::{Action, Event, EventKind};
-    use crate::ids::NodeId;
+    use crate::interfaces::{Component, Ctx, WorkerRole};
+    use crate::types::events::{Action, Event, EventKind};
+    use crate::types::ids::NodeId;
     use crate::types::{GpuGroup, NodeSpec, Status};
     use std::sync::Arc;
 

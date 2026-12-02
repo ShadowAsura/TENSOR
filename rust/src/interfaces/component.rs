@@ -8,9 +8,9 @@
 
 use std::sync::Arc;
 
-use crate::events::{Action, Event, EventKind};
-use crate::ids::{GroupIndex, JobId, NodeId};
-use crate::types::{Assignment, Job, Member, NodeSpec, Status};
+use crate::types::events::{Action, Event, EventKind};
+use crate::types::ids::{JobId, NodeId};
+use crate::types::{Member, NodeSpec, Status};
 use crate::util::OrdSet;
 
 /// A node-set returned by membership: deterministic insertion order.
@@ -110,39 +110,3 @@ impl<'a> Ctx<'a> {
         self.worker.map(|w| w.status(now))
     }
 }
-
-// ---- Pure decision policies (no I/O, no clock) ---------------------------
-
-/// Decide which pending jobs to try on which GPU groups. Assignments are
-/// tried in order and must not commit more than a group's free GPUs.
-pub trait PlacementPolicy {
-    fn name(&self) -> &'static str;
-    fn plan(&mut self, pending: &[Arc<Job>], candidates: &[Arc<Status>], now: f64) -> Vec<Assignment>;
-}
-
-/// Choose the next scheduler for a job this node cannot place. `visited`
-/// ends with this node. `None` ends the lap.
-pub trait ForwardingPolicy {
-    fn name(&self) -> &'static str;
-    fn next_hop(
-        &mut self,
-        job: &Job,
-        visited: &[NodeId],
-        neighbors: &NodeSet,
-        live: &NodeSet,
-        links: &NodeSet,
-    ) -> Option<NodeId>;
-    /// Seconds a node keeps a job it cannot place before forwarding it.
-    fn hold(&mut self, _job: &Job) -> f64 {
-        0.0
-    }
-}
-
-/// Choose a node's neighbors from the live member set. Every node applies
-/// the same policy to its own view; under churn change as few links as possible.
-pub trait TopologyPolicy {
-    fn name(&self) -> &'static str;
-    fn neighbors(&self, node_id: NodeId, live: &NodeSet) -> NodeSet;
-}
-
-pub type GroupChoice = GroupIndex;

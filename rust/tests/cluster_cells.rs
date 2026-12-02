@@ -6,10 +6,10 @@ use common::*;
 use torch::clusters::{
     self, BeehiveOptions, DisseminationSpec, ForwardingSpec, Layout, PeerOptions, PlacementKind, SwimSetup, TopologyKind,
 };
-use torch::ids::NodeId;
-use torch::metrics::Metric;
+use torch::types::ids::NodeId;
+use torch::types::metrics::Metric;
 use torch::scenarios::{Crash, Scenario};
-use torch::sim::{SimResult, Simulator};
+use torch::runtime::sim::{SimResult, Simulator};
 use torch::topology::{self, cell_of};
 use torch::types::NodeSpec;
 

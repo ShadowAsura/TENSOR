@@ -11,10 +11,10 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use torch::codec;
-use torch::config::{from_config, needed_addresses, with_membership};
-use torch::http::{router, Options, Runtime, SENDER_ADDRESS_HEADER, SENDER_HEADER};
-use torch::ids::{NodeId, Tag};
-use torch::messages::{Message, StatusPush};
+use torch::clusters::config::{from_config, needed_addresses, with_membership};
+use torch::runtime::http::{router, Options, Runtime, SENDER_ADDRESS_HEADER, SENDER_HEADER};
+use torch::types::ids::{NodeId, Tag};
+use torch::types::messages::{Message, StatusPush};
 use torch::topology::cell_of;
 
 fn worker(id: &str, gpu: &str, count: u32, vram: u32) -> Value {
@@ -604,7 +604,7 @@ async fn a_sender_tells_the_receiver_where_to_answer_and_the_receiver_remembers_
     let cluster = Cluster::start(config, setup).await;
     let ping = |from: &str| -> Vec<u8> {
         let seq = Tag::new(NodeId::new(from), 1 << 40 | 1);
-        codec::encode(&torch::messages::Ping { seq, updates: vec![] }.into()).unwrap()
+        codec::encode(&torch::types::messages::Ping { seq, updates: vec![] }.into()).unwrap()
     };
     let post = |sender: &str, address: String| {
         cluster
@@ -651,7 +651,7 @@ async fn learned_addresses_are_bounded_and_senders_we_can_find_are_not_added() {
     let post = |sender: String, address: String| {
         let body = {
             let seq = Tag::new(NodeId::new(&sender), 1 << 40 | 1);
-            codec::encode(&torch::messages::Ping { seq, updates: vec![] }.into()).unwrap()
+            codec::encode(&torch::types::messages::Ping { seq, updates: vec![] }.into()).unwrap()
         };
         cluster
             .client

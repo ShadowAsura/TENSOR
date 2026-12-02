@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use common::*;
 use torch::clusters::{self, ForwardingSpec, Layout, PlacementKind, SwimSetup, TopologyKind};
-use torch::ids::{JobId, NodeId};
-use torch::messages::MsgKind;
-use torch::metrics::Metric;
+use torch::types::ids::{JobId, NodeId};
+use torch::types::messages::MsgKind;
+use torch::types::metrics::Metric;
 use torch::scenarios::{MessageLoss, NodeJoin, NodeLeave, Scenario};
-use torch::sim::{SimResult, Simulator};
+use torch::runtime::sim::{SimResult, Simulator};
 use torch::topology::{self, ring_order};
 use torch::types::{Job, NodeSpec};
 use torch::util::FxSet;
@@ -34,7 +34,7 @@ fn crash_cluster(names: &[&str], forwarding: bool) -> Simulator {
     Simulator::new(nodes, 0.02, 0, None)
 }
 
-fn metrics<'a>(result: &'a SimResult, f: impl Fn(&Metric) -> bool + 'a) -> impl Iterator<Item = &'a torch::sim::Observation> + 'a {
+fn metrics<'a>(result: &'a SimResult, f: impl Fn(&Metric) -> bool + 'a) -> impl Iterator<Item = &'a torch::runtime::sim::Observation> + 'a {
     result.observations.iter().filter(move |o| f(&o.metric))
 }
 

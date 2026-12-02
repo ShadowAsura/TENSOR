@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use serde::Serialize;
 
-use crate::ids::{GpuType, GroupIndex, JobId, NodeId};
+use crate::types::ids::{GpuType, GroupIndex, JobId, NodeId};
 
 /// Free-text reasons. Prefer `Cow::Borrowed("static reason")`.
 pub type Reason = Cow<'static, str>;

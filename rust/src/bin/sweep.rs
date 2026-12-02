@@ -5,9 +5,9 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use torch::runner::*;
+use torch::experiments::runner::*;
 use torch::scenarios::load_scenario;
-use torch::sweep_args::parse_sweep;
+use torch::experiments::sweep_args::parse_sweep;
 
 const USAGE: &str = "usage: torch-sweep --out DIR [options]
   --designs D...        designs (default: centralized global-gossip gossip periodic sampling beehive;

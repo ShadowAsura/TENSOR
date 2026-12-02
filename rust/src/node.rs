@@ -3,10 +3,10 @@
 
 use std::rc::Rc;
 
-use crate::component::{Ctx, DisseminationRole, MembershipRole, SchedulerRole, WorkerRole};
-use crate::events::{Action, Comp, Event, EventKind};
-use crate::ids::NodeId;
-use crate::messages::MsgKind;
+use crate::interfaces::{Ctx, DisseminationRole, MembershipRole, SchedulerRole, WorkerRole};
+use crate::types::events::{Action, Comp, Event, EventKind};
+use crate::types::ids::NodeId;
+use crate::types::messages::MsgKind;
 use crate::types::NodeSpec;
 
 /// Records about other nodes a node holds.

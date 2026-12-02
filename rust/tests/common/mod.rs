@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use torch::clusters::{ForwardingSpec, Layout, PeerOptions, PlacementKind};
-use torch::ids::{GpuType, JobId, NodeId};
-use torch::metrics::Metric;
-use torch::sim::{SimResult, Simulator};
+use torch::types::ids::{GpuType, JobId, NodeId};
+use torch::types::metrics::Metric;
+use torch::runtime::sim::{SimResult, Simulator};
 use torch::types::{GpuGroup, Job, NodeSpec};
 use torch::util::{FxMap, FxSet};
 
@@ -113,7 +113,7 @@ pub fn options(placement: PlacementKind, forwarding: Option<ForwardingSpec>, see
     PeerOptions::new(placement, forwarding, 0.25, seed)
 }
 
-pub fn static_layout(neighborhoods: torch::util::OrdMap<NodeId, torch::component::NodeSet>) -> Layout {
+pub fn static_layout(neighborhoods: torch::util::OrdMap<NodeId, torch::interfaces::NodeSet>) -> Layout {
     Layout::Static { neighborhoods, members: None, links: None }
 }
 

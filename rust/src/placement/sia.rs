@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use good_lp::{constraint, default_solver, variable, Expression, ProblemVariables, Solution, SolverModel, Variable};
 
-use crate::component::PlacementPolicy;
+use crate::interfaces::PlacementPolicy;
 use crate::placement::first_fit::FirstFit;
 use crate::types::{Assignment, Job, Status};
 
@@ -160,7 +160,7 @@ fn solve(pending: &[Arc<Job>], candidates: &[Arc<Status>]) -> Solved {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{GpuType, JobId, NodeId};
+    use crate::types::ids::{GpuType, JobId, NodeId};
     use crate::types::{GpuGroup, NodeSpec};
 
     fn status(node: &str, groups: &[(&str, u32, f64)], free: Option<Vec<u32>>) -> Arc<Status> {

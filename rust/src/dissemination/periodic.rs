@@ -2,8 +2,8 @@
 //! (mirrors `torchsched/dissemination/periodic.py`).
 
 use super::gossip::{GossipDissemination, PushMode};
-use crate::component::{Component, Ctx, DisseminationRole};
-use crate::events::{Action, Event, EventKind};
+use crate::interfaces::{Component, Ctx, DisseminationRole};
+use crate::types::events::{Action, Event, EventKind};
 use crate::node::NodeInfo;
 
 /// Navigator-style bounded staleness: every `interval` seconds, send this
@@ -40,9 +40,9 @@ mod tests {
     use super::super::gossip::KIND_TICK;
     use super::super::test_support::*;
     use super::*;
-    use crate::events::TimerKey;
-    use crate::ids::{NodeId, Tag};
-    use crate::messages::{LookupRequest, Message, StatusPush};
+    use crate::types::events::TimerKey;
+    use crate::types::ids::{NodeId, Tag};
+    use crate::types::messages::{LookupRequest, Message, StatusPush};
     use crate::testkit::{info, StubMembership};
     use crate::types::Status;
     use std::sync::Arc;
@@ -77,7 +77,7 @@ mod tests {
         }
         fn send(&mut self, ev: Event, now: f64, worker: bool) -> Vec<Action> {
             let mut out = Vec::new();
-            let w: Option<&dyn crate::component::WorkerRole> = if worker { Some(&self.worker) } else { None };
+            let w: Option<&dyn crate::interfaces::WorkerRole> = if worker { Some(&self.worker) } else { None };
             let ctx = self.info.ctx(Some(&self.mem), w);
             self.d.handle(&ev, now, &ctx, &mut out);
             out

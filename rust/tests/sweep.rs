@@ -2,7 +2,7 @@
 //! and tests/test_fault_experiment.py, plus checks that the CSV columns equal
 //! the Python `ROW_FIELDS` in experiments/sweep.py.
 
-use torch::runner::*;
+use torch::experiments::runner::*;
 use torch::scenarios::from_json;
 
 fn tiny() -> Setup {

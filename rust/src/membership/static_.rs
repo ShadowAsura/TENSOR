@@ -1,8 +1,8 @@
 //! Membership from a fixed list (mirrors `torchsched/membership/static.py`).
 
-use crate::component::{Component, Ctx, MembershipRole, NodeSet};
-use crate::events::{Action, Event, EventKind};
-use crate::ids::NodeId;
+use crate::interfaces::{Component, Ctx, MembershipRole, NodeSet};
+use crate::types::events::{Action, Event, EventKind};
+use crate::types::ids::NodeId;
 use crate::types::Member;
 use crate::util::{ord_map, ord_set, OrdMap};
 

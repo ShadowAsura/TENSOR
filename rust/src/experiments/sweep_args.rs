@@ -1,7 +1,7 @@
 //! `--sweep name=v,v` parsing for `torch-sweep` (mirrors `parse_sweep` and
 //! `combine_sweeps` in `experiments/sweep.py`).
 
-use crate::runner::{is_integer_parameter, sweep_parameter};
+use crate::experiments::runner::{is_integer_parameter, sweep_parameter};
 
 /// Parse `name=value,value` into the canonical parameter and its values.
 pub fn parse_sweep(text: &str) -> Result<(String, Vec<f64>), String> {

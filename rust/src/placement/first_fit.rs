@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use crate::component::PlacementPolicy;
-use crate::ids::{GpuType, NodeId};
+use crate::interfaces::PlacementPolicy;
+use crate::types::ids::{GpuType, NodeId};
 use crate::types::{Assignment, Job, Status};
 use crate::util::{FxMap, FxSet};
 
@@ -105,7 +105,7 @@ mod tests {
 
     pub fn job(id: &str, n: u32, vram: f64, rt: &[(&str, f64)]) -> Arc<Job> {
         Arc::new(Job {
-            job_id: crate::ids::JobId::new(id),
+            job_id: crate::types::ids::JobId::new(id),
             gpu_count: n,
             min_vram_gb: vram,
             runtime_by_gpu: rt.iter().map(|(t, r)| (GpuType::new(t), *r)).collect(),

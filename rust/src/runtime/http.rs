@@ -36,10 +36,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::codec;
-use crate::events::{Action, Event, TimerKey};
-use crate::ids::NodeId;
-use crate::messages::Message;
-use crate::metrics::Metric;
+use crate::types::events::{Action, Event, TimerKey};
+use crate::types::ids::NodeId;
+use crate::types::messages::Message;
+use crate::types::metrics::Metric;
 use crate::node::Node;
 use crate::scenarios::{is_dropped, loss_from_data, loss_to_data, MessageLoss};
 use crate::util::{FxMap, Rng};

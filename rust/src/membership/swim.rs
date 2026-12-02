@@ -47,11 +47,11 @@
 
 use std::rc::Rc;
 
-use crate::component::{Component, Ctx, MembershipRole, NodeSet, TopologyPolicy};
-use crate::events::{Action, Event, EventKind, TimerKey};
-use crate::ids::{NodeId, RequestId, Tag};
+use crate::interfaces::{Component, Ctx, MembershipRole, NodeSet, TopologyPolicy};
+use crate::types::events::{Action, Event, EventKind, TimerKey};
+use crate::types::ids::{NodeId, RequestId, Tag};
 use crate::membership::contacts::{sort_by_name, ContactTable};
-use crate::messages::{
+use crate::types::messages::{
     Ack, ContactReply, ContactRequest, Join, JoinRedirect, JoinReply, MembershipChanged, Message, MsgKind, Ping,
     PingReq,
 };
@@ -1040,11 +1040,11 @@ impl MembershipRole for SwimMembership {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::component::DisseminationRole;
-    use crate::ids::NodeId;
+    use crate::interfaces::DisseminationRole;
+    use crate::types::ids::NodeId;
     use crate::node::Node;
     use crate::scenarios::{MessageLoss, Partition};
-    use crate::sim::Simulator;
+    use crate::runtime::sim::Simulator;
     use crate::testkit::info;
     use crate::types::NodeSpec;
     use crate::util::{hash_str, FxSet};

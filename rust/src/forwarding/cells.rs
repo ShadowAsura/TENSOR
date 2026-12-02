@@ -1,8 +1,8 @@
 //! Forward jobs from cell to cell (mirrors `torchsched/forwarding/cells.py`).
 
-use crate::component::{ForwardingPolicy, NodeSet};
+use crate::interfaces::{ForwardingPolicy, NodeSet};
 use crate::forwarding::ring::RingForwarding;
-use crate::ids::NodeId;
+use crate::types::ids::NodeId;
 use crate::topology::cell_of;
 use crate::types::Job;
 use crate::util::{FxMap, FxSet, Rng};
@@ -161,7 +161,7 @@ pub fn ring_in_cells(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{GpuType, JobId};
+    use crate::types::ids::{GpuType, JobId};
     use crate::util::ord_set;
 
     const CELLS: usize = 3;

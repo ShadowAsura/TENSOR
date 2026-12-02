@@ -15,10 +15,10 @@
 
 use std::sync::Arc;
 
-use crate::component::{Component, Ctx, MembershipRole, NodeSet};
-use crate::events::{Action, Event, EventKind, TimerKey};
-use crate::ids::NodeId;
-use crate::messages::{Alive, Join, JoinReply, MembershipChanged, Message, MsgKind, ReportStatus};
+use crate::interfaces::{Component, Ctx, MembershipRole, NodeSet};
+use crate::types::events::{Action, Event, EventKind, TimerKey};
+use crate::types::ids::NodeId;
+use crate::types::messages::{Alive, Join, JoinReply, MembershipChanged, Message, MsgKind, ReportStatus};
 use crate::node::NodeInfo;
 use crate::types::{Member, MemberState};
 use crate::util::{ord_map, ord_set, OrdMap};

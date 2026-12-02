@@ -13,11 +13,11 @@ use crate::clusters::{
     PeerOptions, PlacementKind, SwimSetup, TopologyKind,
 };
 use crate::forwarding::cells::DEFAULT_CELL_HOPS;
-use crate::ids::{JobId, NodeId};
-use crate::metrics::Metric;
+use crate::types::ids::{JobId, NodeId};
+use crate::types::metrics::Metric;
 use crate::node::Node;
 use crate::scenarios::Scenario;
-use crate::sim::{ServiceModel, Simulator};
+use crate::runtime::sim::{ServiceModel, Simulator};
 use crate::topology;
 use crate::types::{GpuGroup, NodeSpec};
 use crate::util::{FxMap, FxSet};
@@ -305,7 +305,7 @@ pub fn cluster(l40_nodes: usize, a100_nodes: usize) -> Vec<NodeSpec> {
     let mut out = Vec::new();
     for (gpu_type, count, vram) in [("L40", l40_nodes, 48.0), ("A100", a100_nodes, 80.0)] {
         for i in 0..count {
-            let group = GpuGroup::new(crate::ids::GpuType::new(gpu_type), 2, vram).expect("valid group");
+            let group = GpuGroup::new(crate::types::ids::GpuType::new(gpu_type), 2, vram).expect("valid group");
             out.push(
                 NodeSpec::checked(NodeId::new(&format!("{}-{}", gpu_type.to_lowercase(), i + 1)), vec![group])
                     .expect("valid spec"),
@@ -703,7 +703,7 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
     let sizes: Vec<_> = sim.nodes.values().map(|n| n.state_size()).collect();
     let state: Vec<usize> = sizes.iter().map(|s| s.total()).collect();
     let n = sizes.len() as f64;
-    let counts = |c: &crate::sim::KindCounter| -> BTreeMap<String, u64> {
+    let counts = |c: &crate::runtime::sim::KindCounter| -> BTreeMap<String, u64> {
         c.named().into_iter().map(|(k, v)| (k.to_string(), v)).collect()
     };
     Ok(Row {

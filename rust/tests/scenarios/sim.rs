@@ -1,15 +1,13 @@
-//! Ports of `tests/test_scenarios.py` and the simulator parts of
-//! `tests/test_scenario_files.py`, plus extra edge cases.
+//! Scenarios applied to simulated clusters: crashes, partitions, joins and
+//! leaves, and the edge cases around them.
 
-mod common;
-
-use common::*;
+use super::common::*;
 use torch::clusters::{self, ForwardingSpec, PlacementKind};
-use torch::ids::{JobId, NodeId};
-use torch::messages::MsgKind;
-use torch::metrics::Metric;
+use torch::types::ids::{JobId, NodeId};
+use torch::types::messages::MsgKind;
+use torch::types::metrics::Metric;
 use torch::scenarios::*;
-use torch::sim::{Observation, SimResult, Simulator};
+use torch::runtime::sim::{Observation, SimResult, Simulator};
 use torch::types::NodeSpec;
 use torch::util::FxSet;
 

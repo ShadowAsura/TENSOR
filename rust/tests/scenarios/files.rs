@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use serde_json::Value;
-use torch::ids::NodeId;
+use torch::types::ids::NodeId;
 use torch::scenarios::load_scenario;
 
 fn root() -> PathBuf {
@@ -40,7 +40,7 @@ fn examples_load_and_name_deployed_nodes() {
     };
     let workers = ids("workers");
     let joiners = ids("joiners");
-    let experiment: Vec<NodeId> = torch::runner::cluster(6, 6).iter().map(|s| s.node_id).collect();
+    let experiment: Vec<NodeId> = torch::experiments::runner::cluster(6, 6).iter().map(|s| s.node_id).collect();
     for path in examples() {
         let s = load_scenario(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let joined = s.joined();

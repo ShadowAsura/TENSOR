@@ -9,13 +9,13 @@ use torch::clusters::{
     self, CentralizedMembership, CentralizedOptions, DisseminationSpec, ForwardingSpec, Layout, PeerOptions,
     PeerSpec, PlacementKind, SwimSetup, TopologyKind,
 };
-use torch::component::NodeSet;
-use torch::ids::NodeId;
-use torch::messages::MsgKind;
-use torch::metrics::Metric;
+use torch::interfaces::NodeSet;
+use torch::types::ids::NodeId;
+use torch::types::messages::MsgKind;
+use torch::types::metrics::Metric;
 use torch::node::NodeInfo;
 use torch::scenarios::MessageLoss;
-use torch::sim::Simulator;
+use torch::runtime::sim::Simulator;
 use torch::topology::{self, cell_links, cell_of};
 use torch::util::{ord_set, FxMap, FxSet};
 

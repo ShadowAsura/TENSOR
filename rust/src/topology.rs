@@ -15,8 +15,8 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use crate::component::{NodeSet, TopologyPolicy};
-use crate::ids::NodeId;
+use crate::interfaces::{NodeSet, TopologyPolicy};
+use crate::types::ids::NodeId;
 use crate::util::{hash_combine, hash_str, ord_map, ord_set, FxMap, OrdMap, Rng};
 
 /// A 64-bit hash of `(seed, node)` that is the same in every process.

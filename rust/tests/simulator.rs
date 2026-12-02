@@ -4,13 +4,13 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use torch::component::*;
-use torch::events::*;
-use torch::ids::*;
-use torch::messages::*;
-use torch::metrics::Metric;
+use torch::interfaces::*;
+use torch::types::events::*;
+use torch::types::ids::*;
+use torch::types::messages::*;
+use torch::types::metrics::Metric;
 use torch::node::*;
-use torch::sim::*;
+use torch::runtime::sim::*;
 use torch::types::*;
 use torch::util::{ord_set, Rng};
 

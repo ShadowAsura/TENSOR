@@ -10,10 +10,10 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-use crate::events::{Action, Event, TimerKey};
-use crate::ids::{GroupIndex, JobId, NodeId, ReservationId};
-use crate::messages::{wire_size, Message, MsgKind};
-use crate::metrics::Metric;
+use crate::types::events::{Action, Event, TimerKey};
+use crate::types::ids::{GroupIndex, JobId, NodeId, ReservationId};
+use crate::types::messages::{wire_size, Message, MsgKind};
+use crate::types::metrics::Metric;
 use crate::node::Node;
 use crate::scenarios::{is_dropped, MessageLoss, Partition};
 use crate::types::Job;

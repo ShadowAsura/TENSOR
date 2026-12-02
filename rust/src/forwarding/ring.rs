@@ -1,8 +1,8 @@
 //! Forward jobs to the next scheduler around a ring
 //! (mirrors `torchsched/forwarding/ring.py`).
 
-use crate::component::{ForwardingPolicy, NodeSet};
-use crate::ids::NodeId;
+use crate::interfaces::{ForwardingPolicy, NodeSet};
+use crate::types::ids::NodeId;
 use crate::topology::ring_order;
 use crate::types::Job;
 use crate::util::{FxMap, Rng};
@@ -104,8 +104,8 @@ impl ForwardingPolicy for RingForwarding {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::component::TopologyPolicy;
-    use crate::ids::{GpuType, JobId};
+    use crate::interfaces::TopologyPolicy;
+    use crate::types::ids::{GpuType, JobId};
     use crate::topology::StableRing;
     use crate::util::ord_set;
 

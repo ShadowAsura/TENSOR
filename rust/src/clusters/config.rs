@@ -38,9 +38,9 @@ use crate::clusters::{
     self, Addresses, BeehiveOptions, CentralizedMembership, CentralizedOptions, DisseminationSpec, ForwardingSpec,
     Layout, PeerOptions, PlacementKind, SwimSetup, TopologyKind,
 };
-use crate::component::NodeSet;
+use crate::interfaces::NodeSet;
 use crate::forwarding::cells::DEFAULT_CELL_HOPS;
-use crate::ids::NodeId;
+use crate::types::ids::NodeId;
 use crate::membership::swim::{CellsConfig, SwimConfig};
 use crate::node::Node;
 use crate::topology;

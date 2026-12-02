@@ -4,10 +4,10 @@
 use std::sync::Arc;
 
 use super::gained_capacity;
-use crate::component::{Component, Ctx, DisseminationRole};
-use crate::events::{Action, Event, EventKind};
-use crate::ids::NodeId;
-use crate::messages::{CapacityAvailable, LookupReply, Message, MsgKind, StatusPush};
+use crate::interfaces::{Component, Ctx, DisseminationRole};
+use crate::types::events::{Action, Event, EventKind};
+use crate::types::ids::NodeId;
+use crate::types::messages::{CapacityAvailable, LookupReply, Message, MsgKind, StatusPush};
 use crate::types::Status;
 use crate::util::{ord_map, OrdMap};
 
@@ -95,8 +95,8 @@ impl DisseminationRole for CentralizedDissemination {
 mod tests {
     use super::super::test_support::*;
     use super::*;
-    use crate::ids::Tag;
-    use crate::messages::{LookupRequest, ReportStatus};
+    use crate::types::ids::Tag;
+    use crate::types::messages::{LookupRequest, ReportStatus};
     use crate::testkit::{info, StubMembership};
 
     fn nid(s: &str) -> NodeId {

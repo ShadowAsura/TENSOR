@@ -23,8 +23,8 @@ use std::time::Duration;
 use clap::Parser;
 use serde_json::Value;
 
-use torch::config::{load_node, with_membership};
-use torch::http::{router, Options, Runtime};
+use torch::clusters::config::{load_node, with_membership};
+use torch::runtime::http::{router, Options, Runtime};
 
 #[derive(Parser, Debug)]
 #[command(name = "torch-node", about = "Run one TORCH node over HTTP.")]

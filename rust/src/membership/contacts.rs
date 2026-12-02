@@ -3,8 +3,8 @@
 
 use std::rc::Rc;
 
-use crate::component::NodeSet;
-use crate::ids::NodeId;
+use crate::interfaces::NodeSet;
+use crate::types::ids::NodeId;
 use crate::types::Member;
 use crate::util::{ord_map, ord_set, FxMap, OrdMap};
 

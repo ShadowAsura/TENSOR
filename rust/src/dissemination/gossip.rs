@@ -4,10 +4,10 @@
 use std::sync::Arc;
 
 use super::gained_capacity;
-use crate::component::{Component, Ctx, DisseminationRole};
-use crate::events::{Action, Event, EventKind, TimerKey};
-use crate::ids::NodeId;
-use crate::messages::{CapacityAvailable, LookupReply, Message, MsgKind, StatusPush};
+use crate::interfaces::{Component, Ctx, DisseminationRole};
+use crate::types::events::{Action, Event, EventKind, TimerKey};
+use crate::types::ids::NodeId;
+use crate::types::messages::{CapacityAvailable, LookupReply, Message, MsgKind, StatusPush};
 use crate::node::NodeInfo;
 use crate::types::Status;
 use crate::util::{ord_map, OrdMap, Rng};
@@ -183,8 +183,8 @@ impl DisseminationRole for GossipDissemination {
 mod tests {
     use super::super::test_support::*;
     use super::*;
-    use crate::ids::Tag;
-    use crate::messages::StatusChanged;
+    use crate::types::ids::Tag;
+    use crate::types::messages::StatusChanged;
     use crate::testkit::{info, StubMembership};
 
     fn nid(s: &str) -> NodeId {
@@ -249,7 +249,7 @@ mod tests {
         v.iter().map(|s| s.node_id().name()).collect()
     }
     fn lookup(r: &mut Rig, now: f64) -> Vec<Arc<Status>> {
-        let out = r.recv("a", crate::messages::LookupRequest { lookup_id: Tag::new(nid("a"), 1) }, now);
+        let out = r.recv("a", crate::types::messages::LookupRequest { lookup_id: Tag::new(nid("a"), 1) }, now);
         match &out[..] {
             [Action::Send { msg: Message::LookupReply(l), .. }] => l.candidates.clone(),
             o => panic!("{o:?}"),

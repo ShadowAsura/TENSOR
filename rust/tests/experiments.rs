@@ -1,6 +1,6 @@
 //! Port of tests/test_sweep.py (the parts that do not need charts or reports).
 
-use torch::runner::*;
+use torch::experiments::runner::*;
 
 fn tiny() -> Setup {
     Setup { jobs: 8, l40_nodes: 1, a100_nodes: 1, ..Setup::default() }

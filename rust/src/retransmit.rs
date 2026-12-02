@@ -9,9 +9,9 @@
 //! reply arrives. Resending is only safe when the receiver handles
 //! duplicates, e.g. by request id.
 
-use crate::events::{Action, TimerKey};
-use crate::ids::{JobId, NodeId, Tag};
-use crate::messages::Message;
+use crate::types::events::{Action, TimerKey};
+use crate::types::ids::{JobId, NodeId, Tag};
+use crate::types::messages::Message;
 use crate::util::{ord_map, OrdMap};
 
 /// Timer `kind`s at or above this value are retransmission timers; a
@@ -128,7 +128,7 @@ impl Retransmitter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::messages::{FinishedAck, Message};
+    use crate::types::messages::{FinishedAck, Message};
 
     fn msg() -> Message {
         FinishedAck { reservation_id: Tag::new(NodeId::new("a"), 1) }.into()

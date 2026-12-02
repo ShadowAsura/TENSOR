@@ -10,10 +10,12 @@
 //! Builders for a node that joins a running cluster: [`centralized_worker`]
 //! and [`peer_node`] (pass them to `Simulator::apply` as `build`).
 
+pub mod config;
+
 use std::rc::Rc;
 
 use crate::beehive::{BeehiveConfig, BeehiveScheduler};
-use crate::component::{
+use crate::interfaces::{
     DisseminationRole, ForwardingPolicy, MembershipRole, PlacementPolicy, SchedulerRole, TopologyPolicy,
 };
 use crate::dissemination::centralized::CentralizedDissemination;
@@ -22,7 +24,7 @@ use crate::dissemination::periodic::PeriodicDissemination;
 use crate::dissemination::sampling::SamplingDissemination;
 use crate::forwarding::cells::{ring_in_cells, DEFAULT_CELL_HOPS};
 use crate::forwarding::ring::RingForwarding;
-use crate::ids::NodeId;
+use crate::types::ids::NodeId;
 use crate::membership::coordinator::{CoordinatorConfig, CoordinatorMembership};
 use crate::membership::static_::StaticMembership;
 use crate::membership::swim::{CellsConfig, SwimConfig, SwimMembership};
@@ -35,7 +37,7 @@ use crate::types::NodeSpec;
 use crate::util::{ord_set, FxSet, OrdMap};
 use crate::worker::{Worker, WorkerConfig};
 
-pub type NodeSet = crate::component::NodeSet;
+pub type NodeSet = crate::interfaces::NodeSet;
 
 /// Node id to the base URL membership advertises for it (HTTP runtime).
 pub type Addresses = Rc<crate::util::FxMap<NodeId, String>>;

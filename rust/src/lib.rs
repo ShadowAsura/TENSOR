@@ -1,29 +1,23 @@
 //! TORCH: decentralized GPU-job scheduling designs as message-driven state
 //! machines, plus a fast deterministic simulator.
-//! Rust port of the Python `torchsched` package.
+//! The Rust implementation behind the experiments and the HTTP node runtime;
+//! see `rust/README.md`.
 
 pub mod beehive;
 pub mod clusters;
 pub mod codec;
-pub mod component;
-pub mod config;
 pub mod dissemination;
-pub mod events;
+pub mod experiments;
 pub mod forwarding;
-#[cfg(feature = "http")]
-pub mod http;
-pub mod ids;
+pub mod interfaces;
 pub mod membership;
-pub mod messages;
-pub mod metrics;
 pub mod node;
 pub mod placement;
 pub mod retransmit;
-pub mod runner;
+pub mod runtime;
 pub mod scenarios;
 pub mod scheduler;
-pub mod sim;
-pub mod sweep_args;
+#[doc(hidden)]
 pub mod testkit;
 pub mod topology;
 pub mod types;

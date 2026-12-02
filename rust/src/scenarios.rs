@@ -9,9 +9,9 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use crate::ids::{GpuType, NodeId};
+use crate::types::ids::{GpuType, NodeId};
 use crate::node::Node;
-use crate::sim::Simulator;
+use crate::runtime::sim::Simulator;
 use crate::types::{GpuGroup, NodeSpec};
 use crate::util::{FxSet, Rng};
 

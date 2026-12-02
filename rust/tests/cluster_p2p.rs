@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use common::*;
 use torch::clusters::{self, BeehiveOptions, ForwardingSpec, PeerOptions, PlacementKind};
-use torch::ids::{JobId, NodeId};
-use torch::messages::MsgKind;
-use torch::metrics::Metric;
+use torch::types::ids::{JobId, NodeId};
+use torch::types::messages::MsgKind;
+use torch::types::metrics::Metric;
 use torch::scenarios::MessageLoss;
-use torch::sim::{SimResult, Simulator};
+use torch::runtime::sim::{SimResult, Simulator};
 use torch::topology;
 use torch::types::{Job, NodeSpec};
 use torch::util::Rng;
@@ -51,7 +51,7 @@ fn gossip_workload(count: usize, seed: u64) -> Vec<(Arc<Job>, f64)> {
         .collect()
 }
 
-fn run_gossip(neighborhoods: torch::util::OrdMap<NodeId, torch::component::NodeSet>, jobs: &[(Arc<Job>, f64)], seed: u64) -> SimResult {
+fn run_gossip(neighborhoods: torch::util::OrdMap<NodeId, torch::interfaces::NodeSet>, jobs: &[(Arc<Job>, f64)], seed: u64) -> SimResult {
     let specs = gossip_cluster();
     let nodes = clusters::gossip(
         &specs,
@@ -109,7 +109,7 @@ fn p2p_cluster() -> Vec<NodeSpec> {
     mixed(6, 3)
 }
 
-fn run_design(design: &str, seed: u64) -> (torch::util::OrdMap<NodeId, torch::component::NodeSet>, Vec<(Arc<Job>, f64)>, SimResult) {
+fn run_design(design: &str, seed: u64) -> (torch::util::OrdMap<NodeId, torch::interfaces::NodeSet>, Vec<(Arc<Job>, f64)>, SimResult) {
     let specs = p2p_cluster();
     let ids = node_ids(&specs);
     let neighborhoods = topology::ring_with_shortcuts(&ids, 1, seed).unwrap();

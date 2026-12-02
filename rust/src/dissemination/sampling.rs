@@ -4,10 +4,10 @@
 use std::sync::Arc;
 
 use super::gained_capacity;
-use crate::component::{Component, Ctx, DisseminationRole};
-use crate::events::{Action, Event, EventKind, TimerKey};
-use crate::ids::{NodeId, RequestId, Tag};
-use crate::messages::{CapacityAvailable, LookupReply, Message, MsgKind, ProbeReply, ProbeRequest};
+use crate::interfaces::{Component, Ctx, DisseminationRole};
+use crate::types::events::{Action, Event, EventKind, TimerKey};
+use crate::types::ids::{NodeId, RequestId, Tag};
+use crate::types::messages::{CapacityAvailable, LookupReply, Message, MsgKind, ProbeReply, ProbeRequest};
 use crate::node::NodeInfo;
 use crate::types::Status;
 use crate::util::{FxMap, Rng};
@@ -185,7 +185,7 @@ impl DisseminationRole for SamplingDissemination {}
 mod tests {
     use super::super::test_support::*;
     use super::*;
-    use crate::messages::{LookupRequest, StatusChanged};
+    use crate::types::messages::{LookupRequest, StatusChanged};
     use crate::testkit::{info, StubMembership};
 
     fn nid(s: &str) -> NodeId {

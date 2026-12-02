@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use crate::component::{Component, Ctx, WorkerRole};
-use crate::events::{Action, Event, EventKind, TimerKey};
-use crate::ids::{GroupIndex, NodeId, RequestId, ReservationId, Tag};
-use crate::messages::{
+use crate::interfaces::{Component, Ctx, WorkerRole};
+use crate::types::events::{Action, Event, EventKind, TimerKey};
+use crate::types::ids::{GroupIndex, NodeId, RequestId, ReservationId, Tag};
+use crate::types::messages::{
     FinishedAck, Heartbeat, JobFinished, Message, MsgKind, ReleaseReply, ReleaseRequest, ReserveReply,
     ReserveRequest, StartReply, StartRequest, StatusChanged,
 };
@@ -368,7 +368,7 @@ impl WorkerRole for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{GpuType, JobId};
+    use crate::types::ids::{GpuType, JobId};
     use crate::retransmit::RESEND_KIND_BASE;
     use crate::testkit::{info, StubMembership};
     use crate::types::GpuGroup;

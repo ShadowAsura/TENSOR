@@ -5,12 +5,12 @@ mod common;
 
 use common::*;
 use torch::clusters::{centralized, CentralizedOptions, PlacementKind};
-use torch::events::Event;
-use torch::ids::{JobId, NodeId};
-use torch::messages::{LookupReply, Message, MsgKind, StatusChanged, StatusPush};
-use torch::metrics::Metric;
+use torch::types::events::Event;
+use torch::types::ids::{JobId, NodeId};
+use torch::types::messages::{LookupReply, Message, MsgKind, StatusChanged, StatusPush};
+use torch::types::metrics::Metric;
 use torch::scenarios::MessageLoss;
-use torch::sim::{ServiceModel, SimResult, Simulator};
+use torch::runtime::sim::{ServiceModel, SimResult, Simulator};
 use torch::types::{NodeSpec, Status};
 use torch::util::{FxMap, FxSet};
 use torch::workloads::poisson_workload;
@@ -138,7 +138,7 @@ fn service_cost_is_per_event_plus_per_status_carried() {
     assert_eq!(model.cost(&Event::JobSubmitted(a100_job("j", 1.0))), 0.001);
     assert!((model.cost(&recv(StatusChanged { status: one.clone() }.into())) - 0.0011).abs() < 1e-12);
     assert!((model.cost(&recv(StatusPush { statuses: vec![one.clone(), two] }.into())) - 0.0012).abs() < 1e-12);
-    let lookup = recv(LookupReply { lookup_id: torch::ids::Tag::new(id("x"), 1), candidates: vec![one; 10] }.into());
+    let lookup = recv(LookupReply { lookup_id: torch::types::ids::Tag::new(id("x"), 1), candidates: vec![one; 10] }.into());
     assert!((model.cost(&lookup) - 0.002).abs() < 1e-12);
 }
 

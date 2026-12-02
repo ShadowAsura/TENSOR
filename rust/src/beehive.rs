@@ -34,11 +34,11 @@
 
 use std::sync::Arc;
 
-use crate::component::{Component, Ctx, ForwardingPolicy, NodeSet, SchedulerRole};
-use crate::events::{Action, Event, EventKind, TimerKey};
-use crate::ids::{JobId, NodeId, RequestId, ReservationId};
-use crate::messages::*;
-use crate::metrics::Metric;
+use crate::interfaces::{Component, Ctx, ForwardingPolicy, NodeSet, SchedulerRole};
+use crate::types::events::{Action, Event, EventKind, TimerKey};
+use crate::types::ids::{JobId, NodeId, RequestId, ReservationId};
+use crate::types::messages::*;
+use crate::types::metrics::Metric;
 use crate::node::NodeInfo;
 use crate::placement::first_fit::FirstFit;
 use crate::retransmit::RtKey;
@@ -600,13 +600,13 @@ fn _unused(_: Arc<Job>, _: FxSet<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::component::{DisseminationRole, WorkerRole};
+    use crate::interfaces::{DisseminationRole, WorkerRole};
     use crate::forwarding::cells::DEFAULT_CELL_HOPS;
-    use crate::ids::GpuType;
+    use crate::types::ids::GpuType;
     use crate::membership::static_::StaticMembership;
     use crate::node::Node;
     use crate::scenarios::MessageLoss;
-    use crate::sim::Simulator;
+    use crate::runtime::sim::Simulator;
     use crate::testkit::{info, StubMembership};
     use crate::topology::cell_of;
     use crate::types::{GpuGroup, NodeSpec};

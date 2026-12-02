@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::ids::{GroupIndex, HandoffId, JobId, NodeId, RequestId, ReservationId};
+use crate::types::ids::{GroupIndex, HandoffId, JobId, NodeId, RequestId, ReservationId};
 use crate::types::{Job, Member, Status};
 
 /// An optional failure reason. (An alias, so serde does not try to borrow it from the input.)

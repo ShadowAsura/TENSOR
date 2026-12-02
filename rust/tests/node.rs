@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use torch::component::*;
-use torch::events::*;
-use torch::ids::*;
-use torch::messages::*;
+use torch::interfaces::*;
+use torch::types::events::*;
+use torch::types::ids::*;
+use torch::types::messages::*;
 use torch::node::*;
 use torch::types::*;
 use torch::util::{ord_set, Rng};

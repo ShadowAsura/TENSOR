@@ -32,13 +32,13 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::component::{
+use crate::interfaces::{
     ForwardingPolicy, PlacementPolicy, Component, Ctx, SchedulerRole,
 };
-use crate::events::{Action, Event, EventKind, TimerKey};
-use crate::ids::{GpuType, GroupIndex, HandoffId, JobId, NodeId, RequestId, ReservationId, Tag};
-use crate::messages::*;
-use crate::metrics::Metric;
+use crate::types::events::{Action, Event, EventKind, TimerKey};
+use crate::types::ids::{GpuType, GroupIndex, HandoffId, JobId, NodeId, RequestId, ReservationId, Tag};
+use crate::types::messages::*;
+use crate::types::metrics::Metric;
 use crate::node::NodeInfo;
 use crate::retransmit::{Outstanding, Retransmitter, RtKey};
 use crate::types::{Job, Member, MemberState, Status};
@@ -1126,7 +1126,7 @@ impl<H: Hooks> SchedulerRole for Scheduler<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::GpuType;
+    use crate::types::ids::GpuType;
     use crate::testkit::{info, StubMembership};
     use crate::types::{Assignment, GpuGroup, NodeSpec};
 
@@ -1170,9 +1170,9 @@ mod tests {
             &mut self,
             _job: &Job,
             visited: &[NodeId],
-            _n: &crate::component::NodeSet,
-            _l: &crate::component::NodeSet,
-            _k: &crate::component::NodeSet,
+            _n: &crate::interfaces::NodeSet,
+            _l: &crate::interfaces::NodeSet,
+            _k: &crate::interfaces::NodeSet,
         ) -> Option<NodeId> {
             let here = *visited.last().unwrap();
             let i = self.order.iter().position(|n| *n == here)?;

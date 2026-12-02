@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
-use crate::ids::{GpuType, GroupIndex, NodeId, ReservationId};
-use crate::messages::{Message, MsgKind};
-use crate::metrics::Metric;
+use crate::types::ids::{GpuType, GroupIndex, NodeId, ReservationId};
+use crate::types::messages::{Message, MsgKind};
+use crate::types::metrics::Metric;
 use crate::types::Job;
 
 /// What a component can be routed. Every `MsgKind` plus the two

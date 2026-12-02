@@ -1,8 +1,8 @@
 //! Helpers for unit-testing one component in isolation.
 
-use crate::component::{Component, Ctx, MembershipRole, NodeSet};
-use crate::events::{Action, Event, EventKind};
-use crate::ids::NodeId;
+use crate::interfaces::{Component, Ctx, MembershipRole, NodeSet};
+use crate::types::events::{Action, Event, EventKind};
+use crate::types::ids::NodeId;
 use crate::node::NodeInfo;
 use crate::types::{Member, NodeSpec};
 use crate::util::ord_set;

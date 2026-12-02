@@ -1,11 +1,11 @@
 //! Randomized and edge-case checks of the membership components through
 //! their public interface (beyond the Python suite).
 
-use torch::component::{Component, Ctx, MembershipRole};
-use torch::events::{Action, Event, TimerKey};
-use torch::ids::{NodeId, Tag};
+use torch::interfaces::{Component, Ctx, MembershipRole};
+use torch::types::events::{Action, Event, TimerKey};
+use torch::types::ids::{NodeId, Tag};
 use torch::membership::swim::{SwimConfig, SwimMembership};
-use torch::messages::{Ack, Join, JoinReply, Message, Ping, PingReq};
+use torch::types::messages::{Ack, Join, JoinReply, Message, Ping, PingReq};
 use torch::node::NodeInfo;
 use torch::topology::FullMesh;
 use torch::types::{Member, MemberState, NodeSpec};

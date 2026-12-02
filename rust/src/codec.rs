@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Deserializer};
 
-use crate::messages::Message;
+use crate::types::messages::Message;
 use crate::types::{GpuGroup, Job, NodeSpec, Status};
 
 /// Anything that is not a valid encoded message (Python: `ValueError`).
@@ -150,7 +150,7 @@ pub fn decode(data: &[u8]) -> Result<Message, CodecError> {
         return invalid("expected an object with exactly 'type' and 'body'");
     }
     match object["type"].as_str() {
-        Some(name) if crate::messages::MsgKind::ALL.iter().any(|k| k.name() == name) => {}
+        Some(name) if crate::types::messages::MsgKind::ALL.iter().any(|k| k.name() == name) => {}
         _ => return invalid(format!("unknown message type {}", object["type"])),
     }
     let name = object["type"].as_str().unwrap_or_default().to_owned();
@@ -172,8 +172,8 @@ pub fn decode_job(data: &[u8]) -> Result<Job, CodecError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{GpuType, JobId, NodeId, Tag};
-    use crate::messages::*;
+    use crate::types::ids::{GpuType, JobId, NodeId, Tag};
+    use crate::types::messages::*;
     use crate::types::{Member, MemberState};
     use serde_json::{json, Value};
     use std::sync::Arc;
@@ -434,7 +434,7 @@ mod tests {
     fn wire_size_matches_the_encoding() {
         for msg in samples() {
             // Ids print differently from Python, but the size is that of this encoding.
-            assert_eq!(crate::messages::wire_size(&msg), encode(&msg).unwrap().len());
+            assert_eq!(crate::types::messages::wire_size(&msg), encode(&msg).unwrap().len());
         }
     }
 }
