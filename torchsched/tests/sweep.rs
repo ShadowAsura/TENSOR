@@ -1,6 +1,6 @@
 //! More ports of tests/test_sweep.py, tests/test_sia_placement.py (end to end)
-//! and tests/test_fault_experiment.py, plus checks that the CSV columns equal
-//! the Python `ROW_FIELDS` in experiments/sweep.py.
+//! and tests/test_fault_experiment.py (both removed from Python), plus checks that the CSV columns equal
+//! the Python `ROW_FIELDS` in experiments/stats.py.
 
 use torch::experiments::runner::*;
 use torch::scenarios::from_json;
@@ -13,9 +13,9 @@ fn case(setup: &Setup, design: &str, placement: &str, membership: &str) -> Case 
     expand_cases(setup, &[design], &[placement], &[], &[membership]).unwrap().remove(0)
 }
 
-/// The quoted names of a top-level tuple `NAME = ( ... )` in experiments/sweep.py.
+/// The quoted names of a top-level tuple `NAME = ( ... )` in experiments/stats.py.
 fn python_tuple(name: &str) -> Vec<String> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../experiments/sweep.py");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../experiments/stats.py");
     let text = std::fs::read_to_string(path).unwrap();
     let start = text.find(&format!("\n{name} = (")).unwrap_or_else(|| panic!("{name} not found"));
     let body = &text[start..];
