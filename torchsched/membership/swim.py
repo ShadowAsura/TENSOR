@@ -6,7 +6,7 @@ https://www.cs.cornell.edu/projects/Quicksilver/public_pdfs/SWIM.pdf
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import ClassVar
@@ -83,6 +83,10 @@ class SwimMembership:
     may only be cut off, so its record, and the pings that heal a
     partition, last `dead_ttl` seconds (at least `rumor_lifetime`).
 
+    Scope: with `scope`, the node tracks only the nodes it accepts (its own
+    cell, say). Seeds and records about anyone else are ignored, so the view
+    holds one cell, not the cluster.
+
     Set `dead_ttl` longer than any partition the cluster should recover
     from. Once both sides of a partition have forgotten each other, nothing
     brings them back together: the cluster stays split into two (or more)
@@ -101,6 +105,7 @@ class SwimMembership:
         topology: TopologyPolicy,
         introducers: Iterable[NodeId] = (),
         seeds: Iterable[NodeId] = (),
+        scope: Callable[[NodeId], bool] | None = None,
         period: float = 0.5,
         ping_timeout: float = 0.2,
         indirect_probes: int = 3,
@@ -121,6 +126,7 @@ class SwimMembership:
             raise ValueError("dead_probe_every must be at least 1")
         self.ctx = ctx
         self.topology = topology
+        self.scope = scope
         self.introducers = tuple(i for i in introducers if i != ctx.node_id)
         self.period = period
         self.ping_timeout = ping_timeout
@@ -135,7 +141,7 @@ class SwimMembership:
         me = Member(ctx.node_id, boot=ctx.incarnation, address=ctx.address)
         self._members: dict[NodeId, Member] = {ctx.node_id: me}
         for seed in seeds:
-            if seed != ctx.node_id:
+            if seed != ctx.node_id and self._in_scope(seed):
                 self._members[seed] = Member(seed, boot=0)
         self._version = 0
         self._neighbors_cache: tuple[int, frozenset[NodeId]] | None = None
@@ -369,10 +375,15 @@ class SwimMembership:
     # Records
     # ==================================================
 
+    def _in_scope(self, node_id: NodeId) -> bool:
+        return self.scope is None or node_id == self.ctx.node_id or self.scope(node_id)
+
     def _merge(self, updates: Iterable[Member]) -> None:
         for update in updates:
             if update.node_id == self.ctx.node_id:
                 self._about_me(update)
+                continue
+            if not self._in_scope(update.node_id):
                 continue
             old = self._members.get(update.node_id)
             if old is not None and update.key() <= old.key():

@@ -28,6 +28,7 @@ from torchsched.membership.swim import SwimMembership
 from torchsched.node import Node, NodeContext
 from torchsched.placement.first_fit import FirstFit
 from torchsched.scheduler import Scheduler
+from torchsched.topology import cell_of
 from torchsched.types.models import GpuGroup, NodeId, NodeSpec
 from torchsched.worker import Worker
 
@@ -386,17 +387,47 @@ def peer_node(
 def swim(
     *,
     topology: TopologyPolicy,
-    introducers: Sequence[NodeId] = (),
+    introducers: Sequence[NodeId] | None = (),
     seeds: Sequence[NodeId] = (),
+    cells: int | None = None,
+    cell_seed: int = 0,
     **options: Any,
 ) -> MembershipFactory:
     """
     A factory for `SwimMembership` with the given options, for the
     peer-to-peer builders' `membership` argument.
+
+    With `cells`, every node runs SWIM within its own cell (`cell_of`) and
+    knows nothing of the other cells: it gets only its cell's `seeds` and
+    `introducers`, and ignores records about anyone else. `introducers=None`
+    then means the first three seeds of the node's cell.
     """
-    return lambda ctx: SwimMembership(
-        ctx, topology=topology, introducers=introducers, seeds=seeds, **options
-    )
+    if cells is None:
+        return lambda ctx: SwimMembership(
+            ctx, topology=topology, introducers=introducers or (), seeds=seeds, **options
+        )
+
+    def build(ctx: NodeContext) -> SwimMembership:
+        known: dict[NodeId, bool] = {}
+        mine = cell_of(ctx.node_id, cells=cells, seed=cell_seed)
+
+        def same_cell(node_id: NodeId) -> bool:
+            if node_id not in known:
+                known[node_id] = cell_of(node_id, cells=cells, seed=cell_seed) == mine
+            return known[node_id]
+
+        local = [node_id for node_id in seeds if same_cell(node_id)]
+        contacts = local[:3] if introducers is None else [i for i in introducers if same_cell(i)]
+        return SwimMembership(
+            ctx,
+            topology=topology,
+            introducers=contacts,
+            seeds=local,
+            scope=same_cell,
+            **options,
+        )
+
+    return build
 
 
 def _restartable(make: Callable[[int], Node]) -> Node:
@@ -436,8 +467,9 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
       },
       "gossip": {
         "interval": 0.5, "max_staleness": 3.0, "retry_interval": 0.25,
-        "topology": "ring" | "stable-ring" | "full",  # optional, see below
+        "topology": "ring" | "stable-ring" | "full" | "cells",  # optional, see below
         "radius": 1,                   # optional, rings only
+        "cells": 4,                    # required for "cells": how many cells
         "forwarding": "ring" | null,   # optional, default "ring"
         "forward_hold": 0.0,           # optional: seconds to hold a job that
         "forward_jitter": 0.0,         #   fits nowhere; jitter is a 0-1 fraction
@@ -464,6 +496,13 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
     `"full"`, the ring order comes from hashed node ids, and the object
     form may set `introducers` (default: the first three workers) and any
     other `SwimMembership` option. Every worker starts knowing the others.
+
+    `"cells"` (swim only) splits the cluster into `cells` cells by hashing
+    node ids. Each cell runs SWIM on its own, and its members are everyone's
+    neighbors there, as on a full mesh. A node knows no one outside its cell,
+    so no node holds the whole member list. Introducers default to the first
+    three workers of each cell; listed ones apply to their own cell. Jobs
+    cannot yet leave their cell.
 
     `joiners` are nodes that are not part of the initial cluster: they
     find it through the introducers when they start. They are built only
@@ -624,6 +663,8 @@ def _peer_layout(
 
     if kind == "static":
         layout = options.get("topology", "ring")
+        if layout == "cells":
+            raise ValueError("the cells topology needs swim membership")
         if layout == "ring":
             neighborhoods = topology.ring_with_shortcuts(ids, radius=radius, seed=seed)
         elif layout == "full":
@@ -637,18 +678,30 @@ def _peer_layout(
 
     layout = options.get("topology", "stable-ring")
     policy: TopologyPolicy
+    cells = None
     if layout == "stable-ring":
         policy = topology.StableRing(radius=radius, seed=seed)
     elif layout == "full":
         policy = topology.FullMesh()
+    elif layout == "cells":
+        cells = int(options.get("cells", 0))
+        if cells < 1:
+            raise ValueError("the cells topology needs a positive number of cells")
+        policy = topology.FullMesh()  # within a cell, everyone is a neighbor
     else:
         raise ValueError(f"unknown topology {layout!r} for swim membership")
-    introducers = [str(i) for i in membership_options.pop("introducers", ids[:3])]
+    listed = membership_options.pop("introducers", None)
+    introducers = None if listed is None else [str(i) for i in listed]
+    if introducers is None and cells is None:
+        introducers = ids[:3]
     unknown = set(membership_options) - set(SWIM_OPTIONS)
     if unknown:
         raise ValueError(f"unknown swim options: {sorted(unknown)}")
     swim_options = {name: SWIM_OPTIONS[name](value) for name, value in membership_options.items()}
-    factory = swim(topology=policy, introducers=introducers, seeds=ids, **swim_options)
+    factory = swim(
+        topology=policy, introducers=introducers, seeds=ids, cells=cells, cell_seed=seed,
+        **swim_options,
+    )
     forwarding = RingForwarding(seed=seed, hold=hold, jitter=jitter) if ring else None
     return None, factory, forwarding
 
