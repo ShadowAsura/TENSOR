@@ -15,7 +15,7 @@ from torchsched.dissemination.centralized import CentralizedDissemination
 from torchsched.dissemination.gossip import GossipDissemination
 from torchsched.dissemination.periodic import PeriodicDissemination
 from torchsched.dissemination.sampling import SamplingDissemination
-from torchsched.forwarding.cells import CellForwarding
+from torchsched.forwarding.cells import DEFAULT_CELL_HOPS, ring_in_cells
 from torchsched.forwarding.ring import RingForwarding
 from torchsched.interfaces.component import DisseminationRole, MembershipRole
 from torchsched.interfaces.policies import (
@@ -288,12 +288,14 @@ def beehive(
     seed: int = 0,
     lease_seconds: float = 30.0,
     cells: int | None = None,
+    cell_hops: int | None = DEFAULT_CELL_HOPS["beehive"],
 ) -> list[Node]:
     """
     Build a local-first Beehive cluster with reservation-based probing.
 
-    With `cells`, jobs that fit nowhere in a cell go on to other cells
-    through the nodes' links (`cell_of` uses `seed`).
+    With `cells`, a job that fits nowhere is passed around its cell for
+    `cell_hops` hops (`None`: until it has tried everyone) and then goes
+    on to other cells through the nodes' links (`cell_of` uses `seed`).
     """
     return _peer_to_peer(
         workers, neighborhoods=neighborhoods, members=members, links=links, membership=membership,
@@ -304,7 +306,8 @@ def beehive(
         scheduler_factory=lambda ctx, heartbeats: BeehiveScheduler(
             ctx, probe_count=probe_count, probe_timeout=probe_timeout,
             route_wait=route_wait, max_hops=max_hops, retry_interval=retry_interval,
-            heartbeat_timeout=3.0 if heartbeats else None, cells=cells, cell_seed=seed),
+            heartbeat_timeout=3.0 if heartbeats else None, cells=cells, cell_seed=seed,
+            cell_hops=cell_hops),
     )
 
 
@@ -516,6 +519,8 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
         "radius": 1,                   # optional, rings only
         "cells": 4,                    # required for "cells": how many cells
         "contacts": 5,                 # optional, cells: links per linked cell
+        "cell_hops": 2,                # optional, cells: hops inside the cell
+                                       #   before a job leaves; null: whole cell
         "forwarding": "ring" | null,   # optional, default "ring"
         "forward_hold": 0.0,           # optional: seconds to hold a job that
         "forward_jitter": 0.0,         #   fits nowhere; jitter is a 0-1 fraction
@@ -555,11 +560,13 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
     probed or replaced: with enough contacts, all of them failing is
     unlikely, as with introducers).
 
-    Jobs cross cells through those links: a job that fits nowhere in its
-    cell tries each member of the cell (ring forwarding, or Beehive's random
-    walk), then goes to a contact in a linked cell it has not visited, and
-    so on until no unvisited cell is linked. Then the lap ends and a new one
-    starts after the retry interval. A contact that is down never
+    Jobs cross cells through those links. A job that fits nowhere is first
+    passed around its cell for `cell_hops` hops (ring forwarding, or
+    Beehive's random walk), then goes to a contact in a linked cell it has
+    not visited, and so on until no unvisited cell is linked. Then the lap
+    ends and a new one starts after the retry interval. The default is 0
+    for gossip and periodic, which see their whole cell and so leave at
+    once, and 2 for sampling and Beehive, which only sampled it. A contact that is down never
     acknowledges the handoff, so the scheduler gives up on it, and the next
     lap may pick another.
 
@@ -612,7 +619,7 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
     if design in ("gossip", "periodic", "sampling", "beehive"):
         options = config.get(design, {})
         neighborhoods, members, links, membership, forwarding = _peer_layout(
-            workers, options, seed
+            workers, options, seed, design
         )
         if joiners and include_joiners and membership is None:
             raise ValueError("joiners need dynamic membership")
@@ -628,6 +635,7 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
                 max_hops=int(options.get("max_hops", 20)),
                 retry_interval=float(options.get("retry_interval", 0.25)),
                 cells=_cell_count(options) if options.get("topology") == "cells" else None,
+                cell_hops=_cell_hops(options, "beehive"),
             )
         shared = dict(
             neighborhoods=neighborhoods,
@@ -707,7 +715,7 @@ SWIM_OPTIONS = {
 
 
 def _peer_layout(
-    workers: Sequence[NodeSpec], options: Mapping[str, Any], seed: int
+    workers: Sequence[NodeSpec], options: Mapping[str, Any], seed: int, design: str
 ) -> tuple[
     dict[NodeId, frozenset[NodeId]] | None,
     dict[NodeId, frozenset[NodeId]] | None,
@@ -749,8 +757,9 @@ def _peer_layout(
             raise ValueError(f"unknown topology {layout!r} for static membership")
         forwarding = None
         if ring and layout == "cells":
-            forwarding = CellForwarding(
-                cells=_cell_count(options), seed=seed, hold=hold, jitter=jitter
+            forwarding = ring_in_cells(
+                cells=_cell_count(options), seed=seed, hops=_cell_hops(options, design),
+                hold=hold, jitter=jitter,
             )
         elif ring:
             forwarding = RingForwarding(ids, seed=seed, hold=hold, jitter=jitter)
@@ -782,7 +791,9 @@ def _peer_layout(
     )
     forwarding = None
     if ring and cells is not None:
-        forwarding = CellForwarding(cells=cells, seed=seed, hold=hold, jitter=jitter)
+        forwarding = ring_in_cells(
+            cells=cells, seed=seed, hops=_cell_hops(options, design), hold=hold, jitter=jitter
+        )
     elif ring:
         forwarding = RingForwarding(seed=seed, hold=hold, jitter=jitter)
     return None, None, None, factory, forwarding
@@ -793,6 +804,17 @@ def _contact_count(options: Mapping[str, Any]) -> int:
     if contacts < 1:
         raise ValueError("contacts must be positive")
     return contacts
+
+
+def _cell_hops(options: Mapping[str, Any], design: str) -> int | None:
+    """
+    How many nodes of its cell a design tries a job on before it leaves:
+    the option `cell_hops` (null: the whole cell), or the design's default.
+    """
+    hops = options.get("cell_hops", DEFAULT_CELL_HOPS[design])
+    if hops is not None and (isinstance(hops, bool) or not isinstance(hops, int) or hops < 0):
+        raise ValueError("cell_hops must be a nonnegative integer or null")
+    return hops
 
 
 def _cell_count(options: Mapping[str, Any]) -> int:

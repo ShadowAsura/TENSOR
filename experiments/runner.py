@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, replace
 from statistics import NormalDist, mean, stdev
 
 from torchsched import clusters, topology
-from torchsched.forwarding.cells import CellForwarding
+from torchsched.forwarding.cells import DEFAULT_CELL_HOPS, ring_in_cells
 from torchsched.forwarding.ring import RingForwarding
 from torchsched.node import Node
 from torchsched.placement.first_fit import FirstFit
@@ -69,6 +69,7 @@ SWEEP_PARAMETERS = {
     "service-status": "service_status",
     "cell-size": "cell_size",
     "contacts": "contacts",
+    "cell-hops": "cell_hops",
 }
 PARAMETER_APPLICABILITY = {
     "interval": frozenset({"global-gossip", "gossip", "periodic", "cells-gossip", "cells-periodic"}),
@@ -93,6 +94,7 @@ PARAMETER_APPLICABILITY = {
     "service_status": frozenset(ALL_DESIGNS),
     "cell_size": frozenset(CELL_DESIGNS),
     "contacts": frozenset(CELL_DESIGNS),
+    "cell_hops": frozenset(CELL_DESIGNS),
 }
 
 
@@ -117,6 +119,9 @@ class Setup:
     # every cell its own cell links to. `radius` is the cell graph's ring.
     cell_size: int = 8
     contacts: int = 5
+    # How many nodes of its cell a job is passed to before it leaves for
+    # another cell. None: each design's default (`DEFAULT_CELL_HOPS`).
+    cell_hops: int | None = None
     forward_hold: float = 0.0
     forward_jitter: float = 0.0
     # When sweeping `nodes`, scale `jobs` and `arrival_rate` with the cluster
@@ -186,6 +191,17 @@ class Setup:
             raise ValueError("cell_size must be at least 1")
         if self.contacts < 1:
             raise ValueError("contacts must be at least 1")
+        if self.cell_hops is not None and self.cell_hops < 0:
+            raise ValueError("cell_hops must be nonnegative")
+
+    def hops_in_cell(self, design: str) -> int:
+        """
+        How many nodes of its cell a cell design passes a job to before the
+        job leaves: `cell_hops`, or the design's default.
+        """
+        if self.cell_hops is not None:
+            return self.cell_hops
+        return DEFAULT_CELL_HOPS[design.removeprefix("cells-")]
 
     @property
     def cells(self) -> int:
@@ -252,6 +268,7 @@ def build_nodes(case: Case, seed: int) -> list[Node]:
     base = case.design.removeprefix("cells-")
     celled = case.design in CELL_DESIGNS
     cells = setup.cells
+    hops = setup.hops_in_cell(case.design) if celled else None
     shared: dict = {
         "placement": placement,
         "retry_interval": setup.retry_interval,
@@ -262,8 +279,9 @@ def build_nodes(case: Case, seed: int) -> list[Node]:
             topology=topology.FullMesh(), introducers=None, seeds=ids, cells=cells,
             cell_seed=seed, cell_radius=setup.radius, contacts=setup.contacts,
         )
-        shared["forwarding"] = CellForwarding(
-            cells=cells, seed=seed, hold=setup.forward_hold, jitter=setup.forward_jitter
+        shared["forwarding"] = ring_in_cells(
+            cells=cells, seed=seed, hops=hops,
+            hold=setup.forward_hold, jitter=setup.forward_jitter,
         )
     elif celled and case.membership == "static":
         groups = topology.cell_members(ids, cells=cells, seed=seed)
@@ -272,8 +290,9 @@ def build_nodes(case: Case, seed: int) -> list[Node]:
         shared["links"] = topology.cell_contacts(
             ids, cells=cells, radius=setup.radius, contacts=setup.contacts, seed=seed
         )
-        shared["forwarding"] = CellForwarding(
-            cells=cells, seed=seed, hold=setup.forward_hold, jitter=setup.forward_jitter
+        shared["forwarding"] = ring_in_cells(
+            cells=cells, seed=seed, hops=hops,
+            hold=setup.forward_hold, jitter=setup.forward_jitter,
         )
     elif case.membership == "swim":
         policy = (
@@ -299,7 +318,9 @@ def build_nodes(case: Case, seed: int) -> list[Node]:
     if base == "beehive":
         shared.pop("placement")
         shared.pop("forwarding")
-        return clusters.beehive(specs, cells=cells if celled else None, **shared)
+        if celled:
+            return clusters.beehive(specs, cells=cells, cell_hops=hops, **shared)
+        return clusters.beehive(specs, **shared)
     if base == "sampling":
         return clusters.sampling(specs, sample_size=setup.sample_size, **shared)
     if base in ("global-gossip", "gossip"):
@@ -423,7 +444,8 @@ def simulate(case: Case, seed: int, scenario: Scenario | None = None) -> dict:
     max_node_busy = max(busy.values(), default=0.0) / result.end_time
     mean_node_busy = sum(busy.values()) / (len(sim.nodes) * result.end_time)
     # Records about other nodes each node holds when the run ends.
-    state = [node.state_size().total for node in sim.nodes.values()]
+    sizes = [node.state_size() for node in sim.nodes.values()]
+    state = [size.total for size in sizes]
     row = {
         "design": case.design,
         "placement": case.placement,
@@ -432,6 +454,8 @@ def simulate(case: Case, seed: int, scenario: Scenario | None = None) -> dict:
         "value": case.value,
         "seed": seed,
         **asdict(case.setup),
+        # the hops this design actually used, not the setup's None
+        "cell_hops": case.setup.hops_in_cell(case.design) if case.design in CELL_DESIGNS else None,
         "completed": len(completed),
         "delay": mean(delays),
         "p95_delay": percentile(delays, 95),
@@ -450,6 +474,9 @@ def simulate(case: Case, seed: int, scenario: Scenario | None = None) -> dict:
         "mean_node_busy": mean_node_busy,
         "mean_node_state": sum(state) / len(state),
         "max_node_state": max(state),
+        "mean_node_members": sum(size.members for size in sizes) / len(sizes),
+        "mean_node_links": sum(size.links for size in sizes) / len(sizes),
+        "mean_node_statuses": sum(size.statuses for size in sizes) / len(sizes),
         "message_counts": dict(result.messages),
         "message_bytes": dict(result.message_bytes),
     }
@@ -460,12 +487,15 @@ def parameter_applies(parameter: str, design: str) -> bool:
     return design in PARAMETER_APPLICABILITY[parameter]
 
 
-def current_value(setup: Setup, parameter: str) -> float | int:
+def current_value(setup: Setup, parameter: str, design: str | None = None) -> float | int:
     """
-    The setup's value for a sweep parameter (`nodes` is the cluster total).
+    The setup's value for a sweep parameter (`nodes` is the cluster total;
+    `cell_hops` is the design's own default unless the setup sets it).
     """
     if parameter == "nodes":
         return setup.l40_nodes + setup.a100_nodes
+    if parameter == "cell_hops" and design in CELL_DESIGNS:
+        return setup.hops_in_cell(design)
     return getattr(setup, parameter)
 
 
@@ -531,7 +561,7 @@ def expand_cases(
                     if not parameter_applies(parameter, design):
                         continue
                     for value in values:
-                        if value == current_value(setup, parameter):
+                        if value == current_value(setup, parameter, design):
                             continue
                         varied = vary(setup, parameter, value)
                         varied.validate()
@@ -610,6 +640,9 @@ def summarize(rows: Sequence[dict]) -> list[dict]:
         "mean_node_busy",
         "mean_node_state",
         "max_node_state",
+        "mean_node_members",
+        "mean_node_links",
+        "mean_node_statuses",
     )
     summaries = []
     for case_index in sorted(grouped):
@@ -636,6 +669,7 @@ def summarize(rows: Sequence[dict]) -> list[dict]:
                 "sample_size",
                 "cell_size",
                 "contacts",
+                "cell_hops",
                 "forward_hold",
                 "forward_jitter",
                 "service_event",

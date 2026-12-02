@@ -355,3 +355,41 @@ def test_cell_designs_keep_state_flat_as_the_cluster_grows():
     assert big_ring > 3 * small_ring  # every node keeps the whole member list
     assert big_cells < 1.5 * small_cells  # a fixed-size cell and a few contacts
     assert big_cells < 0.5 * big_ring
+
+
+def test_cell_hops_defaults_per_design_and_is_validated():
+    setup = tiny_setup()
+    assert [setup.hops_in_cell(d) for d in CELL_DESIGNS] == [0, 0, 2, 2]
+    assert replace(setup, cell_hops=5).hops_in_cell("cells-gossip") == 5
+    with pytest.raises(ValueError, match="cell_hops"):
+        replace(setup, cell_hops=-1).validate()
+    assert parse_sweep("cell-hops=0,2") == ("cell_hops", [0, 2])
+
+
+def test_cell_hops_sweep_skips_each_designs_own_default_and_skips_other_designs():
+    cases = expand_cases(
+        tiny_setup(),
+        designs=["gossip", "cells-gossip", "cells-sampling"],
+        placements=["backfill"],
+        sweeps={"cell_hops": [0, 2, 4]},
+    )
+    varied = {(c.design, c.value) for c in cases if c.sweep != "baseline"}
+    assert varied == {("cells-gossip", 2), ("cells-gossip", 4),
+                      ("cells-sampling", 0), ("cells-sampling", 4)}
+
+
+def test_rows_record_the_hops_a_design_used_and_the_split_state():
+    setup = Setup(jobs=8, l40_nodes=3, a100_nodes=3, cell_size=3)
+    rows = {
+        design: simulate(expand_cases(setup, [design], ["backfill"])[0], 0)
+        for design in ("gossip", "cells-gossip", "cells-sampling")
+    }
+    assert rows["gossip"]["cell_hops"] is None
+    assert rows["cells-gossip"]["cell_hops"] == 0 and rows["cells-sampling"]["cell_hops"] == 2
+    for row in rows.values():
+        parts = row["mean_node_members"] + row["mean_node_links"] + row["mean_node_statuses"]
+        assert parts == pytest.approx(row["mean_node_state"])
+    # Sampling keeps no worker status: its records are the node list it samples from.
+    assert rows["cells-sampling"]["mean_node_statuses"] == 0
+    assert rows["cells-sampling"]["mean_node_members"] > 0
+    assert rows["cells-gossip"]["mean_node_statuses"] > 0
