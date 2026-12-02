@@ -281,7 +281,7 @@ fn rows_record_the_hops_a_design_used_and_the_split_state() {
     assert_eq!(gossip.cell_hops, None);
     assert_eq!((cg.cell_hops, cs.cell_hops), (Some(0), Some(2)));
     for r in [&gossip, &cg, &cs] {
-        let parts = r.mean_node_members + r.mean_node_links + r.mean_node_statuses;
+        let parts = r.mean_node_members + r.mean_node_links + r.mean_node_statuses + r.mean_node_directory;
         assert!((parts - r.mean_node_state).abs() < 1e-9);
     }
     assert_eq!(cs.mean_node_statuses, 0.0);
@@ -295,10 +295,20 @@ fn csv_has_the_python_columns_and_json_the_row_names() {
     let csv = rows_to_csv(&[row.clone()]);
     let header = csv.lines().next().unwrap();
     assert!(header.starts_with("case_index,design,placement,membership,sweep,value,seed,jobs,"));
-    assert!(header.ends_with("mean_node_links,mean_node_statuses"));
+    assert!(header.ends_with("mean_node_statuses,mean_node_directory,max_node_directory"));
     assert_eq!(csv.lines().nth(1).unwrap().split(',').count(), ROW_FIELDS.len());
     let json = row.to_json();
     for key in ["message_counts", "message_bytes", "lost", "interrupted", "p95_completion_time", "scale_load"] {
         assert!(json.get(key).is_some(), "{key}");
     }
+}
+
+#[test]
+fn global_periodic_pushes_to_everyone_and_costs_more_than_the_ring() {
+    let setup = Setup { jobs: 8, l40_nodes: 3, a100_nodes: 3, ..Setup::default() };
+    let row = |d: &str| simulate(&one(&setup, d, "static"), 0, None).unwrap();
+    let (ring, full) = (row("periodic"), row("global-periodic"));
+    assert_eq!(full.mean_node_statuses, 5.0);
+    assert!(ring.mean_node_statuses < 5.0);
+    assert!(full.messages > ring.messages);
 }
