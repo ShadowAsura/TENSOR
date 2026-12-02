@@ -30,12 +30,13 @@ pub fn poisson_workload(seed: u64, count: usize, arrival_rate: f64) -> Vec<Submi
             at += rng.expovariate(arrival_rate);
             let (gpu_count, min_vram, lo, hi) = *rng.choice(&PROFILES);
             let runtime = rng.uniform(lo, hi);
-            let job = Job {
-                job_id: JobId::new(&format!("job-{}", i + 1)),
+            let job = Job::checked(
+                JobId::new(&format!("job-{}", i + 1)),
                 gpu_count,
-                min_vram_gb: min_vram,
-                runtime_by_gpu: vec![(l40, runtime), (a100, runtime * A100_SPEEDUP)],
-            };
+                min_vram,
+                vec![(l40, runtime), (a100, runtime * A100_SPEEDUP)],
+            )
+            .expect("valid job");
             Submission { at, job: Arc::new(job) }
         })
         .collect()
@@ -50,11 +51,14 @@ pub fn heterogeneous_workload(seed: u64, count: usize, arrival_rate: f64) -> Vec
         .map(|s| {
             let l40_runtime = s.job.runtime_on(l40).unwrap();
             let speedup = *rng.choice(&[0.35, 0.6, 0.9]);
-            let job = Job {
-                runtime_by_gpu: vec![(l40, l40_runtime), (a100, l40_runtime * speedup)],
-                ..(*s.job).clone()
-            };
+            let mut job = (*s.job).clone();
+            job.runtime_by_gpu = vec![(l40, l40_runtime), (a100, l40_runtime * speedup)];
+            job.validate().expect("valid job");
             Submission { at: s.at, job: Arc::new(job) }
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "workloads_tests.rs"]
+mod tests;

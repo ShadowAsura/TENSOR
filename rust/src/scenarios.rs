@@ -513,13 +513,16 @@ pub fn scenario_from_data(data: &Value) -> Result<Scenario> {
         let mut groups = Vec::new();
         for g in gpus {
             let g = fields(g, "gpu group", &["gpu_type", "count", "vram_gb"], &[])?;
-            groups.push(GpuGroup {
-                gpu_type: GpuType::new(&string(&g["gpu_type"], "gpu_type")?),
-                count: float(&g["count"], "count")? as u32,
-                vram_gb: float(&g["vram_gb"], "vram_gb")?,
-            });
+            groups.push(
+                GpuGroup::new(
+                    GpuType::new(&string(&g["gpu_type"], "gpu_type")?),
+                    float(&g["count"], "count")?.max(0.0) as u32,
+                    float(&g["vram_gb"], "vram_gb")?,
+                )
+                .map_err(ScenarioError)?,
+            );
         }
-        let spec = NodeSpec::new(NodeId::new(&string(&e["node"], "node")?), groups);
+        let spec = NodeSpec::checked(NodeId::new(&string(&e["node"], "node")?), groups).map_err(ScenarioError)?;
         joins.push(NodeJoin::new(spec, float(&e["at"], "at")?)?);
     }
     let mut leaves = Vec::new();
