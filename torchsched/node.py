@@ -192,7 +192,11 @@ class Node:
         The address membership has learned for `node_id`, if any.
         """
         member = self.membership.view().get(node_id)
-        return member.address if member is not None else None
+        if member is not None:
+            return member.address
+        # a contact in another cell is not a member, but may have an address
+        lookup = getattr(self.membership, "link_address", None)
+        return lookup(node_id) if lookup is not None else None
 
     def handle(self, event: Event, now: float) -> list[Action]:
         if isinstance(event, (Boot, Leave)):

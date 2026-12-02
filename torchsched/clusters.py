@@ -29,7 +29,7 @@ from torchsched.membership.swim import SwimMembership
 from torchsched.node import Node, NodeContext
 from torchsched.placement.first_fit import FirstFit
 from torchsched.scheduler import Scheduler
-from torchsched.topology import cell_groups, cell_of, node_contacts
+from torchsched.topology import cell_groups, cell_links, cell_of, node_contacts
 from torchsched.types.models import GpuGroup, NodeId, NodeSpec
 from torchsched.worker import Worker
 
@@ -490,6 +490,9 @@ def swim(
             links=links,
             cell_of=lambda node_id: cell_of(node_id, cells=cells, seed=cell_seed),
             directory=listed,
+            linked_cells=cell_links(mine, cells=cells, radius=cell_radius, seed=cell_seed),
+            contacts_per_cell=contacts,
+            entry_points=entry_points,
             **options,
         )
 
@@ -737,6 +740,10 @@ SWIM_OPTIONS = {
     "dead_ttl": float,
     "directory_size": int,
     "redirect_size": int,
+    "link_probe_every": int,
+    "link_misses": int,
+    "contact_retry": int,
+    "contact_retry_max": int,
 }
 
 

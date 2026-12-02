@@ -12,11 +12,14 @@ from types import MappingProxyType
 from typing import ClassVar
 
 from torchsched.interfaces.policies import TopologyPolicy
+from torchsched.membership.contacts import ContactTable
 from torchsched.node import NodeContext
 from torchsched.types.actions import Action, CancelTimer, Send, SetTimer
 from torchsched.types.events import Boot, Event, Leave, Received, TimerFired
 from torchsched.types.messages import (
     Ack,
+    ContactReply,
+    ContactRequest,
     Join,
     JoinReply,
     JoinRedirect,
@@ -97,7 +100,7 @@ class SwimMembership:
 
     name: ClassVar[str] = "membership"
     accepts: ClassVar[frozenset[type]] = frozenset(
-        {Ping, PingReq, Ack, Join, JoinReply, JoinRedirect}
+        {Ping, PingReq, Ack, Join, JoinReply, JoinRedirect, ContactRequest, ContactReply}
     )
 
     def __init__(
@@ -113,6 +116,13 @@ class SwimMembership:
         directory: Iterable[NodeId] = (),
         directory_size: int = 8,
         redirect_size: int = 3,
+        linked_cells: Iterable[int] = (),
+        contacts_per_cell: int = 5,
+        entry_points: Iterable[NodeId] = (),
+        link_probe_every: int = 2,
+        link_misses: int = 2,
+        contact_retry: int = 2,
+        contact_retry_max: int = 120,
         period: float = 0.5,
         ping_timeout: float = 0.2,
         indirect_probes: int = 3,
@@ -138,6 +148,20 @@ class SwimMembership:
         self.scope = scope
         self._links = frozenset(links)
         self.cell_of = cell_of
+        self.entry_points = tuple(e for e in entry_points if e != ctx.node_id)
+        self.link_probe_every = link_probe_every
+        # With cells, contacts are probed and replaced (`ContactTable`);
+        # otherwise `links` are fixed.
+        self._contacts: ContactTable | None = None
+        if cell_of is not None:
+            if link_probe_every < 1:
+                raise ValueError("link_probe_every must be at least 1")
+            self._contacts = ContactTable(
+                me=ctx.node_id, linked=linked_cells, cell_of=cell_of,
+                target=contacts_per_cell, initial=links, drop_after=link_misses,
+                retry=contact_retry, retry_max=contact_retry_max,
+            )
+        self._link_probes: dict[str, tuple[NodeId, int]] = {}  # seq -> (contact, tick)
         self.directory_size = directory_size
         self.redirect_size = redirect_size
         # cell -> members of other cells it knows of, oldest first
@@ -208,7 +232,13 @@ class SwimMembership:
         return self._neighbors_cache[1]
 
     def links(self) -> frozenset[NodeId]:
-        return self._links
+        return self._links if self._contacts is None else self._contacts.links()
+
+    def link_address(self, node_id: NodeId) -> str | None:
+        """
+        The address advertised by a contact, if it is one and told us.
+        """
+        return None if self._contacts is None else self._contacts.address_of(node_id)
 
     def rumor_lifetime(self) -> float:
         """
@@ -254,6 +284,11 @@ class SwimMembership:
                 return []
             case Received(sender, Ping(seq, updates)):
                 self._merge(updates)
+                if not self._in_scope(sender):
+                    # A contact in another cell probing us: nothing we
+                    # piggyback would mean anything to it, and sending it
+                    # would use up the retransmissions our own cell needs.
+                    return [Send(sender, Ack(seq, self.ctx.node_id))]
                 return [self._send(sender, Ack(seq, self.ctx.node_id))]
             case Received(sender, PingReq(seq, target, updates)):
                 self._merge(updates)
@@ -261,8 +296,17 @@ class SwimMembership:
                 self._relays[relay_seq] = _Relay(sender, seq, target, self._tick)
                 return [self._send(target, Ping(relay_seq))]
             case Received(_, Ack(seq, target, updates)):
+                link = self._link_probes.pop(seq, None)
+                if link is not None and self._contacts is not None:
+                    if link[0] == target:
+                        self._contacts.acked(target)
+                    return []
                 self._merge(updates)
                 return self._acked(seq, target)
+            case Received(sender, ContactRequest(cell, dead)):
+                return self._serve_contacts(sender, cell, dead)
+            case Received(_, ContactReply(cell, members)):
+                return self._adopt_contacts(cell, members)
             case Received(sender, Join(member)):
                 if not self._in_scope(member.node_id):
                     return self._redirect(sender, member)
@@ -313,7 +357,83 @@ class SwimMembership:
                 # refutation it piggybacks brings it back.
                 node = self._rng.choice(dead)
                 actions.append(self._send(node, Ping(self._new_seq())))
+        return actions + self._maintain_contacts()
+
+    # ==================================================
+    # Contacts in other cells
+    # ==================================================
+
+    def _maintain_contacts(self) -> list[Action]:
+        """
+        Once a tick: count unanswered probes as misses, probe the next
+        contact every `link_probe_every` ticks, and ask for more contacts in
+        any linked cell that is short of them.
+        """
+        table = self._contacts
+        if table is None:
+            return []
+        for seq, (node, sent) in sorted(self._link_probes.items()):
+            if sent < self._tick:
+                del self._link_probes[seq]
+                table.missed(node)
+        actions: list[Action] = []
+        if self._tick % self.link_probe_every == 0:
+            node = table.probe_next()
+            if node is not None:
+                actions.append(self._probe_link(node))
+        for cell in table.due(self._tick):
+            actions += self._ask_for_contacts(cell)
         return actions
+
+    def _probe_link(self, node: NodeId) -> Send:
+        seq = self._new_seq()
+        self._link_probes[seq] = (node, self._tick)
+        return Send(node, Ping(seq))
+
+    def _ask_for_contacts(self, cell: int) -> list[Action]:
+        """
+        Ask someone for nodes in `cell`: a contact there, an entry point, or
+        a cell-mate (who holds contacts for the same cells), a different one
+        each time we ask.
+        """
+        table = self._contacts
+        assert table is not None
+        attempt = table.asked(cell, self._tick)
+        mates = sorted(self.live() - {self.ctx.node_id})
+        sources = [m.node_id for m in table.known(cell)] + list(self.entry_points)
+        if mates:
+            sources.append(self._rng.choice(mates))
+        sources = list(dict.fromkeys(sources))
+        if not sources:
+            return []
+        return [Send(sources[(attempt - 1) % len(sources)], ContactRequest(cell, table.take_dead(cell)))]
+
+    def _serve_contacts(
+        self, sender: NodeId, cell: int, dead: tuple[NodeId, ...]
+    ) -> list[Action]:
+        """
+        Name a few live nodes of `cell`: our own cell's members, or for
+        another cell, the directory and our live contacts there.
+        """
+        if self.cell_of is None:
+            return []
+        for node_id in dead:
+            self._directory.get(cell, {}).pop(node_id, None)
+        pool: dict[NodeId, Member] = {}
+        if cell == self.cell_of(self.ctx.node_id):
+            pool = {n: m for n, m in self._members.items() if m.live}
+        else:
+            pool.update(self._directory.get(cell, {}))
+            if self._contacts is not None:
+                pool.update({m.node_id: m for m in self._contacts.known(cell)})
+        pool.pop(sender, None)
+        chosen = self._rng.sample(sorted(pool), min(self.redirect_size, len(pool)))
+        return [Send(sender, ContactReply(cell, tuple(pool[n] for n in chosen)))]
+
+    def _adopt_contacts(self, cell: int, members: tuple[Member, ...]) -> list[Action]:
+        if self._contacts is None:
+            return []
+        return [self._probe_link(n) for n in self._contacts.adopt(cell, members)]
 
     def _next_target(self) -> NodeId | None:
         """
