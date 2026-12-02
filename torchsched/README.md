@@ -76,6 +76,7 @@ stdout; errors go to stderr with exit code 1 (2 for bad usage).
 ```sh
 torch-tools scenario FILE [--seed N] [--nodes a,b,c] [--horizon SECONDS]
 torch-tools workload [--seed N] [--jobs N] [--arrival-rate R]
+torch-tools ingress [--seed N] --nodes a,b,c
 torch-tools membership KIND < cluster.json
 ```
 
@@ -87,6 +88,8 @@ torch-tools membership KIND < cluster.json
   the derived sorted sets `crashed`, `partitioned`, `joined` and `nodes`.
 * `workload` prints `{"submissions": [{"at": s, "job": {...}}]}`; each `job`
   is a `POST /jobs` body, ids `job-1`, `job-2`, ...
+* `ingress` prints `{"ingress": [node, ...]}`, the seeded order in which
+  `torch-sweep` and the demo hand jobs to nodes.
 * `membership` rewrites a cluster config (stdin) for `static`, `swim` or
   `registry` membership (`clusters::config::with_membership`).
 

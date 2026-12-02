@@ -5,6 +5,7 @@
 //! ```text
 //! torch-tools scenario FILE [--seed N] [--nodes a,b,c] [--horizon SECONDS]
 //! torch-tools workload [--seed N] [--jobs N] [--arrival-rate R]
+//! torch-tools ingress [--seed N] --nodes a,b,c
 //! torch-tools membership KIND            (cluster config JSON on stdin)
 //! ```
 
@@ -17,7 +18,7 @@ use torch::clusters::config::with_membership;
 use torch::scenarios::{self, Scenario};
 use torch::types::ids::NodeId;
 use torch::util::FxSet;
-use torch::workloads::poisson_workload;
+use torch::workloads::{ingress_order, poisson_workload};
 
 const USAGE: &str = "usage:
   torch-tools scenario FILE [--seed N] [--nodes a,b,c] [--horizon SECONDS]
@@ -25,6 +26,8 @@ const USAGE: &str = "usage:
       (--horizon is the last job arrival, the end of the default crash window)
   torch-tools workload [--seed N] [--jobs N] [--arrival-rate R]
       the seeded workload: {\"submissions\": [{\"at\": s, \"job\": {POST /jobs body}}]}
+  torch-tools ingress [--seed N] --nodes a,b,c
+      the order jobs enter those nodes, as in torch-sweep: {\"ingress\": [node, ...]}
   torch-tools membership KIND
       read a cluster config on stdin, print it with membership static|swim|registry";
 
@@ -124,6 +127,20 @@ fn workload(args: impl Iterator<Item = String>) -> Value {
     json!({ "submissions": submissions })
 }
 
+fn ingress(args: impl Iterator<Item = String>) -> Value {
+    let args = Args::parse(args, &["seed", "nodes"]);
+    if !args.positional.is_empty() {
+        usage("ingress takes no positional arguments");
+    }
+    let nodes: String = args.get("nodes", String::new());
+    let nodes: Vec<NodeId> = nodes.split(',').filter(|n| !n.is_empty()).map(NodeId::new).collect();
+    if nodes.is_empty() {
+        usage("ingress needs --nodes");
+    }
+    let order: Vec<&str> = ingress_order(args.get("seed", 1u64), &nodes).iter().map(|n| n.name()).collect();
+    json!({ "ingress": order })
+}
+
 fn membership(args: impl Iterator<Item = String>) -> Value {
     let args = Args::parse(args, &[]);
     let [kind] = args.positional.as_slice() else { usage("membership takes exactly one KIND") };
@@ -138,6 +155,7 @@ fn main() {
     let out = match args.next().as_deref() {
         Some("scenario") => scenario(args),
         Some("workload") => workload(args),
+        Some("ingress") => ingress(args),
         Some("membership") => membership(args),
         Some("--help" | "-h") => {
             println!("{USAGE}");

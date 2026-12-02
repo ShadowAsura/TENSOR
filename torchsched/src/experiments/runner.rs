@@ -20,7 +20,7 @@ use crate::runtime::sim::{ServiceModel, Simulator};
 use crate::topology;
 use crate::types::{GpuGroup, NodeSpec};
 use crate::util::{FxMap, FxSet};
-use crate::workloads::{heterogeneous_workload, mean_gpu_seconds, poisson_workload, PROFILES};
+use crate::workloads::{heterogeneous_workload, ingress_order, mean_gpu_seconds, poisson_workload, PROFILES};
 
 pub const DESIGNS: [&str; 6] = ["centralized", "global-gossip", "gossip", "periodic", "sampling", "beehive"];
 /// Each runs its base design (the name after "cells-") inside linked cells.
@@ -699,6 +699,7 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
     if ids.is_empty() {
         return Err("the scenario leaves no node to submit jobs to".into());
     }
+    let ids = ingress_order(seed, &ids);
     let coordinator = NodeId::new("coordinator");
     let mut arrivals: FxMap<JobId, f64> = FxMap::default();
     let mut order: Vec<JobId> = Vec::with_capacity(workload.len());

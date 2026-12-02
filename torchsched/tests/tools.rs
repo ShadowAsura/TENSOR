@@ -45,6 +45,16 @@ fn workload_is_seeded_and_in_the_wire_shape() {
 }
 
 #[test]
+fn ingress_matches_the_library_order() {
+    let nodes = "a100-1,a100-2,l40-1,l40-2,l40-3";
+    let out = ok(&["ingress", "--seed", "4", "--nodes", nodes]);
+    let ids: Vec<torch::types::ids::NodeId> = nodes.split(',').map(torch::types::ids::NodeId::new).collect();
+    let want: Vec<&str> = torch::workloads::ingress_order(4, &ids).iter().map(|n| n.name()).collect();
+    assert_eq!(out["ingress"], json!(want));
+    assert_eq!(run(&["ingress"], "").status.code(), Some(2));
+}
+
+#[test]
 fn scenario_resolves_random_crashes_per_seed() {
     let file = scenario_file(
         "random",

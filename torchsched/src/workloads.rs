@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::types::ids::{GpuType, JobId};
+use crate::types::ids::{GpuType, JobId, NodeId};
 use crate::types::Job;
 use crate::util::Rng;
 
@@ -57,6 +57,17 @@ pub fn poisson_workload(seed: u64, count: usize, arrival_rate: f64) -> Vec<Submi
         .collect()
 }
 
+/// The order in which jobs enter the nodes: job `i` goes to entry
+/// `i % len`. A seeded shuffle, so no stretch of arrivals lands on one kind of
+/// node, as it would in the order a cluster is usually listed. It depends only
+/// on the seed and the names, not on the order given.
+pub fn ingress_order(seed: u64, nodes: &[NodeId]) -> Vec<NodeId> {
+    let mut order = nodes.to_vec();
+    order.sort_unstable_by_key(|n| n.name());
+    Rng::seeded(seed, &[], "ingress").shuffle(&mut order);
+    order
+}
+
 /// Legacy arrivals and profiles with seeded, job-specific A100 speedups.
 pub fn heterogeneous_workload(seed: u64, count: usize, arrival_rate: f64) -> Vec<Submission> {
     let mut rng = Rng::seeded(seed, &[], "heterogeneous-speedups");
@@ -83,6 +94,25 @@ mod tests {
 
     fn same(a: &[Submission], b: &[Submission]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.at == y.at && *x.job == *y.job)
+    }
+
+    #[test]
+    fn ingress_order_is_a_seeded_shuffle_of_the_names() {
+        let listed: Vec<NodeId> =
+            (0..40).map(|i| NodeId::new(&format!("{}-{i:02}", if i < 20 { "l40" } else { "a100" }))).collect();
+        let reversed: Vec<NodeId> = listed.iter().rev().copied().collect();
+        let order = ingress_order(3, &listed);
+        assert_eq!(order, ingress_order(3, &reversed));
+        assert_ne!(order, ingress_order(4, &listed));
+        let names = |v: &[NodeId]| {
+            let mut v: Vec<&str> = v.iter().map(|n| n.name()).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(names(&order), names(&listed));
+        // Both GPU types turn up among the first arrivals.
+        let early = order[..10].iter().filter(|n| n.name().starts_with("a100")).count();
+        assert!((1..10).contains(&early), "{early}");
     }
 
     #[test]

@@ -41,7 +41,8 @@ sampling and Beehive. The first five use strict FIFO and backfill placement;
 Beehive uses its own local-first scheduling strategy, each on static and
 dynamic membership. Every case uses the
 same workload for a given seed: centralized jobs enter through the
-coordinator, while peer-to-peer jobs enter round-robin over the workers.
+coordinator, while peer-to-peer jobs enter round-robin over the workers in a
+seeded random order (the Docker demo uses the same order).
 `--designs`, `--placement`, `--jobs`, `--arrival-rate`, cluster sizes,
 network latency and protocol settings are configurable. Include staleness
 values near or below the push interval if the sweep should exercise expired

@@ -235,6 +235,13 @@ def load_workload(seed: int, jobs: int, arrival_rate: float) -> list[Submission]
     return [Submission(s["at"], s["job"]) for s in data["submissions"]]
 
 
+def ingress_order(seed: int, nodes: list[str]) -> list[str]:
+    """
+    The order jobs enter the nodes, the same seeded shuffle `torch-sweep` uses.
+    """
+    return run_tool("ingress", "--seed", str(seed), "--nodes", ",".join(nodes))["ingress"]
+
+
 def resolve_scenario(path: str, seed: int, workers: list[str], horizon: float) -> Scenario:
     """
     Load and validate a scenario file; random crashes hit `workers`, within
@@ -752,6 +759,7 @@ def main() -> None:
                     runner.start()
                 except (httpx.HTTPError, subprocess.CalledProcessError, OSError) as error:
                     fail(f"starting the scenario: {error}")
+            targets = ingress_order(args.seed, targets)
             for index, submission in enumerate(workload):
                 delay = started + submission.at * args.execution_scale - time.monotonic()
                 if delay > 0:
