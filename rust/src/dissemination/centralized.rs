@@ -1,1 +1,181 @@
-//! TODO: port (see rust/PORTING.md).
+//! Centralized dissemination: every worker reports to one coordinator
+//! (mirrors `torchsched/dissemination/centralized.py`).
+
+use std::sync::Arc;
+
+use super::gained_capacity;
+use crate::component::{Component, Ctx, DisseminationRole};
+use crate::events::{Action, Event, EventKind};
+use crate::ids::NodeId;
+use crate::messages::{CapacityAvailable, LookupReply, Message, MsgKind, StatusPush};
+use crate::types::Status;
+use crate::util::{ord_map, OrdMap};
+
+/// Workers push their status to `coordinator` on boot and on every change.
+///
+/// The coordinator keeps the latest record per node and answers lookups with
+/// all of those for live members, in the order nodes were first heard from.
+/// Every other node only forwards its own changes (and re-reports on
+/// `ReportStatus`).
+pub struct CentralizedDissemination {
+    coordinator: NodeId,
+    view: OrdMap<NodeId, Arc<Status>>,
+}
+
+impl CentralizedDissemination {
+    /// `coordinator` is the node that holds the view (it may be this node).
+    pub fn new(coordinator: NodeId) -> Self {
+        CentralizedDissemination { coordinator, view: ord_map() }
+    }
+
+    fn report(&mut self, status: Arc<Status>, ctx: &Ctx<'_>, out: &mut Vec<Action>) {
+        if ctx.node_id() == self.coordinator {
+            self.store(std::slice::from_ref(&status), ctx, out);
+        } else {
+            out.push(Action::send(self.coordinator, StatusPush { statuses: vec![status] }));
+        }
+    }
+
+    fn store(&mut self, statuses: &[Arc<Status>], ctx: &Ctx<'_>, out: &mut Vec<Action>) {
+        let mut gained = false;
+        for status in statuses {
+            let id = status.node_id();
+            let old = self.view.get(&id);
+            if let Some(old) = old {
+                if status.order_key() <= old.order_key() {
+                    continue;
+                }
+            }
+            gained = gained_capacity(old.map(|o| &**o), status) || gained;
+            self.view.insert(id, status.clone());
+        }
+        if gained {
+            out.push(Action::send(ctx.node_id(), CapacityAvailable {}));
+        }
+    }
+}
+
+impl Component for CentralizedDissemination {
+    fn accepts(&self) -> &'static [EventKind] {
+        &[
+            EventKind::Msg(MsgKind::StatusChanged),
+            EventKind::Msg(MsgKind::StatusPush),
+            EventKind::Msg(MsgKind::LookupRequest),
+            EventKind::Msg(MsgKind::ReportStatus),
+        ]
+    }
+
+    fn handle(&mut self, event: &Event, now: f64, ctx: &Ctx<'_>, out: &mut Vec<Action>) {
+        match event {
+            Event::Boot | Event::Received { msg: Message::ReportStatus(_), .. } => {
+                if let Some(status) = ctx.local_status(now) {
+                    self.report(status, ctx, out);
+                }
+            }
+            Event::Received { msg: Message::StatusChanged(m), .. } => self.report(m.status.clone(), ctx, out),
+            Event::Received { msg: Message::StatusPush(m), .. } => self.store(&m.statuses, ctx, out),
+            Event::Received { sender, msg: Message::LookupRequest(m) } => {
+                let live = ctx.live();
+                let candidates: Vec<Arc<Status>> =
+                    self.view.values().filter(|s| live.contains(&s.node_id())).cloned().collect();
+                out.push(Action::send(*sender, LookupReply { lookup_id: m.lookup_id, candidates }));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl DisseminationRole for CentralizedDissemination {
+    fn view_len(&self) -> usize {
+        self.view.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::*;
+    use super::*;
+    use crate::ids::Tag;
+    use crate::messages::{LookupRequest, ReportStatus};
+    use crate::testkit::{info, StubMembership};
+
+    fn nid(s: &str) -> NodeId {
+        NodeId::new(s)
+    }
+
+    struct Rig {
+        info: NodeInfo,
+        mem: StubMembership,
+        worker: StubWorker,
+        d: CentralizedDissemination,
+    }
+    use crate::node::NodeInfo;
+
+    fn rig(me: &str, live: &[&str]) -> Rig {
+        let inf = info(spec(me));
+        let ns: Vec<NodeId> = live.iter().map(|n| nid(n)).collect();
+        Rig {
+            d: CentralizedDissemination::new(nid("coord")),
+            mem: StubMembership::new(&ns, &ns),
+            worker: StubWorker(Status { spec: spec(me), free_gpus: vec![2], incarnation: 1, version: 1, observed_at: 0.0 }),
+            info: inf,
+        }
+    }
+    impl Rig {
+        fn send(&mut self, ev: Event, now: f64) -> Vec<Action> {
+            let mut out = Vec::new();
+            let ctx = self.info.ctx(Some(&self.mem), Some(&self.worker));
+            self.d.handle(&ev, now, &ctx, &mut out);
+            out
+        }
+        fn recv(&mut self, from: &str, msg: impl Into<Message>) -> Vec<Action> {
+            self.send(Event::Received { sender: nid(from), msg: msg.into() }, 0.0)
+        }
+    }
+
+    #[test]
+    fn worker_reports_to_coordinator_on_boot_and_report_status() {
+        let mut r = rig("w1", &["coord", "w1"]);
+        for ev in [Event::Boot, Event::Received { sender: nid("w1"), msg: ReportStatus {}.into() }] {
+            let out = r.send(ev, 1.0);
+            match &out[..] {
+                [Action::Send { to, msg: Message::StatusPush(p) }] => {
+                    assert_eq!(*to, nid("coord"));
+                    assert_eq!(p.statuses.len(), 1);
+                }
+                o => panic!("{o:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn coordinator_keeps_newest_filters_live_and_notifies() {
+        let mut r = rig("coord", &["coord", "w1", "w2"]);
+        let cap = |a: &[Action]| a.iter().any(|x| matches!(x, Action::Send { msg: Message::CapacityAvailable(_), .. }));
+        let push = |ss: Vec<Arc<Status>>| StatusPush { statuses: ss };
+        assert!(cap(&r.recv("w2", push(vec![record("w2", 1, 0, 0.0, 1)]))));
+        assert!(cap(&r.recv("w1", push(vec![record("w1", 1, 1, 0.0, 1), record("w3", 1, 1, 0.0, 1)]))));
+        // Older or equal versions are ignored; fewer free GPUs give no notice.
+        assert!(!cap(&r.recv("w1", push(vec![record("w1", 1, 2, 0.0, 1)]))));
+        assert!(!cap(&r.recv("w1", push(vec![record("w1", 2, 0, 0.0, 1)]))));
+        assert!(cap(&r.recv("w1", push(vec![record("w1", 3, 2, 0.0, 1)]))));
+        assert_eq!(r.d.view_len(), 3);
+        let out = r.recv("sched", LookupRequest { lookup_id: Tag::new(nid("sched"), 1) });
+        match &out[..] {
+            [Action::Send { msg: Message::LookupReply(l), .. }] => {
+                // First-heard order (w2, w1); w3 is not live.
+                let ids: Vec<_> = l.candidates.iter().map(|s| s.node_id()).collect();
+                assert_eq!(ids, [nid("w2"), nid("w1")]);
+            }
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn coordinator_stores_its_own_status() {
+        let mut r = rig("coord", &["coord"]);
+        let out = r.send(Event::Boot, 0.0);
+        assert!(matches!(&out[..], [Action::Send { msg: Message::CapacityAvailable(_), .. }]));
+        assert_eq!(r.d.view_len(), 1);
+    }
+}
