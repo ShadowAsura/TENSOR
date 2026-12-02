@@ -362,8 +362,10 @@ fn peer_layout(
     if kind == "static" {
         let layout = text(options, "topology", "ring")?;
         let (mut members, mut links): (Option<OrdMap<NodeId, NodeSet>>, Option<OrdMap<NodeId, NodeSet>>) = (None, None);
+        // Hashed, not the file's order, which tends to group nodes by GPU type.
+        let order = topology::ring_order(ids.iter().copied(), seed);
         let neighborhoods = match layout {
-            "ring" => topology::ring_with_shortcuts(&ids, radius, seed)?,
+            "ring" => topology::ring_with_shortcuts(&order, radius, seed)?,
             "full" => topology::full_mesh(&ids),
             "cells" => {
                 let cells = cell_count(options)?;
@@ -393,7 +395,7 @@ fn peer_layout(
                 jitter,
             })
         } else {
-            Some(ForwardingSpec::Ring { order: Some(ids.clone()), seed, hold, jitter })
+            Some(ForwardingSpec::Ring { order: Some(order), seed, hold, jitter })
         };
         return Ok((Layout::Static { neighborhoods, members, links }, forwarding));
     }

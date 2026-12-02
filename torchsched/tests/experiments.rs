@@ -312,3 +312,17 @@ fn global_periodic_pushes_to_everyone_and_costs_more_than_the_ring() {
     assert!(ring.mean_node_statuses < 5.0);
     assert!(full.messages > ring.messages);
 }
+
+#[test]
+fn static_ring_is_hashed_not_grouped_by_gpu_type() {
+    let setup = Setup { l40_nodes: 12, a100_nodes: 12, ..Setup::default() };
+    let case = one(&setup, "gossip", "static");
+    let nodes = build_nodes(&case, 3).unwrap().nodes;
+    let order = torch::topology::ring_order(nodes.iter().map(|n| n.node_id()), 3);
+    for node in &nodes {
+        let at = order.iter().position(|&id| id == node.node_id()).unwrap();
+        for next in [order[(at + 1) % order.len()], order[(at + order.len() - 1) % order.len()]] {
+            assert!(node.membership.neighbors().contains(&next), "{} lacks {next}", node.node_id());
+        }
+    }
+}

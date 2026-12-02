@@ -332,7 +332,7 @@ fn placement_kind(name: &str) -> PlacementKind {
 /// Build a case's nodes, using ring forwarding for peer-to-peer designs.
 ///
 /// Static membership uses a fixed ring with shortcuts (or a full mesh)
-/// over the configured order. SWIM uses a stable ring over the live members
+/// in the hashed order of [`topology::ring_order`]. SWIM uses a stable ring over the live members
 /// (or a full mesh), with ring forwarding in the same hashed order; every
 /// node starts knowing the cluster. The cell designs split the cluster into
 /// `setup.cells()` cells, each a full mesh of its own (with its own SWIM, if
@@ -391,14 +391,17 @@ pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
             ForwardingSpec::Ring { order: None, seed, hold, jitter },
         )
     } else if case.membership == "static" {
+        // Hashed, as with SWIM: the configured order groups nodes by GPU type,
+        // which would make a job walk past every node of the wrong type.
+        let order = topology::ring_order(ids.iter().copied(), seed);
         let neighborhoods = if FULL_MESH_DESIGNS.contains(&case.design.as_str()) {
             topology::full_mesh(&ids)
         } else {
-            topology::ring_with_shortcuts(&ids, setup.radius, seed)?
+            topology::ring_with_shortcuts(&order, setup.radius, seed)?
         };
         (
             Layout::Static { neighborhoods, members: None, links: None },
-            ForwardingSpec::Ring { order: Some(ids.clone()), seed, hold, jitter },
+            ForwardingSpec::Ring { order: Some(order), seed, hold, jitter },
         )
     } else {
         return Err(format!("{} cannot use {:?} membership", case.design, case.membership));
