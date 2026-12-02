@@ -455,3 +455,49 @@ fn warmup_leaves_early_jobs_out_and_measures_the_steady_window() {
     assert!(trimmed.utilization > whole.utilization);
     assert!((trimmed.utilization - 0.7).abs() < 0.1, "{}", trimmed.utilization);
 }
+
+#[test]
+fn fleet_cluster_splits_nodes_by_share() {
+    assert_eq!(fleet_counts(100), [25, 25, 20, 15, 10, 5]);
+    assert_eq!(fleet_counts(384), [96, 96, 77, 58, 38, 19]);
+    assert_eq!(fleet_counts(12).iter().sum::<usize>(), 12);
+    let specs = fleet_cluster(100);
+    assert_eq!(specs.len(), 100);
+    assert!(specs.iter().all(|s| s.gpu_count() == 8));
+}
+
+#[test]
+fn a_trace_runs_on_every_placement_and_records_its_replay() {
+    let path = std::env::temp_dir().join(format!("torch-trace-{}.tsv", std::process::id()));
+    let lines: String = (0..20_000).map(|i| format!("{i}\t{}\t400\t100\n", [8, 32, 70][i % 3])).collect();
+    std::fs::write(&path, lines).unwrap();
+    let setup = Setup {
+        workload: "trace".into(),
+        trace: path.to_str().unwrap().into(),
+        fleet_nodes: 24,
+        load: Some(0.5),
+        duration: 20.0,
+        warmup: 5.0,
+        ..Setup::default()
+    };
+    let cases = expand_cases(&setup, &["centralized", "gossip", "beehive"], &["backfill", "fastest"], &[], &["static"])
+        .unwrap();
+    for case in &cases {
+        let row = simulate(case, 1, None).unwrap();
+        assert_eq!((row.nodes, row.l40_nodes, row.completed), (24, None, row.jobs), "{}", case.design);
+        assert_eq!(row.trace_arrivals.as_deref(), Some("poisson"));
+        assert!(row.completion_time > row.delay && row.utilization > 0.0 && row.utilization <= 1.0);
+    }
+    let full = Setup { trace_arrivals: "full".into(), warmup: 0.0, time_limit: 1000.0, ..setup };
+    let row = simulate(&expand_cases(&full, &["centralized"], &["backfill"], &[], &["static"]).unwrap()[0], 1, None)
+        .unwrap();
+    assert_eq!((row.jobs, row.completed), (20_000, 20_000));
+    assert!((row.arrival_rate * row.duration.unwrap() - 20_000.0).abs() < 1e-6);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_trace_needs_its_file_and_a_load() {
+    let setup = Setup { workload: "trace".into(), ..Setup::default() };
+    assert!(setup.validate().is_err());
+}

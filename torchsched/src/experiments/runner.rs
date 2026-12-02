@@ -20,7 +20,10 @@ use crate::runtime::sim::{ServiceModel, Simulator};
 use crate::topology;
 use crate::types::{GpuGroup, NodeSpec};
 use crate::util::{FxMap, FxSet};
-use crate::workloads::{heterogeneous_workload, ingress_order, mean_gpu_seconds, poisson_workload, PROFILES};
+use crate::workloads::{
+    heterogeneous_workload, ingress_order, load_trace, mean_gpu_seconds, poisson_workload, Arrivals, Replay, FLEET,
+    FLEET_NODE_GPUS, PROFILES,
+};
 
 pub const DESIGNS: [&str; 6] = ["centralized", "global-gossip", "gossip", "periodic", "sampling", "beehive"];
 /// Each runs its base design (the name after "cells-") inside linked cells.
@@ -41,7 +44,7 @@ pub const ALL_DESIGNS: [&str; 11] = [
     "cells-beehive",
     GLOBAL_PERIODIC,
 ];
-pub const PLACEMENTS: [&str; 3] = ["strict", "backfill", "sia"];
+pub const PLACEMENTS: [&str; 4] = ["strict", "backfill", "sia", "fastest"];
 pub const DEFAULT_PLACEMENTS: [&str; 2] = ["strict", "backfill"];
 /// "dynamic" is SWIM for peer-to-peer designs and the registry for centralized.
 pub const MEMBERSHIPS: [&str; 2] = ["static", "dynamic"];
@@ -131,6 +134,14 @@ pub struct Setup {
     pub warmup: f64,
     pub l40_nodes: usize,
     pub a100_nodes: usize,
+    /// Cluster size of the "trace" workload, split over `FLEET` by share.
+    pub fleet_nodes: usize,
+    /// The trace file of the "trace" workload.
+    pub trace: String,
+    /// "poisson" or "full": see [`Arrivals`].
+    pub trace_arrivals: String,
+    /// Speed gained each time a model is split over twice as many GPUs.
+    pub parallel_speedup: f64,
     pub latency: f64,
     pub interval: f64,
     pub max_staleness: f64,
@@ -167,6 +178,10 @@ impl Default for Setup {
             warmup: 0.0,
             l40_nodes: 6,
             a100_nodes: 6,
+            fleet_nodes: 12,
+            trace: String::new(),
+            trace_arrivals: "poisson".into(),
+            parallel_speedup: 1.8,
             latency: 0.02,
             interval: 0.5,
             max_staleness: 3.0,
@@ -191,7 +206,7 @@ impl Default for Setup {
 
 impl Setup {
     pub fn validate(&self) -> Result<(), String> {
-        if self.workload != "legacy" && self.workload != "heterogeneous" {
+        if !["legacy", "heterogeneous", "trace"].contains(&self.workload.as_str()) {
             return Err(format!("unknown workload {:?}", self.workload));
         }
         if self.jobs < 1 {
@@ -200,14 +215,24 @@ impl Setup {
         if self.arrival_rate <= 0.0 {
             return Err("arrival_rate must be positive".into());
         }
-        if self.l40_nodes + self.a100_nodes < 1 {
+        if self.nodes() < 1 {
             return Err("the cluster needs at least one worker".into());
         }
-        let specs = cluster(self.l40_nodes, self.a100_nodes);
-        let groups: Vec<&GpuGroup> = specs.iter().flat_map(|s| s.gpus.iter()).collect();
-        for (gpu_count, min_vram, _, _) in PROFILES {
-            if !groups.iter().any(|g| gpu_count <= g.count && min_vram <= g.vram_gb) {
-                return Err("the cluster cannot run every workload profile".into());
+        if self.traced() {
+            if self.trace.is_empty() || self.load.is_none() {
+                return Err("the trace workload needs a trace file and a load".into());
+            }
+            Arrivals::parse(&self.trace_arrivals)?;
+            if !(1.0..=2.0).contains(&self.parallel_speedup) {
+                return Err("parallel_speedup must be between 1 and 2".into());
+            }
+        } else {
+            let specs = self.specs();
+            let groups: Vec<&GpuGroup> = specs.iter().flat_map(|s| s.gpus.iter()).collect();
+            for (gpu_count, min_vram, _, _) in PROFILES {
+                if !groups.iter().any(|g| gpu_count <= g.count && min_vram <= g.vram_gb) {
+                    return Err("the cluster cannot run every workload profile".into());
+                }
             }
         }
         for v in [
@@ -277,11 +302,16 @@ impl Setup {
     }
 
     /// With `load` set, derive `arrival_rate` from the cluster's GPUs and
-    /// the job mix, and `jobs` from `duration`. The load is nominal: it
-    /// assumes work splits over GPU types in proportion to their numbers.
+    /// the job mix, and `jobs` from `duration`. The load is nominal: for the
+    /// two-type workloads it assumes work splits over GPU types in proportion
+    /// to their numbers. A trace derives them from its own requests instead
+    /// (see [`Setup::replay`]).
     pub fn apply_load(&mut self) {
         let Some(load) = self.load else { return };
-        let specs = cluster(self.l40_nodes, self.a100_nodes);
+        if self.traced() {
+            return;
+        }
+        let specs = self.specs();
         let gpus: u32 = specs.iter().map(|s| s.gpu_count()).sum();
         let a100: u32 = specs[self.l40_nodes..].iter().map(|s| s.gpu_count()).sum();
         let per_job = mean_gpu_seconds(self.workload == "heterogeneous", a100 as f64 / gpus as f64);
@@ -302,12 +332,40 @@ impl Setup {
 
     /// How many cells the cell designs split the cluster into.
     pub fn cells(&self) -> usize {
-        let n = (self.l40_nodes + self.a100_nodes) as f64 / self.cell_size as f64;
+        let n = self.nodes() as f64 / self.cell_size as f64;
         (n.round_ties_even() as usize).max(1)
     }
 
     pub fn nodes(&self) -> usize {
-        self.l40_nodes + self.a100_nodes
+        if self.traced() {
+            self.fleet_nodes
+        } else {
+            self.l40_nodes + self.a100_nodes
+        }
+    }
+
+    pub fn traced(&self) -> bool {
+        self.workload == "trace"
+    }
+
+    /// How the trace is replayed (the setup must be valid and traced).
+    pub fn replay(&self) -> Replay {
+        Replay {
+            nodes: fleet_counts(self.fleet_nodes),
+            speedup: self.parallel_speedup,
+            load: self.load.expect("a trace has a load"),
+            duration: self.duration,
+            arrivals: Arrivals::parse(&self.trace_arrivals).expect("validated arrivals"),
+        }
+    }
+
+    /// The cluster's workers.
+    pub fn specs(&self) -> Vec<NodeSpec> {
+        if self.traced() {
+            fleet_cluster(self.fleet_nodes)
+        } else {
+            cluster(self.l40_nodes, self.a100_nodes)
+        }
     }
 }
 
@@ -366,6 +424,34 @@ pub fn cluster(l40_nodes: usize, a100_nodes: usize) -> Vec<NodeSpec> {
     out
 }
 
+/// How many of `nodes` each `FLEET` model gets: its share, with the leftover
+/// nodes going to the largest remainders.
+pub fn fleet_counts(nodes: usize) -> [usize; 6] {
+    let exact = FLEET.map(|m| m.share * nodes as f64);
+    let mut counts = exact.map(|x| (x + 1e-9) as usize);
+    let mut by_remainder: Vec<usize> = (0..FLEET.len()).collect();
+    by_remainder.sort_by(|&a, &b| (exact[b] - counts[b] as f64).total_cmp(&(exact[a] - counts[a] as f64)));
+    let left = nodes - counts.iter().sum::<usize>();
+    for &i in by_remainder.iter().take(left) {
+        counts[i] += 1;
+    }
+    counts
+}
+
+/// The six-type cluster: `FLEET_NODE_GPUS`-GPU nodes named like "t4-1".
+pub fn fleet_cluster(nodes: usize) -> Vec<NodeSpec> {
+    let mut out = Vec::with_capacity(nodes);
+    for (m, count) in FLEET.iter().zip(fleet_counts(nodes)) {
+        for i in 0..count {
+            let gpu_type = crate::types::ids::GpuType::new(m.name);
+            let group = GpuGroup::new(gpu_type, FLEET_NODE_GPUS, m.vram_gb).expect("valid group");
+            let name = format!("{}-{}", m.name.to_lowercase(), i + 1);
+            out.push(NodeSpec::checked(NodeId::new(&name), vec![group]).expect("valid spec"));
+        }
+    }
+    out
+}
+
 /// A cluster ready to simulate, plus the builder for nodes that join later
 /// (only with dynamic membership).
 pub struct Built {
@@ -376,6 +462,7 @@ pub struct Built {
 fn placement_kind(name: &str) -> PlacementKind {
     match name {
         "sia" => PlacementKind::Sia,
+        "fastest" => PlacementKind::Fastest,
         "backfill" => PlacementKind::Backfill,
         _ => PlacementKind::Strict,
     }
@@ -391,7 +478,7 @@ fn placement_kind(name: &str) -> PlacementKind {
 /// (`setup.cell_topology`; with its own SWIM, if dynamic), linked through a few contacts per neighboring cell.
 pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
     let setup = &case.setup;
-    let specs = cluster(setup.l40_nodes, setup.a100_nodes);
+    let specs = setup.specs();
     let placement = placement_kind(&case.placement);
     if case.design == "centralized" {
         let membership = match case.membership.as_str() {
@@ -519,8 +606,11 @@ pub struct Row {
     /// None unless `load` is set.
     pub duration: Option<f64>,
     pub warmup: f64,
-    pub l40_nodes: usize,
-    pub a100_nodes: usize,
+    /// Workers in the cluster.
+    pub nodes: usize,
+    /// None for the trace workload, as is `a100_nodes`.
+    pub l40_nodes: Option<usize>,
+    pub a100_nodes: Option<usize>,
     pub latency: f64,
     pub interval: f64,
     pub max_staleness: f64,
@@ -542,6 +632,9 @@ pub struct Row {
     pub service_status: f64,
     pub time_limit: f64,
     pub workload: String,
+    /// None unless the workload is a trace, as is `parallel_speedup`.
+    pub trace_arrivals: Option<String>,
+    pub parallel_speedup: Option<f64>,
     pub completed: usize,
     /// Completed jobs the delay and completion times cover.
     pub measured: usize,
@@ -573,7 +666,7 @@ pub struct Row {
 }
 
 /// The columns of `rows.csv` (experiments/stats.py `ROW_FIELDS`).
-pub const ROW_FIELDS: [&str; 52] = [
+pub const ROW_FIELDS: [&str; 55] = [
     "case_index",
     "design",
     "placement",
@@ -586,6 +679,7 @@ pub const ROW_FIELDS: [&str; 52] = [
     "load",
     "duration",
     "warmup",
+    "nodes",
     "l40_nodes",
     "a100_nodes",
     "latency",
@@ -602,6 +696,8 @@ pub const ROW_FIELDS: [&str; 52] = [
     "service_status",
     "time_limit",
     "workload",
+    "trace_arrivals",
+    "parallel_speedup",
     "completed",
     "measured",
     "lost",
@@ -679,10 +775,10 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         .then(|| ServiceModel { per_event: setup.service_event, per_status: setup.service_status });
     let Built { nodes, joiner } = build_nodes(case, seed)?;
     let mut sim = Simulator::new(nodes, setup.latency, seed, service);
-    let workload = if setup.workload == "heterogeneous" {
-        heterogeneous_workload(seed, setup.jobs, setup.arrival_rate)
-    } else {
-        poisson_workload(seed, setup.jobs, setup.arrival_rate)
+    let workload = match setup.workload.as_str() {
+        "trace" => load_trace(&setup.trace)?.workload(seed, &setup.replay())?,
+        "heterogeneous" => heterogeneous_workload(seed, setup.jobs, setup.arrival_rate),
+        _ => poisson_workload(seed, setup.jobs, setup.arrival_rate),
     };
     let mut ids: Vec<NodeId> = sim.nodes.keys().copied().collect();
     let workers: Vec<NodeId> = ids.iter().copied().filter(|n| n.name() != "coordinator").collect();
@@ -716,8 +812,9 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         });
         sim.apply(r, build.as_ref().map(|b| b as &dyn Fn(&NodeSpec) -> Node), 2.0).map_err(|e| e.0)?;
     }
-    let time_limit = setup.time_limit;
-    sim.run(Some(time_limit), true);
+    let last_arrival = workload.last().expect("a workload has jobs").at;
+    let full = setup.traced() && setup.trace_arrivals == "full";
+    sim.run(Some(setup.time_limit + if full { last_arrival } else { 0.0 }), true);
     let result = &sim.result;
 
     let mut started: FxMap<JobId, f64> = FxMap::default();
@@ -766,7 +863,7 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
     let first_arrival = kept.iter().map(|j| arrivals[j]).fold(f64::INFINITY, f64::min);
     let makespan = result.end_time - first_arrival;
     let busy_gpu_seconds: f64 = result.executions.iter().map(|e| e.gpu_count as f64 * (e.end - e.start)).sum();
-    let gpu_capacity: u32 = cluster(setup.l40_nodes, setup.a100_nodes).iter().map(|s| s.gpu_count()).sum();
+    let gpu_capacity: u32 = setup.specs().iter().map(|s| s.gpu_count()).sum();
     let mut utilization = busy_gpu_seconds / (gpu_capacity as f64 * makespan);
     let mut throughput = completed.len() as f64 / makespan;
     if setup.warmup > 0.0 {
@@ -798,13 +895,18 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         sweep: case.sweep.clone(),
         value: case.value,
         seed,
-        jobs: setup.jobs,
-        arrival_rate: setup.arrival_rate,
+        jobs: workload.len(),
+        arrival_rate: if setup.traced() {
+            workload.len() as f64 / if full { last_arrival } else { setup.duration }
+        } else {
+            setup.arrival_rate
+        },
         load: setup.load,
-        duration: setup.load.map(|_| setup.duration),
+        duration: setup.load.map(|_| if full { last_arrival } else { setup.duration }),
         warmup: setup.warmup,
-        l40_nodes: setup.l40_nodes,
-        a100_nodes: setup.a100_nodes,
+        nodes: setup.nodes(),
+        l40_nodes: (!setup.traced()).then_some(setup.l40_nodes),
+        a100_nodes: (!setup.traced()).then_some(setup.a100_nodes),
         latency: setup.latency,
         interval: setup.interval,
         max_staleness: setup.max_staleness,
@@ -823,6 +925,8 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         service_status: setup.service_status,
         time_limit: setup.time_limit,
         workload: setup.workload.clone(),
+        trace_arrivals: setup.traced().then(|| setup.trace_arrivals.clone()),
+        parallel_speedup: setup.traced().then_some(setup.parallel_speedup),
         completed: completed.len(),
         measured: measured.len(),
         delay: mean(&delays),
@@ -881,7 +985,7 @@ pub fn current_value(setup: &Setup, parameter: &str, design: &str) -> f64 {
 
 /// The setup with one sweep parameter changed.
 ///
-/// `nodes` resizes the cluster keeping its L40/A100 ratio. With
+/// `nodes` resizes the cluster keeping its mix of GPU types. With
 /// `scale_load`, it also scales `jobs` and `arrival_rate` by the same factor.
 pub fn vary(setup: &Setup, parameter: &str, value: f64) -> Setup {
     let mut s = setup.clone();
@@ -889,9 +993,13 @@ pub fn vary(setup: &Setup, parameter: &str, value: f64) -> Setup {
         "nodes" => {
             let base = setup.nodes();
             let total = value as usize;
-            let l40 = (total as f64 * setup.l40_nodes as f64 / base as f64).round_ties_even() as usize;
-            s.l40_nodes = l40;
-            s.a100_nodes = total - l40;
+            if setup.traced() {
+                s.fleet_nodes = total;
+            } else {
+                let l40 = (total as f64 * setup.l40_nodes as f64 / base as f64).round_ties_even() as usize;
+                s.l40_nodes = l40;
+                s.a100_nodes = total - l40;
+            }
             if setup.scale_load {
                 s.jobs = ((setup.jobs as f64 * total as f64 / base as f64).round_ties_even() as usize).max(1);
                 s.arrival_rate = setup.arrival_rate * total as f64 / base as f64;

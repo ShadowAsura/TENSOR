@@ -111,7 +111,7 @@ fn run() -> (u64, f64, usize) {
         job_id: JobId::new("job-1"),
         gpu_count: 1,
         min_vram_gb: 1.0,
-        runtime_by_gpu: vec![(GpuType::new("L40"), 3.0)],
+        runtime_by_gpu: vec![(GpuType::new("L40"), 3.0)], gpus_by_type: Vec::new(),
     });
     sim.submit(job, 0.5, ids[0]);
     sim.crash(ids[1], 2.5, Some(4.0));
@@ -137,7 +137,7 @@ fn execution_recorded_and_job_completes() {
         job_id: JobId::new("job-1"),
         gpu_count: 1,
         min_vram_gb: 1.0,
-        runtime_by_gpu: vec![(GpuType::new("L40"), 3.0)],
+        runtime_by_gpu: vec![(GpuType::new("L40"), 3.0)], gpus_by_type: Vec::new(),
     });
     sim.submit(job, 0.5, ids[0]);
     let r = sim.run(Some(100.0), true);

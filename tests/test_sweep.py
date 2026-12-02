@@ -28,6 +28,7 @@ from experiments.stats import (
     summarize,
     sweeps_in,
 )
+from experiments import prepare_trace
 from experiments.paired import paired_differences
 from experiments.sweep import find_binary, write_outputs
 
@@ -202,3 +203,20 @@ def test_paired_differences_against_a_chosen_design_and_across_runs():
     ring, full = paired_rows("cells-gossip", [3.0, 4.0]), paired_rows("cells-gossip", [2.0, 2.0])
     (record,) = paired_differences(ring, full)
     assert (record["reference"], record["delay_diff"]) == ("cells-gossip", 1.5)
+
+
+def test_prepare_trace_keeps_sized_requests_in_time_order():
+    def record(at, model, tokens_in=10, tokens_out=5):
+        return json.dumps({"created_at": at, "model": model, "reported_token_input": tokens_in,
+                           "reported_token_output": tokens_out})
+
+    rows, dropped = prepare_trace.convert([
+        record("2025-01-01T00:00:02.000Z", "meta-llama/Llama-3.3-70B-Instruct"),
+        record("2025-01-01T00:00:01.000Z", "swissai/apertus3-8b-6.3T-sft"),
+        record("2025-01-01T00:00:03.000Z", "some-model"),
+        record("2025-01-01T00:00:04.000Z", "Llama-405B"),
+        record("2025-01-01T00:00:05.000Z", "Qwen3-32B", tokens_out=-1),
+        record("\\N", "Qwen3-32B"),
+    ], max_billions=200)
+    assert [row[1] for row in rows] == [8.0, 70.0]
+    assert dropped == {"no usable model size": 2, "no token counts": 1, "no timestamp": 1}

@@ -31,7 +31,7 @@ pub fn job(name: &str, gpus: u32, vram: f64, runtimes: &[(&str, f64)]) -> Arc<Jo
         job_id: JobId::new(name),
         gpu_count: gpus,
         min_vram_gb: vram,
-        runtime_by_gpu: runtimes.iter().map(|(t, r)| (GpuType::new(t), *r)).collect(),
+        runtime_by_gpu: runtimes.iter().map(|(t, r)| (GpuType::new(t), *r)).collect(), gpus_by_type: Vec::new(),
     })
 }
 

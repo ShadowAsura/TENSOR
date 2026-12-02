@@ -74,7 +74,7 @@ fn sia_runs_complete_every_job_for_every_peer_design_and_are_deterministic() {
 fn sia_is_selectable_by_the_both_and_all_placement_sets() {
     assert!(PLACEMENTS.contains(&"sia") && !DEFAULT_PLACEMENTS.contains(&"sia"));
     let cases = expand_cases(&tiny(), &["centralized"], &PLACEMENTS, &[], &["static"]).unwrap();
-    assert_eq!(cases.iter().map(|c| c.placement.as_str()).collect::<Vec<_>>(), vec!["strict", "backfill", "sia"]);
+    assert_eq!(cases.iter().map(|c| c.placement.as_str()).collect::<Vec<_>>(), vec!["strict", "backfill", "sia", "fastest"]);
     assert!(expand_cases(&tiny(), &["centralized"], &["nonsense"], &[], &["static"]).is_err());
 }
 

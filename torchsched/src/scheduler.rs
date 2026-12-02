@@ -478,7 +478,7 @@ fn has_room(job: &Job, candidates: &[Arc<Status>], offsets: &[usize], free: &[u3
             .gpus
             .iter()
             .enumerate()
-            .any(|(gi, group)| job.can_use(group) && free[offsets[ci] + gi] >= job.gpu_count)
+            .any(|(gi, group)| job.can_use(group) && free[offsets[ci] + gi] >= job.gpus_on(group.gpu_type))
     })
 }
 
@@ -742,7 +742,7 @@ impl<H: Hooks> Scheduler<H> {
         }
         for a in plan {
             let ci = st.cand_idx[&a.node_id];
-            let need = st.jobs[&a.job_id].job.gpu_count;
+            let need = st.jobs[&a.job_id].job.gpus_on(candidates[ci].spec.gpus[a.group].gpu_type);
             let slot = &mut free[offsets[ci] + a.group];
             *slot = slot.saturating_sub(need); // saturate: only `>= gpu_count` matters
         }
@@ -807,7 +807,7 @@ impl<H: Hooks> Scheduler<H> {
             t.group = Some(group);
             State::set_phase_of(&mut st.n_pending, t, Phase::Starting);
             t.reservation_id = Some(reservation_id);
-            let gpu_count = t.job.gpu_count;
+            let gpu_count = t.job.gpus_on(t.gpu_type.expect("reserving job has a gpu type"));
             st.by_reservation
                 .insert(reservation_id, Held { job_id, worker: sender, group, gpu_count, incarnation: order_key.0 });
             // Assume the reservation only now, keyed to the grant's version.
@@ -857,7 +857,7 @@ impl<H: Hooks> Scheduler<H> {
             worker: t.worker.expect("running job has a worker"),
             group: t.group.expect("running job has a group"),
             gpu_type: t.gpu_type.expect("running job has a gpu type"),
-            gpu_count: t.job.gpu_count,
+            gpu_count: t.job.gpus_on(t.gpu_type.expect("running job has a gpu type")),
         }));
         if let Some(hb) = st.heartbeat_timeout {
             if !st.liveness_armed {
@@ -1154,8 +1154,9 @@ mod tests {
             'jobs: for job in pending {
                 for (ci, s) in candidates.iter().enumerate() {
                     for gi in s.fitting_groups(job) {
-                        if free[ci][gi] >= job.gpu_count {
-                            free[ci][gi] -= job.gpu_count;
+                        let need = job.gpus_on(s.spec.gpus[gi].gpu_type);
+                        if free[ci][gi] >= need {
+                            free[ci][gi] -= need;
                             plan.push(Assignment { job_id: job.job_id, node_id: s.node_id(), group: gi });
                             continue 'jobs;
                         }
@@ -1201,7 +1202,7 @@ mod tests {
         Tag::new(n(node), i)
     }
     fn job(id: &str, gpus: u32) -> Arc<Job> {
-        Arc::new(Job { job_id: JobId::new(id), gpu_count: gpus, min_vram_gb: 40.0, runtime_by_gpu: vec![(GpuType::new("A100"), 1.0)] })
+        Arc::new(Job { job_id: JobId::new(id), gpu_count: gpus, min_vram_gb: 40.0, runtime_by_gpu: vec![(GpuType::new("A100"), 1.0)], gpus_by_type: Vec::new() })
     }
     fn spec(id: &str, count: u32) -> NodeSpec {
         NodeSpec::new(n(id), vec![GpuGroup { gpu_type: GpuType::new("A100"), count, vram_gb: 80.0 }])

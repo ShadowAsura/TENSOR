@@ -14,3 +14,4 @@ htmlcov/
 .idea/
 .vscode/
 torchsched/target/
+results/pilot

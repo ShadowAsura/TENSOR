@@ -23,14 +23,14 @@ impl FirstFit {
         FirstFit { backfill }
     }
 
-    fn first_fit(job: &Job, candidates: &[Arc<Status>], free: &FxMap<NodeId, Vec<u32>>) -> Option<Assignment> {
-        let need = job.gpu_count;
+    fn first_fit(job: &Job, candidates: &[Arc<Status>], free: &FxMap<NodeId, Vec<u32>>) -> Option<(Assignment, u32)> {
         for status in candidates {
             let room = &free[&status.node_id()];
             for (index, group) in status.spec.gpus.iter().enumerate() {
                 // the cheap capacity check first: most groups are full
+                let need = job.gpus_on(group.gpu_type);
                 if room[index] >= need && job.can_use(group) {
-                    return Some(Assignment { job_id: job.job_id, node_id: status.node_id(), group: index });
+                    return Some((Assignment { job_id: job.job_id, node_id: status.node_id(), group: index }, need));
                 }
             }
         }
@@ -38,7 +38,14 @@ impl FirstFit {
     }
 }
 
-type JobKey = (u32, u64, Vec<GpuType>);
+pub(super) type JobKey = (u32, u64, Vec<(GpuType, u32)>);
+
+/// What decides whether a job fits somewhere.
+pub(super) fn requirements(job: &Job) -> JobKey {
+    let mut types: Vec<(GpuType, u32)> = job.runtime_by_gpu.iter().map(|(t, _)| (*t, job.gpus_on(*t))).collect();
+    types.sort();
+    (job.gpu_count, job.min_vram_gb.to_bits(), types)
+}
 
 impl PlacementPolicy for FirstFit {
     fn name(&self) -> &'static str {
@@ -59,19 +66,15 @@ impl PlacementPolicy for FirstFit {
         let mut unplaceable: FxSet<JobKey> = FxSet::default();
         let mut assignments = Vec::new();
         for job in pending {
-            let key = || -> JobKey {
-                let mut types: Vec<GpuType> = job.runtime_by_gpu.iter().map(|(t, _)| *t).collect();
-                types.sort();
-                (job.gpu_count, job.min_vram_gb.to_bits(), types)
-            };
+            let key = || requirements(job);
             let placed = if self.backfill && unplaceable.contains(&key()) {
                 None
             } else {
                 Self::first_fit(job, candidates, &free)
             };
             match placed {
-                Some(a) => {
-                    free.get_mut(&a.node_id).unwrap()[a.group] -= job.gpu_count;
+                Some((a, need)) => {
+                    free.get_mut(&a.node_id).unwrap()[a.group] -= need;
                     assignments.push(a);
                 }
                 None if !self.backfill => break,
@@ -107,7 +110,7 @@ mod tests {
             job_id: crate::types::ids::JobId::new(id),
             gpu_count: n,
             min_vram_gb: vram,
-            runtime_by_gpu: rt.iter().map(|(t, r)| (GpuType::new(t), *r)).collect(),
+            runtime_by_gpu: rt.iter().map(|(t, r)| (GpuType::new(t), *r)).collect(), gpus_by_type: Vec::new(),
         })
     }
 

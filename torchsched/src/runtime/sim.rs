@@ -176,7 +176,7 @@ pub struct Simulator {
     timers: FxMap<(NodeId, TimerKey), u64>,
     /// Submitted jobs not yet completed or failed.
     unfinished: OrdSet<JobId>,
-    running: FxMap<(NodeId, ReservationId), (Arc<Job>, GroupIndex, f64)>,
+    running: FxMap<(NodeId, ReservationId), (Arc<Job>, GroupIndex, u32, f64)>,
     down: OrdSet<NodeId>,
     busy: FxMap<NodeId, f64>,
     buf: Vec<Action>,
@@ -418,7 +418,8 @@ impl Simulator {
                 }
                 Action::Execute { reservation_id, job, group, gpu_type } => {
                     let runtime = job.runtime_on(gpu_type).expect("job runs on its group's GPU type");
-                    self.running.insert((node_id, reservation_id), (job, group, self.now));
+                    let gpus = job.gpus_on(gpu_type);
+                    self.running.insert((node_id, reservation_id), (job, group, gpus, self.now));
                     self.schedule(
                         self.now + runtime,
                         node_id,
@@ -438,12 +439,12 @@ impl Simulator {
     }
 
     fn record_execution(&mut self, node_id: NodeId, reservation_id: ReservationId, interrupted: bool) {
-        let (job, group, start) = self.running.remove(&(node_id, reservation_id)).unwrap();
+        let (job, group, gpu_count, start) = self.running.remove(&(node_id, reservation_id)).unwrap();
         self.result.executions.push(Execution {
             node_id,
             job_id: job.job_id,
             group,
-            gpu_count: job.gpu_count,
+            gpu_count,
             start,
             end: self.now,
             interrupted,

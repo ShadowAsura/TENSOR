@@ -114,7 +114,7 @@ mod tests {
         s
     }
     fn job() -> Job {
-        Job { job_id: JobId::new("j"), gpu_count: 1, min_vram_gb: 1.0, runtime_by_gpu: vec![(GpuType::new("A100"), 1.0)] }
+        Job { job_id: JobId::new("j"), gpu_count: 1, min_vram_gb: 1.0, runtime_by_gpu: vec![(GpuType::new("A100"), 1.0)], gpus_by_type: Vec::new() }
     }
     fn ids(n: usize) -> Vec<NodeId> {
         (0..n).map(|i| NodeId::new(&format!("n{i}"))).collect()

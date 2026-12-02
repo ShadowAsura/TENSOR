@@ -6,7 +6,7 @@
 //! {
 //!   "design": "centralized" | "gossip" | "periodic" | "sampling" | "beehive",
 //!   "seed": 0, "lease_seconds": 30,
-//!   "placement": {"kind": "first-fit" | "sia", "backfill": false},
+//!   "placement": {"kind": "first-fit" | "sia" | "fastest", "backfill": false},
 //!   "workers": [{"id": "w1", "gpus": [{"gpu_type": "A100", "count": 2, "vram_gb": 80}]}],
 //!   "joiners": [same form as workers],        // dynamic membership only
 //!   "addresses": {"w1": "http://w1:8000"},
@@ -130,6 +130,7 @@ pub fn from_config(config: &Value, include_joiners: bool) -> Result<Vec<Node>> {
             Some(v) => return Err(format!("backfill must be a boolean, got {v}")),
         },
         "sia" => PlacementKind::Sia,
+        "fastest" => PlacementKind::Fastest,
         other => return Err(format!("unknown placement kind {other:?}")),
     };
     let mut workers = specs(config.get("workers"))?;

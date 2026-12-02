@@ -618,7 +618,7 @@ mod tests {
         NodeSpec::new(n(node), vec![GpuGroup { gpu_type: GpuType::new(kind), count: 2, vram_gb: vram }])
     }
     fn job(id: &str, vram: f64, rt: f64) -> Arc<Job> {
-        Arc::new(Job { job_id: JobId::new(id), gpu_count: 1, min_vram_gb: vram, runtime_by_gpu: vec![(GpuType::new("A100"), rt)] })
+        Arc::new(Job { job_id: JobId::new(id), gpu_count: 1, min_vram_gb: vram, runtime_by_gpu: vec![(GpuType::new("A100"), rt)], gpus_by_type: Vec::new() })
     }
 
     /// A node's scheduler and worker, driven by hand (what `Node` routes).

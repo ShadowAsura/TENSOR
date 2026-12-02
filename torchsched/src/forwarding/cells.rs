@@ -182,7 +182,7 @@ mod tests {
         s
     }
     fn job() -> Job {
-        Job { job_id: JobId::new("j"), gpu_count: 1, min_vram_gb: 40.0, runtime_by_gpu: vec![(GpuType::new("H100"), 2.0)] }
+        Job { job_id: JobId::new("j"), gpu_count: 1, min_vram_gb: 40.0, runtime_by_gpu: vec![(GpuType::new("H100"), 2.0)], gpus_by_type: Vec::new() }
     }
     fn without(s: &NodeSet, x: NodeId) -> NodeSet {
         s.iter().copied().filter(|&n| n != x).collect()

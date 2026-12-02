@@ -62,6 +62,64 @@ python -m experiments.sweep --designs centralized gossip --placement all \
     --workload heterogeneous --seeds 30 --out results/sia
 ```
 
+`--placement fastest` is a cheap speed-aware alternative: backfill, taking the
+group with room that runs the job fastest. Beehive ignores it.
+
+### Serving trace on six GPU types
+
+`--workload trace` replays LLM requests as short jobs on a mixed cluster. It
+takes arrival times, token counts and model sizes from the
+[Swiss AI serving trace](https://huggingface.co/datasets/eth-easl/swissai-serving-trace)
+released with OpenTela. The trace is not part of this repository and its card
+gives only "other" as the license. Download `trace.jsonl` (7 GB), then:
+
+```sh
+python -m experiments.prepare_trace trace.jsonl trace.tsv
+python -m experiments.sweep --workload trace --trace trace.tsv --nodes 96 \
+    --load 0.9 --duration 120 --warmup 24 --placement fastest --out results/trace
+```
+
+**Cluster.** `--nodes N` 8-GPU nodes:
+
+| Type | VRAM | Share of nodes | Dense FP16/BF16 TFLOPS | Memory GB/s |
+| --- | --- | --- | --- | --- |
+| T4 | 16 GB | 25% | 65 | 320 |
+| A10G | 24 GB | 25% | 70 | 600 |
+| L40S | 48 GB | 20% | 362 | 864 |
+| A100 | 80 GB | 15% | 312 | 2039 |
+| H100 | 80 GB | 10% | 989 | 3350 |
+| B200 | 180 GB | 5% | 2250 | 7700 |
+
+**Jobs.** One request is one job holding its GPUs until done. A model of `P`
+billion parameters needs `1.2 * 2P` GB (16-bit weights plus a fifth for the
+KV cache), split over 1, 2, 4 or 8 GPUs of one node, so the GPU count depends
+on the type; a 70B model does not fit on T4s. On one GPU, each prompt token
+takes `2P * 1e9 / (TFLOPS * 1e12)` seconds and each output token
+`2P / bandwidth` seconds. Each doubling of GPUs multiplies speed by
+`--parallel-speedup` (default 1.8).
+
+**Arrivals.** `--trace-arrivals` picks one of two:
+
+* `poisson` (default, the main experiments): Poisson arrivals, each a request
+  drawn at random from the whole trace, much as OpenTela's evaluation drives
+  its system with Poisson arrivals and lengths taken from the trace. A seed
+  draws the same requests at every load.
+* `full` (final check): every request in order, all timestamps divided by one
+  factor so the average offered load is `--load`. Bursts and quiet spells
+  stay. Seeds change only placement and protocol randomness, `--duration` does
+  not apply, and `--time-limit` counts from the last arrival.
+
+**What is assumed.** Runtimes come from peak datasheet figures (A10G and B200
+from third-party listings), one request at a time: no batching, no model
+loading, and every node can serve every model that fits. The node shares,
+memory overhead and parallel speedup are choices. The trace's recorded
+latencies are not used.
+
+**Load.** It is set as if each job landed on its eligible GPUs in proportion
+to their numbers, checked for the most constrained set. Real placement gives
+slow GPUs fewer jobs, so measured utilization is well below `--load`, and
+`--load` may need to exceed 1 for queues to form. Report utilization with it.
+
 Runs of Sia-style placement use known fixed-size job runtimes as a throughput
 proxy, not training goodput. Solver wall time does not advance simulator time.
 

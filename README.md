@@ -45,6 +45,8 @@ workers still reject reservations based on stale information. It uses an
 integer solver with a 10,000-node search limit and falls back to first-fit
 backfill if no valid solution is available. The default remains first fit;
 `{"backfill": true}` continues to select first-fit backfill.
+`{"kind": "fastest"}` backfills too, but gives each job the GPU group in view
+that runs it fastest, without waiting for a faster one to free up.
 
 Every design tolerates lost messages and crashed nodes:
 

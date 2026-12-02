@@ -27,6 +27,7 @@ use crate::membership::coordinator::{CoordinatorConfig, CoordinatorMembership};
 use crate::membership::static_::StaticMembership;
 use crate::membership::swim::{CellsConfig, SwimConfig, SwimMembership};
 use crate::node::{Node, NodeInfo};
+use crate::placement::fastest_fit::FastestFit;
 use crate::placement::first_fit::FirstFit;
 use crate::placement::sia::SiaPlacement;
 use crate::scheduler::{Scheduler, SchedulerConfig};
@@ -126,6 +127,8 @@ pub enum PlacementKind {
     Strict,
     Backfill,
     Sia,
+    /// Backfill, taking the group that runs the job fastest.
+    Fastest,
 }
 
 impl PlacementKind {
@@ -134,6 +137,7 @@ impl PlacementKind {
             PlacementKind::Strict => Box::new(FirstFit::new(false)),
             PlacementKind::Backfill => Box::new(FirstFit::new(true)),
             PlacementKind::Sia => Box::new(SiaPlacement::new()),
+            PlacementKind::Fastest => Box::new(FastestFit),
         }
     }
 }

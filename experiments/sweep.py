@@ -54,7 +54,7 @@ from experiments.stats import (
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_HINT = "cargo build --release --manifest-path torchsched/Cargo.toml"
 DEFAULT_PLACEMENTS = ("strict", "backfill")
-ALL_PLACEMENTS = ("strict", "backfill", "sia")
+ALL_PLACEMENTS = ("strict", "backfill", "sia", "fastest")
 MEMBERSHIPS = ("static", "dynamic")
 
 
@@ -108,7 +108,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--designs", nargs="+", help="designs to compare (default: every design but "
         "the cell designs cells-gossip, cells-periodic, cells-sampling and "
         "cells-beehive, and global-periodic, periodic on a full mesh)")
-    add("--placement", choices=("strict", "backfill", "sia", "both", "all"), default="both",
+    add("--placement", choices=("strict", "backfill", "sia", "fastest", "both", "all"), default="both",
         help="placement queue discipline (default: both)")
     add("--membership", choices=("static", "dynamic", "both"), default="both",
         help="static membership, dynamic (SWIM for peer-to-peer designs, the "
@@ -116,7 +116,15 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--seeds", type=int, default=30, help="number of seeds")
     add("--first-seed", type=int, default=0)
     add("--jobs", type=int, help="jobs per seed (default 100)")
-    add("--workload", choices=("legacy", "heterogeneous"))
+    add("--workload", choices=("legacy", "heterogeneous", "trace"),
+        help="trace: a serving trace on six GPU types, sized with --nodes")
+    add("--nodes", type=int, help="cluster size with --workload trace")
+    add("--trace", help="the trace file (see experiments/prepare_trace.py)")
+    add("--trace-arrivals", choices=("poisson", "full"),
+        help="poisson (default): requests drawn at random with Poisson arrivals; "
+        "full: the whole trace sped up to offer --load")
+    add("--parallel-speedup", type=float,
+        help="speed gained per doubling of a model's GPUs (default 1.8)")
     add("--arrival-rate", type=float)
     add("--load", type=float, help="offered load as a share of GPU capacity; sets the "
         "arrival rate and job count for each cluster size")
@@ -170,7 +178,8 @@ def binary_arguments(args: argparse.Namespace) -> list[str]:
     out += ["--placement", args.placement, "--membership", args.membership]
     out += ["--seeds", str(args.seeds), "--first-seed", str(args.first_seed)]
     for name in (
-        "jobs", "workload", "arrival_rate", "load", "duration", "warmup", "l40_nodes", "a100_nodes", "latency",
+        "jobs", "workload", "trace", "trace_arrivals", "parallel_speedup", "arrival_rate", "load", "duration",
+        "warmup", "nodes", "l40_nodes", "a100_nodes", "latency",
         "interval", "max_staleness", "retry_interval", "radius", "sample_size",
         "cell_size", "contacts", "cell_hops", "cell_topology", "inner_radius",
         "service_event", "service_status",
@@ -207,7 +216,8 @@ def build_config(args: argparse.Namespace, rows: list[dict]) -> dict:
         **{
             key: first[key]
             for key in (
-                "jobs", "workload", "arrival_rate", "load", "duration", "warmup", "l40_nodes", "a100_nodes", "latency",
+                "jobs", "workload", "trace_arrivals", "parallel_speedup", "arrival_rate", "load", "duration", "warmup",
+                "nodes", "l40_nodes", "a100_nodes", "latency",
                 "interval", "max_staleness", "retry_interval", "radius", "sample_size",
                 "cell_size", "contacts", "cell_hops", "cell_topology", "inner_radius",
                 "forward_hold", "forward_jitter",
@@ -282,8 +292,6 @@ def write_baseline_charts(chart_dir: Path, summaries: list[dict]) -> list[str]:
 
 
 def baseline_value(summary: dict, parameter: str) -> float:
-    if parameter == "nodes":
-        return summary["l40_nodes"] + summary["a100_nodes"]
     return summary[parameter]
 
 
