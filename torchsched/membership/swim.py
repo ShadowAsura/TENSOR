@@ -19,6 +19,7 @@ from torchsched.types.messages import (
     Ack,
     Join,
     JoinReply,
+    JoinRedirect,
     MembershipChanged,
     Ping,
     PingReq,
@@ -96,7 +97,7 @@ class SwimMembership:
 
     name: ClassVar[str] = "membership"
     accepts: ClassVar[frozenset[type]] = frozenset(
-        {Ping, PingReq, Ack, Join, JoinReply}
+        {Ping, PingReq, Ack, Join, JoinReply, JoinRedirect}
     )
 
     def __init__(
@@ -108,6 +109,10 @@ class SwimMembership:
         seeds: Iterable[NodeId] = (),
         scope: Callable[[NodeId], bool] | None = None,
         links: Iterable[NodeId] = (),
+        cell_of: Callable[[NodeId], int] | None = None,
+        directory: Iterable[NodeId] = (),
+        directory_size: int = 8,
+        redirect_size: int = 3,
         period: float = 0.5,
         ping_timeout: float = 0.2,
         indirect_probes: int = 3,
@@ -126,10 +131,20 @@ class SwimMembership:
             raise ValueError("invalid SWIM parameters")
         if dead_probe_every < 1:
             raise ValueError("dead_probe_every must be at least 1")
+        if directory_size < 1 or redirect_size < 1:
+            raise ValueError("directory_size and redirect_size must be at least 1")
         self.ctx = ctx
         self.topology = topology
         self.scope = scope
         self._links = frozenset(links)
+        self.cell_of = cell_of
+        self.directory_size = directory_size
+        self.redirect_size = redirect_size
+        # cell -> members of other cells it knows of, oldest first
+        self._directory: dict[int, dict[NodeId, Member]] = {}
+        for node_id in directory:
+            if cell_of is not None and node_id != ctx.node_id:
+                self._remember(cell_of(node_id), Member(node_id, boot=0))
         self.introducers = tuple(i for i in introducers if i != ctx.node_id)
         self.period = period
         self.ping_timeout = ping_timeout
@@ -249,8 +264,12 @@ class SwimMembership:
                 self._merge(updates)
                 return self._acked(seq, target)
             case Received(sender, Join(member)):
+                if not self._in_scope(member.node_id):
+                    return self._redirect(sender, member)
                 self._merge((member,))
                 return [Send(sender, JoinReply(tuple(self._members.values())))]
+            case Received(_, JoinRedirect(cell, members)):
+                return self._redirected(cell, members)
             case Received(_, JoinReply(members)):
                 self._merge(members)
                 if self._joined:
@@ -359,6 +378,57 @@ class SwimMembership:
         me = self._members[self.ctx.node_id]
         actions: list[Action] = [Send(node, Join(me)) for node in self.introducers]
         actions.append(SetTimer(("join",), self.join_retry))
+        return actions
+
+    def _remember(self, cell: int, member: Member) -> None:
+        """
+        Note a member of another cell in the directory, newest last,
+        keeping at most `directory_size` per cell.
+        """
+        bucket = self._directory.setdefault(cell, {})
+        bucket.pop(member.node_id, None)
+        bucket[member.node_id] = member
+        while len(bucket) > self.directory_size:
+            del bucket[next(iter(bucket))]
+
+    def _redirect(self, sender: NodeId, member: Member) -> list[Action]:
+        """
+        A node from another cell asks to join. Remember it, and point it at
+        a few nodes of its own cell: from the directory, or this node's
+        links into that cell. A different few each time, so a joiner whose
+        first picks are down finds a live one on a retry.
+        """
+        if self.cell_of is None:
+            return []
+        cell = self.cell_of(member.node_id)
+        known = {
+            node_id: entry
+            for node_id, entry in self._directory.get(cell, {}).items()
+            if node_id != member.node_id
+        }
+        for node_id in sorted(self._links):
+            if self.cell_of(node_id) == cell and node_id != member.node_id:
+                known.setdefault(node_id, Member(node_id, boot=0))
+        self._remember(cell, member)
+        chosen = self._rng.sample(sorted(known), min(self.redirect_size, len(known)))
+        return [Send(sender, JoinRedirect(cell, tuple(known[node_id] for node_id in chosen)))]
+
+    def _redirected(self, cell: int, members: tuple[Member, ...]) -> list[Action]:
+        """
+        An introducer outside our cell named nodes of ours to join through.
+        None named: we are probably the first node in our cell. A redirect
+        is acted on even once joined, so two nodes that each found the cell
+        empty can still meet.
+        """
+        me = self._members[self.ctx.node_id]
+        if self.cell_of is None or cell != self.cell_of(self.ctx.node_id):
+            return []
+        fresh = [m for m in members if m.node_id not in self._members]
+        self._merge(fresh)
+        actions: list[Action] = [Send(m.node_id, Join(me)) for m in fresh]
+        if not members and not self._joined:
+            self._joined = True
+            actions.append(CancelTimer(("join",)))
         return actions
 
     def _leave(self) -> list[Action]:

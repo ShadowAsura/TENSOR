@@ -440,6 +440,13 @@ def swim(
     then means the first three seeds of the node's cell. It also gets up to
     `contacts` fixed links into each cell its own cell links to (within
     `cell_radius`), picked from `seeds` by `node_contacts`.
+
+    The `introducers` are the cluster's entry points, a short list every
+    node may be told. A node that is not in `seeds` (a joiner) also joins
+    through them, so it can join even if no initial worker shares its cell:
+    an introducer outside its cell points it at nodes of its own cell
+    (`JoinRedirect`), from a directory it keeps with a few initial workers of
+    every cell, plus every joiner it has seen.
     """
     if cells is None:
         return lambda ctx: SwimMembership(
@@ -449,6 +456,8 @@ def swim(
     groups = cell_groups(seeds, cells=cells, seed=cell_seed)
     if contacts < 1:
         raise ValueError("contacts must be positive")
+    initial = set(seeds)
+    entry_points = list(seeds[:3]) if introducers is None else list(introducers)
 
     def build(ctx: NodeContext) -> SwimMembership:
         known: dict[NodeId, bool] = {}
@@ -461,6 +470,13 @@ def swim(
 
         local = groups.get(mine, [])
         entry = local[:3] if introducers is None else [i for i in introducers if same_cell(i)]
+        if ctx.node_id not in initial:  # a joiner also joins through the entry points
+            entry = [*entry, *(i for i in entry_points if i not in entry)]
+        # An entry point knows a few initial workers of every other cell.
+        listed = (
+            [n for c, group in sorted(groups.items()) if c != mine for n in group[:3]]
+            if ctx.node_id in entry_points else []
+        )
         links = node_contacts(
             ctx.node_id, groups, cells=cells, radius=cell_radius, contacts=contacts,
             seed=cell_seed,
@@ -472,6 +488,8 @@ def swim(
             seeds=local,
             scope=same_cell,
             links=links,
+            cell_of=lambda node_id: cell_of(node_id, cells=cells, seed=cell_seed),
+            directory=listed,
             **options,
         )
 
@@ -553,6 +571,12 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
     no one outside its cell, so no node holds the whole member list. With
     swim, each cell runs SWIM on its own: introducers default to the first
     three workers of each cell, and listed ones apply to their own cell.
+    The introducers are also the entry points for `joiners`, which join
+    through them even when no initial worker is in their cell: an
+    introducer in another cell answers with nodes of the joiner's own cell
+    (it keeps a directory of a few per cell), and an empty answer makes the
+    joiner the first node of its cell. Set `directory_size` (default 8) and
+    `redirect_size` (default 3) in the swim options.
     With static membership, each cell is a fixed group. Cells link to each
     other in a small world (`radius` cells either side, plus one shortcut),
     and a node keeps `contacts` fixed links into each linked cell, chosen
@@ -711,6 +735,8 @@ SWIM_OPTIONS = {
     "join_retry": float,
     "dead_probe_every": int,
     "dead_ttl": float,
+    "directory_size": int,
+    "redirect_size": int,
 }
 
 

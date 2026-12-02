@@ -296,6 +296,19 @@ class JoinReply(Message):
 
 
 @dataclass(frozen=True, slots=True)
+class JoinRedirect(Message):
+    """
+    The receiver is not in the joiner's cell (cells membership). `members`
+    are nodes it knows of in `cell`, the joiner's own cell, to join through
+    instead. Empty: the receiver knows of none, so the joiner may be the
+    first node in its cell.
+    """
+
+    cell: int
+    members: tuple[Member, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class Alive(Message):
     """
     Worker -> coordinator: renew this node's membership lease.
