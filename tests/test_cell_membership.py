@@ -12,7 +12,8 @@ from torchsched.scenarios import Crash, Scenario
 from torchsched.topology import FullMesh, StableRing, cell_of
 from torchsched.types.events import Received
 from torchsched.types.messages import Ping
-from torchsched.types.models import Member, NodeSpec
+from torchsched.types.metrics import JobCompleted, JobStarted
+from torchsched.types.models import Job, Member, NodeSpec
 
 CELLS, SEED = 3, 0
 IDS = [f"n{i}" for i in range(12)]
@@ -81,7 +82,6 @@ def test_listed_introducers_apply_only_to_their_own_cell():
     "change, message",
     [
         ({"cells": 0}, "positive number of cells"),
-        ({"membership": "static"}, "needs swim membership"),
     ],
 )
 def test_config_rejects_bad_cells(change, message):
@@ -101,3 +101,54 @@ def test_views_stay_inside_cells_and_a_crash_is_detected_by_its_cell_only():
         expected = members_of(node_id) - ({victim} if cell(victim) == cell(node_id) else set())
         assert node.membership.live() == expected
         assert set(node.membership.view()) <= members_of(node_id)
+
+
+# ==================================================
+# Static membership
+# ==================================================
+
+STATIC = {**CONFIG, "gossip": {**CONFIG["gossip"], "membership": "static"}}
+
+
+def test_static_cells_are_fixed_groups_that_know_only_their_cell():
+    nodes = clusters.from_config(STATIC)
+    for node in nodes:
+        assert node.membership.live() == members_of(node.node_id)
+        assert node.membership.neighbors() == members_of(node.node_id) - {node.node_id}
+        assert node.membership.links() == frozenset()
+        assert set(node.membership.view()) == members_of(node.node_id)
+        # static membership learns no failures, so job heartbeats do
+        assert node.scheduler.heartbeat_timeout is not None
+
+
+def test_static_cells_reject_joiners_and_bad_counts():
+    joiner = {"id": "late", "gpus": [{"gpu_type": "A100", "count": 1, "vram_gb": 80}]}
+    with pytest.raises(ValueError, match="joiners need dynamic membership"):
+        clusters.from_config({**STATIC, "joiners": [joiner]}, include_joiners=True)
+    bad = {**STATIC, "gossip": {**STATIC["gossip"], "cells": 0}}
+    with pytest.raises(ValueError, match="positive number of cells"):
+        clusters.from_config(bad)
+
+
+def test_cell_members_covers_every_node_once():
+    from torchsched.topology import cell_members
+
+    groups = cell_members(IDS, cells=CELLS, seed=SEED)
+    assert set(groups) == set(IDS)
+    for node, group in groups.items():
+        assert node in group and all(groups[peer] == group for peer in group)
+    assert len({group for group in groups.values()}) == len({cell(n) for n in IDS})
+
+
+@pytest.mark.parametrize("config", [CONFIG, STATIC], ids=["swim", "static"])
+def test_jobs_run_within_their_cell(config):
+    sim = Simulator(clusters.from_config(config), latency=0.02)
+    for index, node_id in enumerate(IDS):
+        sim.submit(Job(f"j{index}", 1, 40, {"A100": 2.0}), at=1.0 + 0.1 * index, node_id=node_id)
+    result = sim.run(until=100, until_jobs_done=True)
+    started = [o.metric for o in result.observations if isinstance(o.metric, JobStarted)]
+    done = {o.metric.job_id for o in result.observations if isinstance(o.metric, JobCompleted)}
+    assert done == {f"j{index}" for index in range(len(IDS))}
+    # no job left the cell it was submitted to
+    submitted = {f"j{index}": node_id for index, node_id in enumerate(IDS)}
+    assert all(cell(m.worker) == cell(submitted[m.job_id]) for m in started)

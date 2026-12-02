@@ -158,6 +158,22 @@ def cell_of(node_id: NodeId, *, cells: int, seed: int) -> int:
     return stable_hash(seed, "cell", node_id) % cells
 
 
+def cell_members(
+    node_ids: Sequence[NodeId], *, cells: int, seed: int
+) -> dict[NodeId, frozenset[NodeId]]:
+    """
+    Each node's whole cell, itself included, for static membership. Built
+    once from a fixed list, as `ring_with_shortcuts` is.
+    """
+    groups: dict[int, set[NodeId]] = {}
+    for node_id in node_ids:
+        groups.setdefault(cell_of(node_id, cells=cells, seed=seed), set()).add(node_id)
+    return {
+        node_id: frozenset(groups[cell_of(node_id, cells=cells, seed=seed)])
+        for node_id in node_ids
+    }
+
+
 @lru_cache(maxsize=None)
 def cell_links(cell: int, *, cells: int, radius: int, seed: int) -> frozenset[int]:
     """
