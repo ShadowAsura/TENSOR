@@ -34,3 +34,10 @@ Rules for every module:
 * Constructors: choose clean Rust signatures (take `&NodeInfo`, policy
   objects as `Box<dyn ...>`); `clusters.rs` will be written against them,
   so document them with a doc comment.
+
+Retransmission (`retransmit.rs`, done): components that resend until acked own a
+`Retransmitter`. Your own timer kinds must be < 128 (>= 128 is reserved for
+resend timers); on every `TimerFired`, try `RtKey::from_timer(&key)` first.
+Policy traits live in `component.rs` (`PlacementPolicy`, `ForwardingPolicy`,
+`TopologyPolicy`); `membership::*` implement `MembershipRole`.
+Run `cargo test` in your own worktree; commit to your branch when done.
