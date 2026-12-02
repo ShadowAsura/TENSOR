@@ -149,7 +149,10 @@ impl fmt::Debug for Tag {
 
 impl Serialize for Tag {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(&format_args!("{}#{}", self.node, self.n))
+        // Components fold the incarnation into the counter's high bits
+        // (`(incarnation << 40) | counter`); print them apart, like the
+        // Python ids (`node:incarnation:kind-n`), so wire sizes stay realistic.
+        s.collect_str(&format_args!("{}:{}:{}", self.node, self.n >> 40, self.n & ((1u64 << 40) - 1)))
     }
 }
 
