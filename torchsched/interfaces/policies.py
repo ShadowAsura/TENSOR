@@ -44,6 +44,10 @@ class ForwardingPolicy(Protocol):
     set, this node included. Returning `None` ends the lap: the job stays
     here and starts a new lap after the retry timer.
 
+    `neighbors` are this node's neighborhood, and `links` its contacts in
+    other neighborhoods (empty with a single neighborhood). A policy that
+    does not cross neighborhoods ignores `links`.
+
     A policy may also define `hold(job) -> float`: how many seconds a node
     keeps a job it cannot place before forwarding it. Without it, jobs are
     forwarded at once.
@@ -57,6 +61,7 @@ class ForwardingPolicy(Protocol):
         visited: Sequence[NodeId],
         neighbors: frozenset[NodeId],
         live: frozenset[NodeId],
+        links: frozenset[NodeId] = frozenset(),
     ) -> NodeId | None: ...
 
 

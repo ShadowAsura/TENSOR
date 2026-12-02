@@ -15,6 +15,7 @@ from torchsched.dissemination.centralized import CentralizedDissemination
 from torchsched.dissemination.gossip import GossipDissemination
 from torchsched.dissemination.periodic import PeriodicDissemination
 from torchsched.dissemination.sampling import SamplingDissemination
+from torchsched.forwarding.cells import CellForwarding
 from torchsched.forwarding.ring import RingForwarding
 from torchsched.interfaces.component import DisseminationRole, MembershipRole
 from torchsched.interfaces.policies import (
@@ -286,8 +287,14 @@ def beehive(
     retry_interval: float = 0.25,
     seed: int = 0,
     lease_seconds: float = 30.0,
+    cells: int | None = None,
 ) -> list[Node]:
-    """Build a local-first Beehive cluster with reservation-based probing."""
+    """
+    Build a local-first Beehive cluster with reservation-based probing.
+
+    With `cells`, jobs that fit nowhere in a cell go on to other cells
+    through the nodes' links (`cell_of` uses `seed`).
+    """
     return _peer_to_peer(
         workers, neighborhoods=neighborhoods, members=members, links=links, membership=membership,
         addresses=addresses,
@@ -297,7 +304,7 @@ def beehive(
         scheduler_factory=lambda ctx, heartbeats: BeehiveScheduler(
             ctx, probe_count=probe_count, probe_timeout=probe_timeout,
             route_wait=route_wait, max_hops=max_hops, retry_interval=retry_interval,
-            heartbeat_timeout=3.0 if heartbeats else None),
+            heartbeat_timeout=3.0 if heartbeats else None, cells=cells, cell_seed=seed),
     )
 
 
@@ -546,8 +553,15 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
     and a node keeps `contacts` fixed links into each linked cell, chosen
     from the initial workers (so joiners get links too, and nobody is
     probed or replaced: with enough contacts, all of them failing is
-    unlikely, as with introducers). Nothing uses the links yet: jobs cannot
-    leave their cell.
+    unlikely, as with introducers).
+
+    Jobs cross cells through those links: a job that fits nowhere in its
+    cell tries each member of the cell (ring forwarding, or Beehive's random
+    walk), then goes to a contact in a linked cell it has not visited, and
+    so on until no unvisited cell is linked. Then the lap ends and a new one
+    starts after the retry interval. A contact that is down never
+    acknowledges the handoff, so the scheduler gives up on it, and the next
+    lap may pick another.
 
     `joiners` are nodes that are not part of the initial cluster: they
     find it through the introducers when they start. They are built only
@@ -613,6 +627,7 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
                 route_wait=float(options.get("route_wait", 0.005)),
                 max_hops=int(options.get("max_hops", 20)),
                 retry_interval=float(options.get("retry_interval", 0.25)),
+                cells=_cell_count(options) if options.get("topology") == "cells" else None,
             )
         shared = dict(
             neighborhoods=neighborhoods,
@@ -732,11 +747,13 @@ def _peer_layout(
             )
         else:
             raise ValueError(f"unknown topology {layout!r} for static membership")
-        # In cells each node knows only its cell, so its ring is over that.
         forwarding = None
-        if ring:
-            order = None if scopes else ids
-            forwarding = RingForwarding(order, seed=seed, hold=hold, jitter=jitter)
+        if ring and layout == "cells":
+            forwarding = CellForwarding(
+                cells=_cell_count(options), seed=seed, hold=hold, jitter=jitter
+            )
+        elif ring:
+            forwarding = RingForwarding(ids, seed=seed, hold=hold, jitter=jitter)
         return neighborhoods, scopes, contacts, None, forwarding
 
     layout = options.get("topology", "stable-ring")
@@ -763,7 +780,11 @@ def _peer_layout(
         topology=policy, introducers=introducers, seeds=ids, cells=cells, cell_seed=seed,
         cell_radius=radius, contacts=_contact_count(options), **swim_options,
     )
-    forwarding = RingForwarding(seed=seed, hold=hold, jitter=jitter) if ring else None
+    forwarding = None
+    if ring and cells is not None:
+        forwarding = CellForwarding(cells=cells, seed=seed, hold=hold, jitter=jitter)
+    elif ring:
+        forwarding = RingForwarding(seed=seed, hold=hold, jitter=jitter)
     return None, None, None, factory, forwarding
 
 

@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from typing import ClassVar
 
+from torchsched.forwarding.cells import CellCrossing
 from torchsched.placement.first_fit import FirstFit
 from torchsched.scheduler import Scheduler, _Phase
 from torchsched.types.actions import CancelTimer, Observe, Send, SetTimer
@@ -25,11 +26,31 @@ class BeeForwarding:
     def __init__(self, rng, max_hops):
         self.rng, self.max_hops = rng, max_hops
 
-    def next_hop(self, job, visited, neighbors, live):
+    def next_hop(self, job, visited, neighbors, live, links=frozenset()):
         if len(visited) - 1 >= self.max_hops:
             return None
         choices = sorted((neighbors & live) - set(visited))
         return self.rng.choice(choices) if choices else None
+
+
+class BeeCellForwarding(BeeForwarding):
+    """
+    `BeeForwarding` within a cell. Once the job has tried everyone in the
+    cell, it goes to a random contact in a linked cell it has not visited,
+    until `max_hops` in all.
+    """
+
+    name = "beehive-cells"
+
+    def __init__(self, rng, max_hops, *, cells, seed):
+        super().__init__(rng, max_hops)
+        self._crossing = CellCrossing(cells=cells, seed=seed, rng=rng)
+
+    def next_hop(self, job, visited, neighbors, live, links=frozenset()):
+        hop = super().next_hop(job, visited, neighbors, live)
+        if hop is not None or len(visited) - 1 >= self.max_hops:
+            return hop
+        return self._crossing.next_hop(visited, links)
 
 
 class BeehiveScheduler(Scheduler):
@@ -37,11 +58,14 @@ class BeehiveScheduler(Scheduler):
     accepts: ClassVar[frozenset[type]] = Scheduler.accepts | {ReleaseReply}
 
     def __init__(self, ctx, *, probe_count=2, probe_timeout=1.0, route_wait=0.005,
-                 max_hops=20, retry_interval=0.25, heartbeat_timeout=3.0):
+                 max_hops=20, retry_interval=0.25, heartbeat_timeout=3.0,
+                 cells=None, cell_seed=0):
         if probe_count < 1 or probe_timeout <= 0 or route_wait < 0 or max_hops < 1:
             raise ValueError("invalid Beehive probe or routing settings")
-        super().__init__(ctx, placement=FirstFit(),
-                         forwarding=BeeForwarding(ctx.rng("beehive-route"), max_hops),
+        rng = ctx.rng("beehive-route")
+        forwarding = (BeeForwarding(rng, max_hops) if cells is None
+                      else BeeCellForwarding(rng, max_hops, cells=cells, seed=cell_seed))
+        super().__init__(ctx, placement=FirstFit(), forwarding=forwarding,
                          retry_interval=retry_interval, heartbeat_timeout=heartbeat_timeout)
         self.probe_count, self.probe_timeout, self.route_wait = probe_count, probe_timeout, route_wait
         self._rng = ctx.rng("beehive-probe")
@@ -185,7 +209,9 @@ class BeehiveScheduler(Scheduler):
         tracked = self._jobs.get(job_id)
         if job_id not in self._blocked or tracked is None or tracked.phase is not _Phase.PENDING:
             return []
-        hop = self.forwarding.next_hop(tracked.job, tracked.visited, self.ctx.neighbors(), self.ctx.live())
+        hop = self.forwarding.next_hop(
+            tracked.job, tracked.visited, self.ctx.neighbors(), self.ctx.live(), self.ctx.links()
+        )
         if hop is None:
             return []
         self._blocked.discard(job_id)
