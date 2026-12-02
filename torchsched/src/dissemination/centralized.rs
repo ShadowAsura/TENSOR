@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::gained_capacity;
 use crate::interfaces::{Component, Ctx, DisseminationRole};
+use crate::topology::stable_hash;
 use crate::types::events::{Action, Event, EventKind};
 use crate::types::ids::NodeId;
 use crate::types::messages::{CapacityAvailable, LookupReply, Message, MsgKind, StatusPush};
@@ -13,18 +14,24 @@ use crate::util::{ord_map, OrdMap};
 /// Workers push their status to `coordinator` on boot and on every change.
 ///
 /// The coordinator keeps the latest record per node and answers lookups with
-/// all of those for live members, in the order nodes were first heard from.
-/// Every other node only forwards its own changes (and re-reports on
+/// all of those for live members, in a hashed order of node ids. Placement
+/// takes the first node with room, so an order that follows how the cluster
+/// was listed or started would favor whichever GPU type came first. Every
+/// other node only forwards its own changes (and re-reports on
 /// `ReportStatus`).
 pub struct CentralizedDissemination {
     coordinator: NodeId,
     view: OrdMap<NodeId, Arc<Status>>,
+    seed: u64,
+    /// The nodes in `view`, in the order lookups list them.
+    order: Vec<NodeId>,
 }
 
 impl CentralizedDissemination {
-    /// `coordinator` is the node that holds the view (it may be this node).
-    pub fn new(coordinator: NodeId) -> Self {
-        CentralizedDissemination { coordinator, view: ord_map() }
+    /// `coordinator` is the node that holds the view (it may be this node);
+    /// `seed` picks the order, as for [`crate::topology::ring_order`].
+    pub fn new(coordinator: NodeId, seed: u64) -> Self {
+        CentralizedDissemination { coordinator, view: ord_map(), seed, order: Vec::new() }
     }
 
     fn report(&mut self, status: Arc<Status>, ctx: &Ctx<'_>, out: &mut Vec<Action>) {
@@ -46,7 +53,11 @@ impl CentralizedDissemination {
                 }
             }
             gained = gained_capacity(old.map(|o| &**o), status) || gained;
-            self.view.insert(id, status.clone());
+            if self.view.insert(id, status.clone()).is_none() {
+                let key = |n: NodeId| (stable_hash(self.seed, n), n.name());
+                let at = self.order.partition_point(|&n| key(n) < key(id));
+                self.order.insert(at, id);
+            }
         }
         if gained {
             out.push(Action::send(ctx.node_id(), CapacityAvailable {}));
@@ -76,7 +87,7 @@ impl Component for CentralizedDissemination {
             Event::Received { sender, msg: Message::LookupRequest(m) } => {
                 let live = ctx.live();
                 let candidates: Vec<Arc<Status>> =
-                    self.view.values().filter(|s| live.contains(&s.node_id())).cloned().collect();
+                    self.order.iter().filter(|id| live.contains(*id)).map(|id| self.view[id].clone()).collect();
                 out.push(Action::send(*sender, LookupReply { lookup_id: m.lookup_id, candidates }));
             }
             _ => {}
@@ -114,7 +125,7 @@ mod tests {
         let inf = info(spec(me));
         let ns: Vec<NodeId> = live.iter().map(|n| nid(n)).collect();
         Rig {
-            d: CentralizedDissemination::new(nid("coord")),
+            d: CentralizedDissemination::new(nid("coord"), 0),
             mem: StubMembership::new(&ns, &ns),
             worker: StubWorker(Status { spec: spec(me), free_gpus: vec![2], incarnation: 1, version: 1, observed_at: 0.0 }),
             info: inf,
@@ -162,12 +173,35 @@ mod tests {
         let out = r.recv("sched", LookupRequest { lookup_id: Tag::new(nid("sched"), 1) });
         match &out[..] {
             [Action::Send { msg: Message::LookupReply(l), .. }] => {
-                // First-heard order (w2, w1); w3 is not live.
-                let ids: Vec<_> = l.candidates.iter().map(|s| s.node_id()).collect();
-                assert_eq!(ids, [nid("w2"), nid("w1")]);
+                // w3 is not live.
+                let mut ids: Vec<_> = l.candidates.iter().map(|s| s.node_id()).collect();
+                ids.sort_by_key(|n| n.name());
+                assert_eq!(ids, [nid("w1"), nid("w2")]);
             }
             o => panic!("{o:?}"),
         }
+    }
+
+    #[test]
+    fn lookups_list_nodes_in_a_hashed_order() {
+        let names: Vec<String> = (0..12).map(|i| format!("w{i:02}")).collect();
+        let mut live: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        live.push("coord");
+        let listed = |reports: Vec<&str>| {
+            let mut r = rig("coord", &live);
+            for name in reports {
+                r.recv(name, StatusPush { statuses: vec![record(name, 1, 1, 0.0, 1)] });
+            }
+            let out = r.recv("sched", LookupRequest { lookup_id: Tag::new(nid("sched"), 1) });
+            let [Action::Send { msg: Message::LookupReply(l), .. }] = &out[..] else { panic!("{out:?}") };
+            l.candidates.iter().map(|s| s.node_id()).collect::<Vec<_>>()
+        };
+        let forward: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        let backward: Vec<&str> = forward.iter().rev().copied().collect();
+        let order = listed(forward.clone());
+        assert_eq!(order, listed(backward));
+        assert_eq!(order, crate::topology::ring_order(forward.iter().map(|n| nid(n)), 0));
+        assert_ne!(order, forward.iter().map(|n| nid(n)).collect::<Vec<_>>());
     }
 
     #[test]

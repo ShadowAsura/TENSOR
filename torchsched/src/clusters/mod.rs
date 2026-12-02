@@ -179,7 +179,7 @@ impl DisseminationSpec {
             DisseminationSpec::Sampling { sample_size, probe_timeout } => {
                 Box::new(SamplingDissemination::new(info, *sample_size, *probe_timeout))
             }
-            DisseminationSpec::Centralized { coordinator } => Box::new(CentralizedDissemination::new(*coordinator)),
+            DisseminationSpec::Centralized { coordinator } => Box::new(CentralizedDissemination::new(*coordinator, info.seed)),
         }
     }
 }
@@ -331,7 +331,7 @@ pub fn centralized(
         Ok(Node::new(
             info.clone(),
             coordinator_member(&info)?,
-            Box::new(CentralizedDissemination::new(coordinator)),
+            Box::new(CentralizedDissemination::new(coordinator, info.seed)),
             Some(Box::new(scheduler) as Box<dyn SchedulerRole>),
             None,
         ))
@@ -380,7 +380,7 @@ fn centralized_worker_try(
             Ok(Node::new(
                 info.clone(),
                 membership(&info)?,
-                Box::new(CentralizedDissemination::new(coordinator)),
+                Box::new(CentralizedDissemination::new(coordinator, info.seed)),
                 None,
                 Some(Box::new(worker)),
             ))

@@ -8,6 +8,7 @@ use crate::types::events::{Action, Event, EventKind, TimerKey};
 use crate::types::ids::NodeId;
 use crate::types::messages::{CapacityAvailable, LookupReply, Message, MsgKind, StatusPush};
 use crate::node::NodeInfo;
+use crate::topology::stable_hash;
 use crate::types::Status;
 use crate::util::{ord_map, OrdMap, Rng};
 
@@ -26,7 +27,8 @@ pub(crate) enum PushMode {
 /// it knows to one random neighbor. Records are kept only for neighbors (the
 /// newest per node) and records older than `max_staleness` (by the origin's
 /// `observed_at`) count as unknown. Lookups return this node's own status
-/// first, then fresh neighbor records in node-name order.
+/// first, then fresh neighbor records in a hashed order of node ids: placement
+/// takes the first node with room, and names would sort one GPU type first.
 pub struct GossipDissemination {
     interval: f64,
     max_staleness: f64,
@@ -34,6 +36,7 @@ pub struct GossipDissemination {
     view: OrdMap<NodeId, Arc<Status>>,
     own: Option<Arc<Status>>,
     rng: Rng,
+    seed: u64,
     scratch: Vec<NodeId>,
 }
 
@@ -53,6 +56,7 @@ impl GossipDissemination {
             mode,
             view: ord_map(),
             own: None,
+            seed: info.seed,
             rng: Rng::seeded(info.seed, &[info.spec.node_id.hash(), info.incarnation], "gossip-peer"),
             scratch: Vec::new(),
         }
@@ -92,7 +96,7 @@ impl GossipDissemination {
         }
     }
 
-    /// Fresh records of current neighbors, in node-name order.
+    /// Fresh records of current neighbors, in hashed order.
     fn fresh_into(&mut self, now: f64, ctx: &Ctx<'_>, dst: &mut Vec<Arc<Status>>) {
         let neighbors = ctx.neighbors();
         let mut ids = std::mem::take(&mut self.scratch);
@@ -103,7 +107,7 @@ impl GossipDissemination {
                 .filter(|(id, s)| neighbors.contains(*id) && !self.is_stale(s, now))
                 .map(|(id, _)| *id),
         );
-        ids.sort_unstable_by_key(|id| id.name());
+        ids.sort_unstable_by_key(|&id| (stable_hash(self.seed, id), id.name()));
         dst.extend(ids.iter().map(|id| self.view[id].clone()));
         self.scratch = ids;
     }
@@ -333,6 +337,18 @@ mod tests {
         r.recv("c", StatusPush { statuses: vec![record("c", 1, 2, 1.0, 1), record("b", 1, 2, 0.5, 1)] }, 1.0);
         assert_eq!(names(&lookup(&mut r, 2.0)), ["a", "b", "c"]);
         assert_eq!(names(&lookup(&mut r, 3.75)), ["a", "c"]);
+    }
+
+    #[test]
+    fn lookup_lists_neighbors_in_a_hashed_order_not_by_name() {
+        let names_: Vec<String> = (0..12).map(|i| format!("n{i:02}")).collect();
+        let peers: Vec<&str> = names_.iter().map(|s| s.as_str()).collect();
+        let mut r = rig(&peers, 3.0, 5);
+        r.send(Event::Boot, 0.0);
+        r.recv("n00", StatusPush { statuses: peers.iter().map(|p| record(p, 1, 2, 0.0, 1)).collect() }, 0.0);
+        let listed: Vec<NodeId> = lookup(&mut r, 1.0).iter().skip(1).map(|s| s.node_id()).collect();
+        assert_eq!(listed, crate::topology::ring_order(peers.iter().map(|p| nid(p)), 5));
+        assert_ne!(listed, peers.iter().map(|p| nid(p)).collect::<Vec<_>>());
     }
 
     #[test]
