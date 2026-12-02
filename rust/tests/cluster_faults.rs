@@ -375,3 +375,57 @@ fn restart_must_follow_the_crash() {
     let mut sim = crash_cluster(&["a", "b", "c"], true);
     sim.crash(id("a"), 2.0, Some(1.0));
 }
+
+// ---- extra: every design under random loss, and a crash on top --------------
+
+fn lossy_design(design: &str, seed: u64, probability: f64, crash: bool) -> (Vec<(Arc<Job>, f64)>, SimResult) {
+    let specs = mixed(3, 3);
+    let ids = node_ids(&specs);
+    let layout = static_layout(topology::full_mesh(&ids));
+    let fwd = Some(ForwardingSpec::Ring { order: Some(ids.clone()), seed: 0, hold: 0.0, jitter: 0.0 });
+    let opts = options(PlacementKind::Backfill, fwd, seed);
+    let nodes = match design {
+        "periodic" => clusters::periodic(&specs, layout, &opts, 0.5, 3.0),
+        "sampling" => clusters::sampling(&specs, layout, &opts, 3, 1.0),
+        "beehive" => clusters::beehive(&specs, layout, &opts, clusters::BeehiveOptions::default()),
+        _ => unreachable!(),
+    }
+    .unwrap();
+    let mut sim = Simulator::new(nodes, 0.02, seed, None);
+    sim.losses = vec![MessageLoss { probability, ..Default::default() }];
+    if crash {
+        sim.crash(ids[4], 3.0, Some(8.0));
+    }
+    let jobs: Vec<_> = poisson_workload(seed, 40, 3.0).into_iter().map(|s| (s.job, s.at)).collect();
+    for (i, (j, at)) in jobs.iter().enumerate() {
+        sim.submit(j.clone(), *at, ids[i % ids.len()]);
+    }
+    sim.run(Some(5000.0), true);
+    (jobs, std::mem::take(&mut sim.result))
+}
+
+#[test]
+fn every_design_completes_everything_under_loss_without_overbooking() {
+    for design in ["periodic", "sampling", "beehive"] {
+        for (seed, p) in [(1, 0.05), (2, 0.15)] {
+            let (jobs, result) = lossy_design(design, seed, p, false);
+            let want: FxSet<JobId> = jobs.iter().map(|(j, _)| j.job_id).collect();
+            assert_eq!(completed(&result), want, "{design} seed {seed}");
+            assert!(result.dropped.total() > 0, "{design}");
+            assert_never_overbooked(&result, 2);
+        }
+    }
+}
+
+#[test]
+fn designs_survive_a_worker_crash_and_restart_under_loss() {
+    for design in ["periodic", "sampling", "beehive"] {
+        let (jobs, result) = lossy_design(design, 3, 0.05, true);
+        let done = completed(&result);
+        // Jobs queued at the crashed scheduler may be lost; everything else completes.
+        for (j, _) in &jobs {
+            assert!(done.contains(&j.job_id) || result.lost_jobs.contains(&j.job_id), "{design}: {} neither done nor lost", j.job_id);
+        }
+        assert_never_overbooked(&result, 2);
+    }
+}

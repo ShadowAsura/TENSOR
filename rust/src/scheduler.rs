@@ -1707,4 +1707,121 @@ mod tests {
         assert!(h.sched.jobs().is_empty());
         h.check();
     }
+
+    // ---- error paths beyond the Python suite ----------------------------
+
+    #[test]
+    fn resubmitting_a_known_or_finished_job_is_ignored() {
+        let mut h = Harness::new("a", 0, &["a", "w"], None, None, 5);
+        let res = start_job(&mut h, "j1", "w");
+        assert!(h.submit(job("j1", 1)).is_empty());
+        finish(&mut h, "j1", res, 3);
+        assert!(h.submit(job("j1", 1)).is_empty());
+        assert!(h.sched.jobs().is_empty());
+        h.check();
+    }
+
+    #[test]
+    fn duplicate_finish_is_acknowledged_but_completes_the_job_once() {
+        let mut h = Harness::new("a", 0, &["a", "w"], None, None, 5);
+        let res = start_job(&mut h, "j1", "w");
+        let first = finish(&mut h, "j1", res, 3);
+        assert_eq!(observed(&first).iter().filter(|m| matches!(m, Metric::JobCompleted { .. })).count(), 1);
+        let dup = finish(&mut h, "j1", res, 3);
+        assert!(observed(&dup).is_empty());
+        assert!(matches!(&sends(&dup)[..], [(to, Message::FinishedAck(_))] if *to == n("w1")));
+        // A finish for a reservation never seen is acknowledged and nothing else.
+        let stray = finish(&mut h, "zz", tag("w", 12345), 9);
+        assert!(observed(&stray).is_empty() && !has_lookup(&stray));
+        assert_eq!(sends(&stray).len(), 1);
+    }
+
+    #[test]
+    fn late_and_unknown_replies_are_ignored() {
+        let mut h = Harness::new("a", 0, &["a", "w"], None, None, 5);
+        h.submit(job("j1", 1));
+        let req = first_reserve(&mut h, vec![status("w", 1, 1, 1, 1)]);
+        // A reply to a request this scheduler never made.
+        let bogus = ReserveReply {
+            request_id: tag("a", 9999),
+            job_id: jid("ghost"),
+            granted: true,
+            reservation_id: Some(tag("w", 5)),
+            group: Some(0),
+            reason: None,
+            order_key: Some((1, 5)),
+            status: None,
+        };
+        assert!(h.recv("w", bogus).is_empty());
+        // StartReply, Heartbeat and ForwardAck for unknown things.
+        assert!(h.recv("w", StartReply { reservation_id: tag("w", 77), started: true, reason: None }).is_empty());
+        assert!(h.recv("w", Heartbeat { reservation_ids: vec![tag("w", 77)] }).is_empty());
+        assert!(h.recv("w", ForwardAck { job_id: jid("ghost"), handoff_id: tag("x", 1) }).is_empty());
+        // A lookup reply that does not match the open lookup.
+        let stale = LookupReply { lookup_id: tag("a", 424242), candidates: vec![] };
+        assert!(h.recv("a", stale).is_empty());
+        // The real request is still outstanding and can be granted.
+        grant(&mut h, &req, 2);
+        assert_eq!(h.sched.jobs()[&jid("j1")].phase, Phase::Starting);
+        h.check();
+    }
+
+    #[test]
+    fn a_late_grant_after_abandoning_the_request_is_not_adopted() {
+        let mut h = Harness::new("a", 0, &["a", "w"], None, None, 2);
+        h.submit(job("j1", 1));
+        let req = first_reserve(&mut h, vec![status("w", 1, 1, 1, 1)]);
+        let key = TimerKey::with2(128 + RT_RESERVE, req.request_id.node.0 as u64, req.request_id.n);
+        h.feed(Event::TimerFired(key));
+        let a = h.feed(Event::TimerFired(key));
+        assert!(observed(&a).iter().any(|m| matches!(m, Metric::RequestAbandoned { request: "ReserveRequest", .. })));
+        assert_eq!(h.sched.st.n_pending, 1);
+        let late = grant(&mut h, &req, 2);
+        assert!(late.is_empty());
+        assert_eq!(h.sched.jobs()[&jid("j1")].phase, Phase::Pending);
+        // A stale resend timer for the abandoned request does nothing.
+        assert!(h.feed(Event::TimerFired(key)).is_empty());
+        h.check();
+    }
+
+    #[test]
+    fn a_failed_start_returns_the_job_to_the_queue_and_starts_a_round() {
+        let mut h = Harness::new("a", 0, &["a", "w"], None, None, 5);
+        h.submit(job("j1", 1));
+        let req = first_reserve(&mut h, vec![status("w", 1, 1, 1, 1)]);
+        let a = grant(&mut h, &req, 2);
+        let start = sends(&a).into_iter().find_map(|(_, m)| if let Message::StartRequest(s) = m { Some(s.reservation_id) } else { None }).unwrap();
+        let a = h.recv("w", StartReply { reservation_id: start, started: false, reason: Some("expired") });
+        assert!(has_lookup(&a));
+        assert_eq!(h.sched.jobs()[&jid("j1")].phase, Phase::Pending);
+        h.check();
+    }
+
+    #[test]
+    fn leaving_scheduler_accepts_no_new_work_on_its_own_and_forwards_new_arrivals() {
+        let mut h = Harness::new("a", 0, RING, Some(0.0), None, 5);
+        h.feed(Event::Leave);
+        let a = h.submit(job("j9", 1));
+        assert_eq!(forwards(&a).len(), 1);
+        assert!(!has_lookup(&a));
+        h.check();
+    }
+
+    #[test]
+    fn worker_restart_in_membership_interrupts_but_alive_with_same_boot_does_not() {
+        let mut h = Harness::new("a", 0, &["a", "w"], None, None, 5);
+        start_job(&mut h, "j1", "w");
+        let same = Member { node_id: n("w"), boot: 1, refute: 0, state: MemberState::Alive, address: None };
+        let a = h.recv("a", MembershipChanged { changes: vec![same] });
+        assert!(observed(&a).is_empty());
+        let suspect = Member { node_id: n("w"), boot: 1, refute: 0, state: MemberState::Suspect, address: None };
+        let a = h.recv("a", MembershipChanged { changes: vec![suspect] });
+        assert!(observed(&a).is_empty());
+        let newer = Member { node_id: n("w"), boot: 2, refute: 0, state: MemberState::Alive, address: None };
+        let a = h.recv("a", MembershipChanged { changes: vec![newer] });
+        assert!(observed(&a).iter().any(|m| matches!(m, Metric::JobInterrupted { reason, .. } if reason == "worker restarted")));
+        let left = Member { node_id: n("w"), boot: 2, refute: 0, state: MemberState::Left, address: None };
+        h.recv("a", MembershipChanged { changes: vec![left] });
+        h.check();
+    }
 }
