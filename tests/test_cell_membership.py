@@ -68,7 +68,7 @@ def test_each_node_starts_knowing_only_its_cell():
     for node in clusters.from_config(CONFIG):
         assert node.membership.live() == members_of(node.node_id)
         assert node.membership.neighbors() == members_of(node.node_id) - {node.node_id}
-        assert node.membership.links() == frozenset()
+        assert not node.membership.links() & members_of(node.node_id)
         # introducers are the first three of its own cell
         local = [n for n in IDS if cell(n) == cell(node.node_id)][:3]
         assert node.membership.introducers == tuple(n for n in local if n != node.node_id)
@@ -165,7 +165,8 @@ def test_static_cells_link_to_the_cells_the_graph_names():
         reached = {cell(n) for n in node.membership.links()}
         assert reached == {c for c in linked[mine] if any(cell(n) == c for n in IDS)}
         for other in reached:
-            assert 1 <= sum(cell(n) == other for n in node.membership.links()) <= 2
+            have = sum(cell(n) == other for n in node.membership.links())
+            assert have == min(5, sum(cell(n) == other for n in IDS))
 
 
 def test_contacts_option_sets_links_per_cell_and_is_checked():
@@ -178,5 +179,30 @@ def test_contacts_option_sets_links_per_cell_and_is_checked():
         clusters.from_config(bad)
 
 
-def test_swim_cells_have_no_links_yet():
-    assert all(not n.membership.links() for n in clusters.from_config(CONFIG))
+def test_swim_cells_get_the_same_links_as_static_cells():
+    swim = {n.node_id: n.membership.links() for n in clusters.from_config(CONFIG)}
+    static = {n.node_id: n.membership.links() for n in clusters.from_config(STATIC)}
+    assert swim == static
+    assert all(swim.values())
+
+
+def test_swim_never_tracks_its_contacts():
+    for node in clusters.from_config(CONFIG):
+        links = node.membership.links()
+        assert not links & node.membership.live()
+        assert not links & set(node.membership.view())
+
+
+def test_joiners_get_contacts_from_the_initial_workers():
+    config = {**CONFIG, "joiners": [{"id": "late", "gpus": [
+        {"gpu_type": "A100", "count": 1, "vram_gb": 80}]}]}
+    late = next(n for n in clusters.from_config(config, include_joiners=True) if n.node_id == "late")
+    links = late.membership.links()
+    assert links and "late" not in links and links <= set(IDS)
+    assert {cell(n) for n in links} <= set(range(CELLS)) - {cell("late")}
+
+
+def test_swim_cells_check_the_contacts_option():
+    bad = {**CONFIG, "gossip": {**CONFIG["gossip"], "contacts": 0}}
+    with pytest.raises(ValueError, match="contacts must be positive"):
+        clusters.from_config(bad)

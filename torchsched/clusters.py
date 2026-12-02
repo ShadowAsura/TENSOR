@@ -28,7 +28,7 @@ from torchsched.membership.swim import SwimMembership
 from torchsched.node import Node, NodeContext
 from torchsched.placement.first_fit import FirstFit
 from torchsched.scheduler import Scheduler
-from torchsched.topology import cell_of
+from torchsched.topology import cell_groups, cell_of, node_contacts
 from torchsched.types.models import GpuGroup, NodeId, NodeSpec
 from torchsched.worker import Worker
 
@@ -416,6 +416,8 @@ def swim(
     seeds: Sequence[NodeId] = (),
     cells: int | None = None,
     cell_seed: int = 0,
+    cell_radius: int = 1,
+    contacts: int = 5,
     **options: Any,
 ) -> MembershipFactory:
     """
@@ -425,12 +427,18 @@ def swim(
     With `cells`, every node runs SWIM within its own cell (`cell_of`) and
     knows nothing of the other cells: it gets only its cell's `seeds` and
     `introducers`, and ignores records about anyone else. `introducers=None`
-    then means the first three seeds of the node's cell.
+    then means the first three seeds of the node's cell. It also gets up to
+    `contacts` fixed links into each cell its own cell links to (within
+    `cell_radius`), picked from `seeds` by `node_contacts`.
     """
     if cells is None:
         return lambda ctx: SwimMembership(
             ctx, topology=topology, introducers=introducers or (), seeds=seeds, **options
         )
+
+    groups = cell_groups(seeds, cells=cells, seed=cell_seed)
+    if contacts < 1:
+        raise ValueError("contacts must be positive")
 
     def build(ctx: NodeContext) -> SwimMembership:
         known: dict[NodeId, bool] = {}
@@ -441,14 +449,19 @@ def swim(
                 known[node_id] = cell_of(node_id, cells=cells, seed=cell_seed) == mine
             return known[node_id]
 
-        local = [node_id for node_id in seeds if same_cell(node_id)]
-        contacts = local[:3] if introducers is None else [i for i in introducers if same_cell(i)]
+        local = groups.get(mine, [])
+        entry = local[:3] if introducers is None else [i for i in introducers if same_cell(i)]
+        links = node_contacts(
+            ctx.node_id, groups, cells=cells, radius=cell_radius, contacts=contacts,
+            seed=cell_seed,
+        )
         return SwimMembership(
             ctx,
             topology=topology,
-            introducers=contacts,
+            introducers=entry,
             seeds=local,
             scope=same_cell,
+            links=links,
             **options,
         )
 
@@ -495,7 +508,7 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
         "topology": "ring" | "stable-ring" | "full" | "cells",  # optional, see below
         "radius": 1,                   # optional, rings only
         "cells": 4,                    # required for "cells": how many cells
-        "contacts": 2,                 # optional, cells: links per linked cell
+        "contacts": 5,                 # optional, cells: links per linked cell
         "forwarding": "ring" | null,   # optional, default "ring"
         "forward_hold": 0.0,           # optional: seconds to hold a job that
         "forward_jitter": 0.0,         #   fits nowhere; jitter is a 0-1 fraction
@@ -530,8 +543,10 @@ def from_config(config: Mapping[str, Any], *, include_joiners: bool = False) -> 
     three workers of each cell, and listed ones apply to their own cell.
     With static membership, each cell is a fixed group. Cells link to each
     other in a small world (`radius` cells either side, plus one shortcut),
-    and a node keeps `contacts` links into each linked cell. Only static
-    membership has links so far, and nothing uses them yet: jobs cannot
+    and a node keeps `contacts` fixed links into each linked cell, chosen
+    from the initial workers (so joiners get links too, and nobody is
+    probed or replaced: with enough contacts, all of them failing is
+    unlikely, as with introducers). Nothing uses the links yet: jobs cannot
     leave their cell.
 
     `joiners` are nodes that are not part of the initial cluster: they
@@ -713,7 +728,7 @@ def _peer_layout(
             neighborhoods = {node: cell - {node} for node, cell in scopes.items()}
             contacts = topology.cell_contacts(
                 ids, cells=_cell_count(options), radius=radius,
-                contacts=int(options.get("contacts", 2)), seed=seed,
+                contacts=_contact_count(options), seed=seed,
             )
         else:
             raise ValueError(f"unknown topology {layout!r} for static membership")
@@ -746,10 +761,17 @@ def _peer_layout(
     swim_options = {name: SWIM_OPTIONS[name](value) for name, value in membership_options.items()}
     factory = swim(
         topology=policy, introducers=introducers, seeds=ids, cells=cells, cell_seed=seed,
-        **swim_options,
+        cell_radius=radius, contacts=_contact_count(options), **swim_options,
     )
     forwarding = RingForwarding(seed=seed, hold=hold, jitter=jitter) if ring else None
     return None, None, None, factory, forwarding
+
+
+def _contact_count(options: Mapping[str, Any]) -> int:
+    contacts = int(options.get("contacts", 5))
+    if contacts < 1:
+        raise ValueError("contacts must be positive")
+    return contacts
 
 
 def _cell_count(options: Mapping[str, Any]) -> int:

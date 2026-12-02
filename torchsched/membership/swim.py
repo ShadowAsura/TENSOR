@@ -85,7 +85,8 @@ class SwimMembership:
 
     Scope: with `scope`, the node tracks only the nodes it accepts (its own
     cell, say). Seeds and records about anyone else are ignored, so the view
-    holds one cell, not the cluster.
+    holds one cell, not the cluster. `links` are fixed contacts in other
+    cells: they are not members, so SWIM never probes them or tracks them.
 
     Set `dead_ttl` longer than any partition the cluster should recover
     from. Once both sides of a partition have forgotten each other, nothing
@@ -106,6 +107,7 @@ class SwimMembership:
         introducers: Iterable[NodeId] = (),
         seeds: Iterable[NodeId] = (),
         scope: Callable[[NodeId], bool] | None = None,
+        links: Iterable[NodeId] = (),
         period: float = 0.5,
         ping_timeout: float = 0.2,
         indirect_probes: int = 3,
@@ -127,6 +129,7 @@ class SwimMembership:
         self.ctx = ctx
         self.topology = topology
         self.scope = scope
+        self._links = frozenset(links)
         self.introducers = tuple(i for i in introducers if i != ctx.node_id)
         self.period = period
         self.ping_timeout = ping_timeout
@@ -190,7 +193,7 @@ class SwimMembership:
         return self._neighbors_cache[1]
 
     def links(self) -> frozenset[NodeId]:
-        return frozenset()
+        return self._links
 
     def rumor_lifetime(self) -> float:
         """

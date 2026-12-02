@@ -6,7 +6,7 @@ from collections import Counter
 
 import pytest
 
-from torchsched.topology import cell_contacts, cell_links, cell_of
+from torchsched.topology import cell_contacts, cell_groups, cell_links, cell_of, node_contacts
 
 
 def graph(cells, radius=1, seed=0):
@@ -101,3 +101,17 @@ def test_contacts_skip_empty_cells_and_check_arguments():
     assert set().union(*few.values()) <= {"a", "b"}
     with pytest.raises(ValueError, match="contacts must be positive"):
         contacts(contacts=0)
+
+
+def test_node_contacts_match_cell_contacts_and_work_for_outsiders():
+    groups = cell_groups(IDS, cells=8, seed=0)
+    assert [n for g in groups.values() for n in g] != []
+    assert all(cell_of(n, cells=8, seed=0) == c for c, g in groups.items() for n in g)
+    whole = contacts()
+    for node in IDS[:10]:
+        assert node_contacts(node, groups, cells=8, radius=1, contacts=2, seed=0) == whole[node]
+    outsider = node_contacts("newcomer", groups, cells=8, radius=1, contacts=2, seed=0)
+    mine = cell_of("newcomer", cells=8, seed=0)
+    assert outsider and {cell_of(n, cells=8, seed=0) for n in outsider} == cell_links(
+        mine, cells=8, radius=1, seed=0
+    )
