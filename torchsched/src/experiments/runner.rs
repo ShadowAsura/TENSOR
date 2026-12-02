@@ -20,7 +20,7 @@ use crate::runtime::sim::{ServiceModel, Simulator};
 use crate::topology;
 use crate::types::{GpuGroup, NodeSpec};
 use crate::util::{FxMap, FxSet};
-use crate::workloads::{heterogeneous_workload, poisson_workload, PROFILES};
+use crate::workloads::{heterogeneous_workload, mean_gpu_seconds, poisson_workload, PROFILES};
 
 pub const DESIGNS: [&str; 6] = ["centralized", "global-gossip", "gossip", "periodic", "sampling", "beehive"];
 /// Each runs its base design (the name after "cells-") inside linked cells.
@@ -66,6 +66,7 @@ pub fn sweep_parameter(name: &str) -> Option<&'static str> {
         "forward-jitter" => "forward_jitter",
         "nodes" => "nodes",
         "arrival-rate" => "arrival_rate",
+        "load" => "load",
         "jobs" => "jobs",
         "latency" => "latency",
         "service-event" => "service_event",
@@ -104,7 +105,7 @@ pub fn parameter_applies(parameter: &str, design: &str) -> bool {
         "sample_size" => matches!(design, "sampling" | "cells-sampling"),
         "radius" => matches!(design, "gossip" | "periodic" | "sampling" | "beehive") || is_cell_design(design),
         "forward_hold" | "forward_jitter" => forwarding.contains(&design),
-        "nodes" | "arrival_rate" | "jobs" | "latency" | "service_event" | "service_status" => {
+        "nodes" | "arrival_rate" | "load" | "jobs" | "latency" | "service_event" | "service_status" => {
             ALL_DESIGNS.contains(&design)
         }
         "cell_size" | "contacts" | "cell_hops" | "inner_radius" => is_cell_design(design),
@@ -121,6 +122,13 @@ pub fn known_parameter(parameter: &str) -> bool {
 pub struct Setup {
     pub jobs: usize,
     pub arrival_rate: f64,
+    /// Offered load as a share of the cluster's GPU capacity. When set,
+    /// `arrival_rate` and `jobs` follow from it (see [`Setup::apply_load`]).
+    pub load: Option<f64>,
+    /// Seconds of arrivals to generate when `load` is set.
+    pub duration: f64,
+    /// Jobs arriving before this many seconds are run but not measured.
+    pub warmup: f64,
     pub l40_nodes: usize,
     pub a100_nodes: usize,
     pub latency: f64,
@@ -154,6 +162,9 @@ impl Default for Setup {
         Setup {
             jobs: 100,
             arrival_rate: 5.0,
+            load: None,
+            duration: 120.0,
+            warmup: 0.0,
             l40_nodes: 6,
             a100_nodes: 6,
             latency: 0.02,
@@ -246,11 +257,36 @@ impl Setup {
         if self.contacts < 1 {
             return Err("contacts must be at least 1".into());
         }
+        if self.load.is_some_and(|l| !(l > 0.0 && l.is_finite())) {
+            return Err("load must be positive and finite".into());
+        }
+        if !(self.duration > 0.0 && self.duration.is_finite()) {
+            return Err("duration must be positive and finite".into());
+        }
+        if !(self.warmup >= 0.0 && self.warmup.is_finite()) {
+            return Err("warmup must be finite and nonnegative".into());
+        }
+        if self.load.is_some() && self.warmup >= self.duration {
+            return Err("warmup must be shorter than duration".into());
+        }
         if self.inner_radius < 1 {
             return Err("inner_radius must be at least 1".into());
         }
         CellTopology::parse(&self.cell_topology, self.inner_radius)?;
         Ok(())
+    }
+
+    /// With `load` set, derive `arrival_rate` from the cluster's GPUs and
+    /// the job mix, and `jobs` from `duration`. The load is nominal: it
+    /// assumes work splits over GPU types in proportion to their numbers.
+    pub fn apply_load(&mut self) {
+        let Some(load) = self.load else { return };
+        let specs = cluster(self.l40_nodes, self.a100_nodes);
+        let gpus: u32 = specs.iter().map(|s| s.gpu_count()).sum();
+        let a100: u32 = specs[self.l40_nodes..].iter().map(|s| s.gpu_count()).sum();
+        let per_job = mean_gpu_seconds(self.workload == "heterogeneous", a100 as f64 / gpus as f64);
+        self.arrival_rate = load * gpus as f64 / per_job;
+        self.jobs = ((self.arrival_rate * self.duration).round() as usize).max(1);
     }
 
     /// Nodes of its cell a cell design passes a job to before it leaves.
@@ -479,6 +515,10 @@ pub struct Row {
     pub seed: u64,
     pub jobs: usize,
     pub arrival_rate: f64,
+    pub load: Option<f64>,
+    /// None unless `load` is set.
+    pub duration: Option<f64>,
+    pub warmup: f64,
     pub l40_nodes: usize,
     pub a100_nodes: usize,
     pub latency: f64,
@@ -503,6 +543,8 @@ pub struct Row {
     pub time_limit: f64,
     pub workload: String,
     pub completed: usize,
+    /// Completed jobs the delay and completion times cover.
+    pub measured: usize,
     pub delay: f64,
     pub p95_delay: f64,
     pub completion_time: f64,
@@ -531,7 +573,7 @@ pub struct Row {
 }
 
 /// The columns of `rows.csv` (experiments/stats.py `ROW_FIELDS`).
-pub const ROW_FIELDS: [&str; 48] = [
+pub const ROW_FIELDS: [&str; 52] = [
     "case_index",
     "design",
     "placement",
@@ -541,6 +583,9 @@ pub const ROW_FIELDS: [&str; 48] = [
     "seed",
     "jobs",
     "arrival_rate",
+    "load",
+    "duration",
+    "warmup",
     "l40_nodes",
     "a100_nodes",
     "latency",
@@ -558,6 +603,7 @@ pub const ROW_FIELDS: [&str; 48] = [
     "time_limit",
     "workload",
     "completed",
+    "measured",
     "lost",
     "interrupted",
     "delay",
@@ -708,13 +754,34 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
     if kept.is_empty() {
         return Err("no job completed".into());
     }
-    let delays: Vec<f64> = kept.iter().map(|j| started[j] - arrivals[j]).collect();
-    let completion_times: Vec<f64> = kept.iter().map(|j| completed[j] - arrivals[j]).collect();
+    // The cluster starts empty, so jobs arriving during the warm-up see
+    // unrealistically free GPUs and are left out.
+    let measured: Vec<JobId> = kept.iter().copied().filter(|j| arrivals[j] >= setup.warmup).collect();
+    if measured.is_empty() {
+        return Err(format!("no completed job arrived after the {} s warm-up", setup.warmup));
+    }
+    let delays: Vec<f64> = measured.iter().map(|j| started[j] - arrivals[j]).collect();
+    let completion_times: Vec<f64> = measured.iter().map(|j| completed[j] - arrivals[j]).collect();
     let first_arrival = kept.iter().map(|j| arrivals[j]).fold(f64::INFINITY, f64::min);
     let makespan = result.end_time - first_arrival;
     let busy_gpu_seconds: f64 = result.executions.iter().map(|e| e.gpu_count as f64 * (e.end - e.start)).sum();
     let gpu_capacity: u32 = cluster(setup.l40_nodes, setup.a100_nodes).iter().map(|s| s.gpu_count()).sum();
-    let utilization = busy_gpu_seconds / (gpu_capacity as f64 * makespan);
+    let mut utilization = busy_gpu_seconds / (gpu_capacity as f64 * makespan);
+    let mut throughput = completed.len() as f64 / makespan;
+    if setup.warmup > 0.0 {
+        // The steady window: after the warm-up, while jobs are still arriving.
+        let (from, to) = (setup.warmup, workload.last().expect("jobs is positive").at);
+        if to <= from {
+            return Err(format!("arrivals end before the {from} s warm-up does"));
+        }
+        let busy: f64 = result
+            .executions
+            .iter()
+            .map(|e| e.gpu_count as f64 * (e.end.min(to) - e.start.max(from)).max(0.0))
+            .sum();
+        utilization = busy / (gpu_capacity as f64 * (to - from));
+        throughput = completed.values().filter(|&&t| t >= from && t <= to).count() as f64 / (to - from);
+    }
     let max_node_busy = result.busy_seconds.values().copied().fold(0.0, f64::max) / result.end_time;
     let mean_node_busy = result.busy_seconds.values().sum::<f64>() / (sim.nodes.len() as f64 * result.end_time);
     let sizes: Vec<_> = sim.nodes.values().map(|n| n.state_size()).collect();
@@ -732,6 +799,9 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         seed,
         jobs: setup.jobs,
         arrival_rate: setup.arrival_rate,
+        load: setup.load,
+        duration: setup.load.map(|_| setup.duration),
+        warmup: setup.warmup,
         l40_nodes: setup.l40_nodes,
         a100_nodes: setup.a100_nodes,
         latency: setup.latency,
@@ -753,12 +823,13 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         time_limit: setup.time_limit,
         workload: setup.workload.clone(),
         completed: completed.len(),
+        measured: measured.len(),
         delay: mean(&delays),
         p95_delay: percentile(&delays, 95.0),
         completion_time: mean(&completion_times),
         p95_completion_time: percentile(&completion_times, 95.0),
         makespan,
-        throughput: completed.len() as f64 / makespan,
+        throughput,
         utilization,
         rejected,
         retries,
@@ -795,6 +866,7 @@ pub fn current_value(setup: &Setup, parameter: &str, design: &str) -> f64 {
         "forward_hold" => setup.forward_hold,
         "forward_jitter" => setup.forward_jitter,
         "arrival_rate" => setup.arrival_rate,
+        "load" => setup.load.unwrap_or(f64::NAN),
         "jobs" => setup.jobs as f64,
         "latency" => setup.latency,
         "service_event" => setup.service_event,
@@ -831,6 +903,7 @@ pub fn vary(setup: &Setup, parameter: &str, value: f64) -> Setup {
         "forward_hold" => s.forward_hold = value,
         "forward_jitter" => s.forward_jitter = value,
         "arrival_rate" => s.arrival_rate = value,
+        "load" => s.load = Some(value),
         "jobs" => s.jobs = value as usize,
         "latency" => s.latency = value,
         "service_event" => s.service_event = value,
@@ -841,6 +914,7 @@ pub fn vary(setup: &Setup, parameter: &str, value: f64) -> Setup {
         "inner_radius" => s.inner_radius = value as usize,
         other => panic!("unknown sweep parameter {other:?}"),
     }
+    s.apply_load(); // a new cluster size or load means new arrivals
     s
 }
 
@@ -872,7 +946,17 @@ pub fn expand_cases(
         if !known_parameter(p) {
             return Err(format!("unknown sweep parameter {p:?}"));
         }
+        if p == "load" && setup.load.is_none() {
+            return Err("sweeping load needs a baseline load".into());
+        }
+        if setup.load.is_some() && (p == "arrival_rate" || p == "jobs") {
+            return Err(format!("{} follows from the load, so it cannot be swept", p.replace('_', "-")));
+        }
     }
+    let mut baseline = setup.clone();
+    baseline.apply_load();
+    baseline.validate()?;
+    let setup = &baseline;
     let mut cases = Vec::new();
     for design in designs {
         if !ALL_DESIGNS.contains(design) {

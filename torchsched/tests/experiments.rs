@@ -414,3 +414,44 @@ fn a_ring_inside_changes_the_default_hops_and_can_be_swept() {
     assert!(Setup { cell_topology: "star".into(), ..full.clone() }.validate().is_err());
     assert!(Setup { inner_radius: 0, ..full }.validate().is_err());
 }
+
+#[test]
+fn a_target_load_sets_arrivals_for_every_cluster_size() {
+    let setup = Setup { load: Some(0.7), duration: 60.0, ..Setup::default() };
+    let cases = expand_cases(&setup, &["gossip"], &["backfill"], &sweeps(&[("nodes", &[48.0]), ("load", &[0.35])]), &["static"])
+        .unwrap();
+    let (base, bigger, lighter) = (&cases[0].setup, &cases[1].setup, &cases[2].setup);
+    // 12 nodes x 2 GPUs at 70%; a job needs 31/3 L40-seconds, 7/8 of that on the mix.
+    assert!((base.arrival_rate - 0.7 * 24.0 / (31.0 / 3.0 * 0.875)).abs() < 1e-9);
+    assert_eq!(base.jobs, (base.arrival_rate * 60.0).round() as usize);
+    assert!((bigger.arrival_rate - 4.0 * base.arrival_rate).abs() < 1e-9);
+    assert!((lighter.arrival_rate - base.arrival_rate / 2.0).abs() < 1e-9);
+    // The heterogeneous workload runs faster on A100s, so it can arrive faster.
+    let mut het = Setup { workload: "heterogeneous".into(), ..setup.clone() };
+    het.apply_load();
+    assert!(het.arrival_rate > base.arrival_rate);
+    for bad in ["arrival_rate", "jobs"] {
+        assert!(expand_cases(&setup, &["gossip"], &["backfill"], &sweeps(&[(bad, &[2.0])]), &["static"]).is_err());
+    }
+    let no_load = Setup::default();
+    assert!(expand_cases(&no_load, &["gossip"], &["backfill"], &sweeps(&[("load", &[0.5])]), &["static"]).is_err());
+    assert!(Setup { load: Some(0.0), ..Setup::default() }.validate().is_err());
+    assert!(Setup { warmup: 60.0, ..setup }.validate().is_err());
+}
+
+#[test]
+fn warmup_leaves_early_jobs_out_and_measures_the_steady_window() {
+    let setup = Setup { load: Some(0.7), duration: 60.0, l40_nodes: 24, a100_nodes: 24, ..Setup::default() };
+    let run = |warmup: f64| {
+        let setup = Setup { warmup, ..setup.clone() };
+        let case = expand_cases(&setup, &["gossip"], &["backfill"], &[], &["static"]).unwrap().remove(0);
+        simulate(&case, 0, None).unwrap()
+    };
+    let (whole, trimmed) = (run(0.0), run(30.0));
+    assert_eq!((whole.completed, whole.measured), (whole.jobs, whole.jobs));
+    assert_eq!(trimmed.completed, whole.completed);
+    assert!(trimmed.measured > 0 && trimmed.measured < whole.measured * 2 / 3);
+    // Without the empty start and the drain, utilization is near the target.
+    assert!(trimmed.utilization > whole.utilization);
+    assert!((trimmed.utilization - 0.7).abs() < 0.1, "{}", trimmed.utilization);
+}

@@ -7,6 +7,7 @@ matplotlib). The simulations run in the Rust `torch-sweep` binary.
 | --- | --- |
 | `sweep.py` | driver: runs `torch-sweep`, then writes the report |
 | `stats.py` | confidence intervals, per-case summaries, column and metric tables |
+| `paired.py` | paired differences between designs, or between two runs |
 | `charts.py` | dependency-free SVG charts |
 | `compare_cloud.py` | cluster runs against `torch-sweep` simulations |
 
@@ -78,6 +79,48 @@ the rest stay at their baseline values. Parameters apply only where they
 mean something: interval and staleness to gossip/periodic designs, sample
 size to sampling, and radius to ring-topology designs. Repeat `--sweep` for
 several parameters. Values equal to the baseline are not rerun.
+
+### Target load and warm-up
+
+`--load 0.7` offers jobs at 70% of the cluster's GPU capacity, whatever its
+size: the arrival rate comes from the GPU count and the mean job's
+GPU-seconds, and `--duration` (default 120 s of arrivals) sets the job
+count. It replaces `--jobs` and `--arrival-rate`, and `--sweep load=...`
+varies it. With a `nodes` sweep every size gets the same load, so
+`--scale-load` is not needed. The load is nominal: it assumes work splits
+over GPU types in proportion to their numbers.
+
+The cluster starts empty, so early jobs find free GPUs far too easily.
+`--warmup 30` runs them but leaves jobs arriving in the first 30 s out of
+delay and completion times (`measured` counts the rest), and measures
+utilization and throughput from 30 s to the last arrival, without the
+final drain. Rejections, retries, messages, bytes, lost jobs and makespan
+still cover the whole run. Without `--warmup` every metric is as before.
+
+```sh
+python -m experiments.sweep --out results/load \
+    --designs centralized gossip cells-gossip --placement backfill \
+    --load 0.7 --warmup 30 --forward-hold 0.1 --sweep nodes=24,96,384
+```
+
+### Paired differences
+
+A seed gives every case the same jobs. Subtracting one design from another
+seed by seed removes the noise of some seeds being harder than others, so
+the 95% interval on the difference is much tighter than the two designs'
+separate intervals suggest. A difference whose interval excludes zero is
+unlikely to be seed noise. The report (and `paired.csv`) compares every
+`cells-*` design with its flat design; `--compare-to centralized` compares
+every design with one instead. Cases whose workload or cluster differ are
+not paired.
+
+To compare two runs, such as ring and full cells (`--cell-topology` is one
+per run), give both output directories; each case is paired with the same
+design in the second:
+
+```sh
+python -m experiments.paired results/ring results/full
+```
 
 ### Scaling the cluster
 
@@ -165,6 +208,7 @@ The output directory contains:
 | `results.json` | full configuration, every per-seed row, summaries and traffic by message type |
 | `rows.csv` | one row per case and seed |
 | `summary.csv` | means and 95% confidence intervals over seeds |
+| `paired.csv` | paired differences from the reference design, when there is one |
 | `index.html` | report tables with the generated charts |
 | `charts/` | dependency-free SVG bar charts for the baseline, traffic composition, and line charts for sweeps |
 

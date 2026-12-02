@@ -22,6 +22,11 @@ const USAGE: &str = "usage: torch-sweep --out DIR [options]
   --scale-load          scale jobs and arrival rate when sweeping nodes
   --processes N         parallel threads (default: all cores)
   --out DIR             output directory (required)
+  --load F              offered load as a share of GPU capacity (e.g. 0.7); sets the
+                        arrival rate and job count for each cluster size
+  --duration SECONDS    seconds of arrivals with --load (default 120)
+  --warmup SECONDS      do not measure jobs arriving before this (default 0);
+                        utilization and throughput then cover warm-up to last arrival
   setup: --jobs --workload --arrival-rate --l40-nodes --a100-nodes --latency --interval
          --max-staleness --retry-interval --radius --sample-size --cell-size --contacts
          --cell-hops --cell-topology full|ring --inner-radius
@@ -47,6 +52,7 @@ fn main() {
     let mut scenario_path: Option<PathBuf> = None;
     let mut processes = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut out: Option<PathBuf> = None;
+    let (mut gave_rate, mut gave_duration) = (false, false);
     while let Some(flag) = args.next() {
         if flag == "-h" || flag == "--help" {
             println!("{USAGE}");
@@ -68,6 +74,8 @@ fn main() {
         }
         let Some(value) = args.next() else { fail(format!("{flag} needs a value")) };
         let v = value.as_str();
+        gave_rate |= flag == "--jobs" || flag == "--arrival-rate";
+        gave_duration |= flag == "--duration";
         match flag.as_str() {
             "--placement" => placement = value.clone(),
             "--membership" => membership = value.clone(),
@@ -75,6 +83,9 @@ fn main() {
             "--first-seed" => first_seed = parse(&flag, v),
             "--jobs" => setup.jobs = parse(&flag, v),
             "--workload" => setup.workload = value.clone(),
+            "--load" => setup.load = Some(parse(&flag, v)),
+            "--duration" => setup.duration = parse(&flag, v),
+            "--warmup" => setup.warmup = parse(&flag, v),
             "--arrival-rate" => setup.arrival_rate = parse(&flag, v),
             "--l40-nodes" => setup.l40_nodes = parse(&flag, v),
             "--a100-nodes" => setup.a100_nodes = parse(&flag, v),
@@ -113,6 +124,12 @@ fn main() {
     }
     if seeds < 30 {
         println!("note: fewer than 30 seeds; confidence intervals are rough");
+    }
+    if setup.load.is_some() && gave_rate {
+        fail("--load sets the arrival rate and job count; drop --jobs and --arrival-rate");
+    }
+    if setup.load.is_none() && gave_duration {
+        fail("--duration needs --load");
     }
     if let Err(e) = setup.validate() {
         fail(e);

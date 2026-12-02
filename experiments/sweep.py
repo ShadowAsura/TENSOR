@@ -41,6 +41,7 @@ from experiments.charts import (
     write_line_chart,
     write_stacked_percentage_chart,
 )
+from experiments.paired import format_table, paired_differences, write_paired_csv
 from experiments.stats import (
     METRICS,
     ROW_FIELDS,
@@ -117,6 +118,10 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--jobs", type=int, help="jobs per seed (default 100)")
     add("--workload", choices=("legacy", "heterogeneous"))
     add("--arrival-rate", type=float)
+    add("--load", type=float, help="offered load as a share of GPU capacity; sets the "
+        "arrival rate and job count for each cluster size")
+    add("--duration", type=float, help="seconds of arrivals with --load (default 120)")
+    add("--warmup", type=float, help="do not measure jobs arriving before this many seconds")
     add("--l40-nodes", type=int)
     add("--a100-nodes", type=int)
     add("--latency", type=float)
@@ -150,6 +155,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--sweep", action="append", default=[], metavar="NAME=VALUES",
         help="one-factor-at-a-time values, for example interval=0.25,0.5,1")
     add("--processes", type=int, help="parallel threads (default: all cores)")
+    add("--compare-to", metavar="DESIGN", help="report paired differences of every "
+        "design against this one (default: each cells-* design against its flat design)")
     add("--out", type=Path, required=True, help="output directory")
 
 
@@ -163,7 +170,7 @@ def binary_arguments(args: argparse.Namespace) -> list[str]:
     out += ["--placement", args.placement, "--membership", args.membership]
     out += ["--seeds", str(args.seeds), "--first-seed", str(args.first_seed)]
     for name in (
-        "jobs", "workload", "arrival_rate", "l40_nodes", "a100_nodes", "latency",
+        "jobs", "workload", "arrival_rate", "load", "duration", "warmup", "l40_nodes", "a100_nodes", "latency",
         "interval", "max_staleness", "retry_interval", "radius", "sample_size",
         "cell_size", "contacts", "cell_hops", "cell_topology", "inner_radius",
         "service_event", "service_status",
@@ -200,7 +207,7 @@ def build_config(args: argparse.Namespace, rows: list[dict]) -> dict:
         **{
             key: first[key]
             for key in (
-                "jobs", "workload", "arrival_rate", "l40_nodes", "a100_nodes", "latency",
+                "jobs", "workload", "arrival_rate", "load", "duration", "warmup", "l40_nodes", "a100_nodes", "latency",
                 "interval", "max_staleness", "retry_interval", "radius", "sample_size",
                 "cell_size", "contacts", "cell_hops", "cell_topology", "inner_radius",
                 "forward_hold", "forward_jitter",
@@ -346,6 +353,7 @@ def write_html_report(
     summaries: list[dict],
     chart_names: list[str],
     config: dict,
+    paired: list[dict] = (),
 ) -> None:
     baseline = [summary for summary in summaries if summary["sweep"] == "baseline"]
     columns = (
@@ -410,6 +418,14 @@ def write_html_report(
         for key, value in sorted(config.items())
         if key != "sweeps"
     )
+    paired_section = ""
+    if paired:
+        paired_section = (
+            "<h2>Paired differences</h2><p>Design minus reference, seed by seed on the "
+            "same jobs, with 95% confidence intervals. Every metric is in "
+            "<code>paired.csv</code>.</p>"
+            f"<pre>{escape(format_table(paired))}</pre>"
+        )
     html = f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>TORCH experiment sweep</title>
 <style>
@@ -424,6 +440,7 @@ figcaption {{ color: #6b7280; font-size: 0.85rem; margin-top: 0.25rem; }}
 <p>Means over seeds; raw rows and confidence intervals are in <code>results.json</code>.</p>
 <h2>Configuration</h2><ul>{config_items}</ul>
 <h2>Baseline comparison</h2>{table(baseline)}
+{paired_section}
 <h2>Parameter sweep results</h2>{table(sweep_rows, include_sweep=True) if sweep_rows else "<p>No parameter sweeps requested.</p>"}
 <h2>Charts</h2>{images}
 </body></html>
@@ -437,6 +454,7 @@ def write_outputs(
     summaries: list[dict],
     sweeps: dict[str, list[float | int]],
     config: dict,
+    paired: list[dict] = (),
 ) -> None:
     out.mkdir(parents=True, exist_ok=True)
     (out / "results.json").write_text(
@@ -448,7 +466,9 @@ def write_outputs(
     chart_dir = out / "charts"
     chart_names = write_baseline_charts(chart_dir, summaries)
     chart_names += write_sweep_charts(chart_dir, summaries, sweeps)
-    write_html_report(out / "index.html", summaries, chart_names, config)
+    if paired:
+        write_paired_csv(out / "paired.csv", paired)
+    write_html_report(out / "index.html", summaries, chart_names, config, paired)
 
 
 def print_baseline(summaries: list[dict]) -> None:
@@ -478,13 +498,20 @@ def main() -> None:
         rows = run_sweep(binary, binary_arguments(args), Path(work))
     summaries = summarize(rows)
     config = build_config(args, rows)
-    write_outputs(args.out, rows, summaries, config["sweeps"], config)
+    if args.compare_to and args.compare_to not in config["designs"]:
+        sys.exit(f"error: --compare-to {args.compare_to} is not one of the designs run")
+    paired = paired_differences(rows, compare_to=args.compare_to)
+    write_outputs(args.out, rows, summaries, config["sweeps"], config, paired)
     elapsed = time.perf_counter() - started
     print(
         f"{len(rows)} runs ({len(summaries)} cases x {args.seeds} seeds) "
         f"in {elapsed:.1f} s; wrote {args.out}\n"
     )
     print_baseline(summaries)
+    baseline_pairs = [record for record in paired if record["sweep"] == "baseline"]
+    if baseline_pairs:
+        print()
+        print(format_table(baseline_pairs))
 
 
 if __name__ == "__main__":

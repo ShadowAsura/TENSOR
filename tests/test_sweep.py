@@ -28,6 +28,7 @@ from experiments.stats import (
     summarize,
     sweeps_in,
 )
+from experiments.paired import paired_differences
 from experiments.sweep import find_binary, write_outputs
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -168,3 +169,36 @@ def test_driver_runs_the_real_binary_on_a_tiny_sweep(tmp_path):
     assert (out / "index.html").exists()
     assert (out / "charts" / "baseline_delay.svg").exists()
     assert not (out / "rows.json").exists()
+
+
+def paired_rows(design, delays, membership="static", **extra):
+    rows = []
+    for seed, delay in enumerate(delays):
+        row = make_row(0, design, seed, membership=membership, delay=delay)
+        row.update(lost=0, **extra)
+        rows.append(row)
+    return rows
+
+
+def test_paired_differences_subtract_seed_by_seed():
+    # Seeds differ a lot from each other, but the gap between designs does not.
+    rows = paired_rows("gossip", [1.0, 5.0, 9.0]) + paired_rows("cells-gossip", [0.5, 4.5, 8.5])
+    (record,) = paired_differences(rows)
+    assert (record["design"], record["reference"], record["seeds"]) == ("cells-gossip", "gossip", 3)
+    assert record["delay_diff"] == -0.5 and record["delay_diff_ci95"] == 0.0
+    assert (record["delay_reference"], record["delay_design"]) == (5.0, 4.5)
+
+
+def test_paired_differences_need_the_same_workload():
+    rows = paired_rows("gossip", [1.0, 2.0]) + paired_rows("cells-gossip", [1.0, 2.0], jobs=2)
+    assert paired_differences(rows) == []
+
+
+def test_paired_differences_against_a_chosen_design_and_across_runs():
+    rows = paired_rows("centralized", [1.0, 2.0], membership="registry")
+    rows += paired_rows("gossip", [3.0, 4.0], membership="swim")
+    (record,) = paired_differences(rows, compare_to="centralized")
+    assert (record["design"], record["membership"], record["delay_diff"]) == ("gossip", "dynamic", 2.0)
+    ring, full = paired_rows("cells-gossip", [3.0, 4.0]), paired_rows("cells-gossip", [2.0, 2.0])
+    (record,) = paired_differences(ring, full)
+    assert (record["reference"], record["delay_diff"]) == ("cells-gossip", 1.5)

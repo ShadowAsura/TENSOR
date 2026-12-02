@@ -11,6 +11,21 @@ use crate::util::Rng;
 pub const PROFILES: [(u32, f64, f64, f64); 3] = [(1, 24.0, 2.0, 6.0), (1, 64.0, 4.0, 10.0), (2, 48.0, 6.0, 14.0)];
 /// An A100 runs a job in this fraction of its L40 time.
 pub const A100_SPEEDUP: f64 = 0.75;
+/// The A100/L40 runtime ratios of the heterogeneous workload.
+pub const HETEROGENEOUS_SPEEDUPS: [f64; 3] = [0.35, 0.6, 0.9];
+
+/// Expected GPU-seconds one job needs, if the share of work that lands on
+/// A100s equals `a100_share`, their share of the cluster's GPUs.
+pub fn mean_gpu_seconds(heterogeneous: bool, a100_share: f64) -> f64 {
+    let l40: f64 = PROFILES.iter().map(|&(count, _, lo, hi)| count as f64 * (lo + hi) / 2.0).sum::<f64>()
+        / PROFILES.len() as f64;
+    let speedup = if heterogeneous {
+        HETEROGENEOUS_SPEEDUPS.iter().sum::<f64>() / HETEROGENEOUS_SPEEDUPS.len() as f64
+    } else {
+        A100_SPEEDUP
+    };
+    l40 * (1.0 - a100_share + a100_share * speedup)
+}
 
 #[derive(Clone, Debug)]
 pub struct Submission {
@@ -50,7 +65,7 @@ pub fn heterogeneous_workload(seed: u64, count: usize, arrival_rate: f64) -> Vec
         .into_iter()
         .map(|s| {
             let l40_runtime = s.job.runtime_on(l40).unwrap();
-            let speedup = *rng.choice(&[0.35, 0.6, 0.9]);
+            let speedup = *rng.choice(&HETEROGENEOUS_SPEEDUPS);
             let mut job = (*s.job).clone();
             job.runtime_by_gpu = vec![(l40, l40_runtime), (a100, l40_runtime * speedup)];
             job.validate().expect("valid job");
