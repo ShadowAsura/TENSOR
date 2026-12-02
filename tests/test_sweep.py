@@ -394,3 +394,14 @@ def test_rows_record_the_hops_a_design_used_and_the_split_state():
     assert rows["cells-sampling"]["mean_node_statuses"] == 0
     assert rows["cells-sampling"]["mean_node_members"] > 0
     assert rows["cells-gossip"]["mean_node_statuses"] > 0
+
+
+def test_global_periodic_pushes_to_everyone_and_costs_more_than_the_ring():
+    setup = Setup(jobs=8, l40_nodes=3, a100_nodes=3)
+    rows = {
+        design: simulate(expand_cases(setup, [design], ["backfill"])[0], 0)
+        for design in ("periodic", "global-periodic")
+    }
+    assert rows["global-periodic"]["mean_node_statuses"] == 5  # every other node
+    assert rows["periodic"]["mean_node_statuses"] < 5
+    assert rows["global-periodic"]["messages"] > rows["periodic"]["messages"]

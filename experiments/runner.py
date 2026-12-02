@@ -33,10 +33,17 @@ DESIGNS = ("centralized", "global-gossip", "gossip", "periodic", "sampling", "be
 # Each runs its base design (the name after "cells-") inside cells that link
 # to each other, so no node holds the whole member list.
 CELL_DESIGNS = ("cells-gossip", "cells-periodic", "cells-sampling", "cells-beehive")
-ALL_DESIGNS = DESIGNS + CELL_DESIGNS
+# Periodic status pushes on a full mesh: every node sends to every other, the
+# dense baseline that `periodic` (a sparse ring) and `cells-periodic` avoid.
+# Opt-in, like the cell designs.
+GLOBAL_PERIODIC = "global-periodic"
+ALL_DESIGNS = DESIGNS + CELL_DESIGNS + (GLOBAL_PERIODIC,)
 PLACEMENTS = ("strict", "backfill", "sia")
 DEFAULT_PLACEMENTS = ("strict", "backfill")
-PEER_DESIGNS = ("global-gossip", "gossip", "periodic", "sampling", "beehive") + CELL_DESIGNS
+PEER_DESIGNS = (
+    "global-gossip", "gossip", "periodic", "sampling", "beehive", GLOBAL_PERIODIC
+) + CELL_DESIGNS
+FULL_MESH_DESIGNS = ("global-gossip", GLOBAL_PERIODIC)
 # "dynamic" is SWIM for peer-to-peer designs and the registry for centralized.
 MEMBERSHIPS = ("static", "dynamic")
 
@@ -72,18 +79,20 @@ SWEEP_PARAMETERS = {
     "cell-hops": "cell_hops",
 }
 PARAMETER_APPLICABILITY = {
-    "interval": frozenset({"global-gossip", "gossip", "periodic", "cells-gossip", "cells-periodic"}),
+    "interval": frozenset(
+        {"global-gossip", GLOBAL_PERIODIC, "gossip", "periodic", "cells-gossip", "cells-periodic"}
+    ),
     "max_staleness": frozenset(
-        {"global-gossip", "gossip", "periodic", "cells-gossip", "cells-periodic"}
+        {"global-gossip", GLOBAL_PERIODIC, "gossip", "periodic", "cells-gossip", "cells-periodic"}
     ),
     "sample_size": frozenset({"sampling", "cells-sampling"}),
     "radius": frozenset({"gossip", "periodic", "sampling", "beehive"} | set(CELL_DESIGNS)),
     "forward_hold": frozenset(
-        {"global-gossip", "gossip", "periodic", "sampling",
+        {"global-gossip", GLOBAL_PERIODIC, "gossip", "periodic", "sampling",
          "cells-gossip", "cells-periodic", "cells-sampling"}
     ),
     "forward_jitter": frozenset(
-        {"global-gossip", "gossip", "periodic", "sampling",
+        {"global-gossip", GLOBAL_PERIODIC, "gossip", "periodic", "sampling",
          "cells-gossip", "cells-periodic", "cells-sampling"}
     ),
     "nodes": frozenset(ALL_DESIGNS),
@@ -297,7 +306,7 @@ def build_nodes(case: Case, seed: int) -> list[Node]:
     elif case.membership == "swim":
         policy = (
             topology.FullMesh()
-            if case.design == "global-gossip"
+            if case.design in FULL_MESH_DESIGNS
             else topology.StableRing(radius=setup.radius, seed=seed)
         )
         shared["membership"] = clusters.swim(
@@ -307,7 +316,7 @@ def build_nodes(case: Case, seed: int) -> list[Node]:
     elif case.membership == "static":
         shared["neighborhoods"] = (
             topology.full_mesh(ids)
-            if case.design == "global-gossip"
+            if case.design in FULL_MESH_DESIGNS
             else topology.ring_with_shortcuts(ids, radius=setup.radius, seed=seed)
         )
         shared["forwarding"] = RingForwarding(
@@ -330,7 +339,7 @@ def build_nodes(case: Case, seed: int) -> list[Node]:
             max_staleness=setup.max_staleness,
             **shared,
         )
-    if base == "periodic":
+    if base in ("periodic", GLOBAL_PERIODIC):
         return clusters.periodic(
             specs,
             interval=setup.interval,

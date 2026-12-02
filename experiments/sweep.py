@@ -230,8 +230,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         choices=ALL_DESIGNS,
         default=list(DESIGNS),
         help=(
-            "designs to compare (default: every design but the cell designs,"
-            " which are cells-gossip, cells-periodic, cells-sampling and cells-beehive)"
+            "designs to compare (default: every design but the cell designs, which are"
+            " cells-gossip, cells-periodic, cells-sampling and cells-beehive, and"
+            " global-periodic, periodic on a full mesh)"
         ),
     )
     parser.add_argument(
