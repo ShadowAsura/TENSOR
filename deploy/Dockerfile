@@ -3,14 +3,14 @@
 #
 # Build from the repository root (docker compose and deploy/aws/push-image.sh
 # do): `docker build -f deploy/Dockerfile .`. The node is the Rust
-# `torch-node` binary (see rust/README.md); it has no system library
+# `torch-node` binary (see torchsched/README.md); it has no system library
 # dependencies beyond libc, and the Python package is not in the image.
 
 FROM rust:1-slim-bookworm AS build
 WORKDIR /src
-COPY rust/Cargo.toml rust/Cargo.lock ./
-COPY rust/src ./src
-COPY rust/tests ./tests
+COPY torchsched/Cargo.toml torchsched/Cargo.lock ./
+COPY torchsched/src ./src
+COPY torchsched/tests ./tests
 RUN cargo build --release --locked --bin torch-node
 
 FROM debian:bookworm-slim

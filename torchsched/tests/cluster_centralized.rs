@@ -272,7 +272,7 @@ fn centralized_rejects_a_worker_named_like_the_coordinator() {
 
 #[test]
 fn strict_fifo_keeps_the_legacy_baseline_invariants() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/legacy_centralized_timelines.json");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/legacy_centralized_timelines.json");
     let data: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let cases = data["data"].as_array().unwrap();
     assert_eq!(cases.len(), 4);

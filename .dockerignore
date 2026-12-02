@@ -16,4 +16,4 @@ htmlcov/
 .idea/
 build/
 dist/
-rust/target/
+torchsched/target/

@@ -26,7 +26,7 @@ per process.
 ## Build
 
 ```sh
-cd rust
+cd torchsched
 cargo build --release                       # torch-sweep and torch-node
 cargo build --release --no-default-features # simulator and torch-sweep only
 ```

@@ -13,4 +13,4 @@ htmlcov/
 *.log
 .idea/
 .vscode/
-rust/target/
+torchsched/target/
