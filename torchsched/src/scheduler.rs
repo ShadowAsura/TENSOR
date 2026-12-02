@@ -85,6 +85,9 @@ pub struct Tracked {
     pub last_heard: f64,
     /// Schedulers that tried this job on its current lap, ending with this one.
     pub visited: Vec<NodeId>,
+    /// The forwarding policy had nowhere left to send the job, so the next
+    /// retry starts a new lap. Until then `visited` must be kept.
+    pub lap_over: bool,
     /// Not forwarded before this time (see `ForwardingPolicy::hold`).
     pub hold_until: f64,
 }
@@ -291,6 +294,7 @@ impl State {
             handoff_id: None,
             last_heard: 0.0,
             visited,
+            lap_over: false,
             hold_until,
         });
     }
@@ -298,6 +302,7 @@ impl State {
     fn set_visited_self(t: &mut Tracked, me: NodeId) {
         t.visited.clear();
         t.visited.push(me);
+        t.lap_over = false;
     }
 
     pub(crate) fn maybe_start_round_default(&mut self, ctx: &Ctx<'_>, out: &mut Vec<Action>) {
@@ -590,7 +595,9 @@ impl<H: Hooks> Scheduler<H> {
                 continue;
             }
             let me = self.st.me;
-            if let Some(t) = self.st.jobs.get_mut(&id) {
+            // A job still on its lap (held, or waiting for a round) keeps its
+            // history: forgetting it can bounce the job between two nodes forever.
+            if let Some(t) = self.st.jobs.get_mut(&id).filter(|t| t.lap_over) {
                 State::set_visited_self(t, me);
             }
             out.push(Action::Observe(Metric::PlacementRetried { job_id: id, reason: reason("no capacity found") }));
@@ -649,6 +656,7 @@ impl<H: Hooks> Scheduler<H> {
                 State::set_phase_of(&mut st.n_pending, t, Phase::Pending);
                 t.handoff_id = None;
                 t.visited = visited;
+                t.lap_over = false;
                 t.hold_until = hold_until;
                 self.request_round(ctx, out);
             }
@@ -752,7 +760,10 @@ impl<H: Hooks> Scheduler<H> {
                 continue;
             }
             let hop = st.forwarding.as_mut().unwrap().next_hop(&t.job, &t.visited, neighbors, live, links);
-            let Some(hop) = hop else { continue }; // lap over; wait for the retry timer
+            let Some(hop) = hop else {
+                st.jobs.get_mut(id).unwrap().lap_over = true; // wait for the retry timer
+                continue;
+            };
             // Keep the job until the hop acknowledges it, in case this is lost.
             st.next_id += 1;
             let handoff = Tag::new(st.me, (st.incarnation << 40) | st.next_id);
@@ -1506,6 +1517,23 @@ mod tests {
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].0, n("a"));
         assert_eq!(f[0].1.visited, vec![n("c")]);
+    }
+
+    #[test]
+    fn retry_timer_keeps_the_history_of_a_lap_still_in_progress() {
+        let mut h = fwd_harness("b", 0.1);
+        h.recv("a", ForwardJob { job: job("big", 2), visited: vec![n("a")], handoff_id: tag("a", 1) });
+        assert!(forwards(&h.answer(vec![rec2("b", 0)])).is_empty()); // held
+        h.now = 0.05;
+        h.feed(Event::TimerFired(TimerKey::local(T_RETRY)));
+        assert!(forwards(&h.answer(vec![rec2("b", 0)])).is_empty());
+        h.now = 0.1;
+        h.feed(Event::TimerFired(TimerKey::local(T_HOLD)));
+        let a = h.answer(vec![rec2("b", 0)]);
+        let f = forwards(&a);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].0, n("c"));
+        assert_eq!(f[0].1.visited, vec![n("a"), n("b")]);
     }
 
     #[test]

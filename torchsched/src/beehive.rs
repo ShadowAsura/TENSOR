@@ -527,7 +527,10 @@ impl BeehiveScheduler {
                 ctx.links(),
             )
         };
-        let Some(hop) = hop else { return };
+        let Some(hop) = hop else {
+            st.jobs.get_mut(&job_id).expect("checked above").lap_over = true;
+            return;
+        };
         hooks.blocked.shift_remove(&job_id);
         st.set_phase(job_id, Phase::Forwarding);
         let handoff = st.new_id();
@@ -774,6 +777,38 @@ mod tests {
         assert!(policy
             .next_hop(&jb, &[n("a"), n("b")], &set(&["c"]), &set(&["a", "b", "c"]), &set(&[]))
             .is_none());
+    }
+
+    /// Hand node "b" the job `id`, already tried by "a".
+    fn forwarded_from_a(b: &mut Peer, id: &str) -> Vec<Action> {
+        let handoff = crate::types::ids::Tag::new(n("a"), id.len() as u64);
+        let msg = ForwardJob { job: job(id, 80.0, 1.0), visited: vec![n("a")], handoff_id: handoff };
+        b.recv("a", msg.into(), 0.0)
+    }
+    fn retry_timer() -> Event {
+        Event::TimerFired(TimerKey::local(crate::scheduler::T_RETRY))
+    }
+
+    #[test]
+    fn retry_timer_keeps_the_history_of_a_job_waiting_its_turn() {
+        let mut b = Peer::new(spec("b", "L40"), &["a", "b"], &["a"], BeehiveConfig::default());
+        b.boot();
+        forwarded_from_a(&mut b, "first");
+        forwarded_from_a(&mut b, "second"); // queued behind the open attempt
+        b.handle(retry_timer(), 0.25);
+        assert_eq!(b.sched.jobs()[&JobId::new("second")].visited, vec![n("a"), n("b")]);
+    }
+
+    #[test]
+    fn retry_timer_starts_a_new_lap_once_routing_runs_out_of_nodes() {
+        let mut b = Peer::new(spec("b", "L40"), &["a", "b"], &[], BeehiveConfig::default());
+        b.boot();
+        let local = sends(&forwarded_from_a(&mut b, "j"), MsgKind::ReserveRequest)[0].1.clone();
+        let denied = sends(&b.recv("b", local, 0.0), MsgKind::ReserveReply)[0].1.clone();
+        b.recv("b", denied, 0.0);
+        assert!(sends(&b.handle(Event::TimerFired(route_key(JobId::new("j"))), 0.1), MsgKind::ForwardJob).is_empty());
+        b.handle(retry_timer(), 0.25);
+        assert_eq!(b.sched.jobs()[&JobId::new("j")].visited, vec![n("b")]);
     }
 
     // ---- BeeCellForwarding ----
