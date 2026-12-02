@@ -4,6 +4,7 @@ Tests for the SSH cluster control and the demo's results row.
 
 import json
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -215,3 +216,59 @@ def test_injected_losses_move_scenario_times_to_the_wall_clock():
 
 def test_cleanup_of_a_runner_that_never_started_does_not_raise():
     ScenarioRunner(Scenario(), {}, "compose.yaml", scale=1.0, seed=0).cleanup()
+
+
+def crashed_runner(**kills):
+    runner = ScenarioRunner(Scenario(), {}, "compose.yaml", scale=1.0, seed=0)
+    runner.kills = {node: list(times) for node, times in kills.items()}
+    return runner
+
+
+def test_jobs_that_died_with_a_node_are_counted_even_after_it_restarts():
+    killed = time.time() - 60
+    runner = crashed_runner(x=[killed])
+    runner.check_crashes([
+        # handed to x after its jobs were saved, just before it died
+        ob(killed - 0.2, "JobForwarded", node="w1", job_id="handed", to="x"),
+        # x worked on it and then went silent
+        ob(killed - 0.4, "JobForwarded", node="w1", job_id="queued", to="x"),
+        ob(killed - 0.3, "ReservationRejected", node="x", job_id="queued"),
+    ])
+    assert runner.lost_with == {"handed": "x", "queued": "x"}
+
+
+def test_jobs_with_a_live_owner_are_not_counted_as_lost():
+    killed = time.time() - 60
+    runner = crashed_runner(x=[killed])
+    runner.check_crashes([
+        # x passed it on before dying
+        ob(killed - 2, "JobForwarded", node="w1", job_id="moved", to="x"),
+        ob(killed - 1, "JobForwarded", node="x", job_id="moved", to="w2"),
+        # the sender took the handoff back
+        ob(killed - 1, "JobForwarded", node="w1", job_id="back", to="x"),
+        ob(killed + 5, "PlacementRetried", node="w1", job_id="back"),
+        # handed to the restarted node
+        ob(killed + 5, "JobForwarded", node="w1", job_id="after", to="x"),
+        # finished before the crash
+        ob(killed - 1, "JobCompleted", node="x", job_id="done", worker="x"),
+        # never near the crashed node
+        ob(killed - 1, "JobStarted", node="w1", job_id="elsewhere", worker="x"),
+    ])
+    assert runner.lost_with == {}
+
+
+def test_a_crash_is_not_judged_until_senders_have_had_time_to_react():
+    killed = time.time() - 1
+    runner = crashed_runner(x=[killed])
+    handoff = [ob(killed - 0.2, "JobForwarded", node="w1", job_id="a", to="x")]
+    runner.check_crashes(handoff)
+    assert runner.lost_with == {}
+    runner.check_crashes(handoff, settle=0.5)
+    assert runner.lost_with == {"a": "x"}
+
+
+def test_any_of_several_crashes_of_a_node_can_lose_a_job():
+    first, second = time.time() - 120, time.time() - 60
+    runner = crashed_runner(x=[first, second])
+    runner.check_crashes([ob(second - 0.2, "JobForwarded", node="w1", job_id="a", to="x")])
+    assert runner.lost_with == {"a": "x"}

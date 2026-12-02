@@ -29,6 +29,8 @@ crashes are picked with `--seed`:
   node goes down at once); a restart starts it again with empty state.
   Just before each kill the demo saves the node's jobs, observations and
   counters (`GET /jobs`, `/observations`, `/metrics`), which live in memory.
+  Jobs that reach the node between that save and its death are found from
+  the other observations: their latest one shows the dead node owning them.
 * A partition disconnects the nodes' containers from the cluster network
   (and connects a group of several to a network of its own), so they keep
   running but cannot reach, or be reached by, anyone else. The demo cannot
@@ -345,7 +347,8 @@ class ScenarioRunner:
         order = {"heal": 0, "restart": 1, "join": 2, "cut": 3, "leave": 4, "crash": 5}
         self.events = sorted(events, key=lambda e: (e[0], order[e[1]]))
         self.down: set[str] = set()  # crashed, not restarted
-        self.crashed_at: dict[str, float] = {}  # down node -> when it was killed
+        # node -> wall-clock times it was killed, kept after a restart
+        self.kills: dict[str, list[float]] = {}
         self.cut: set[str] = set()  # partitioned, not healed
         self.left: dict[str, float] = {}  # node -> when it was asked to leave
         self.joined: set[str] = set()
@@ -378,21 +381,32 @@ class ScenarioRunner:
     def join(self) -> None:
         self._thread.join()
 
-    def check_handoffs(self, seen: list[dict], settle: float = 10.0) -> None:
+    def check_crashes(self, seen: list[dict], settle: float = 10.0, skew: float = 0.1) -> None:
         """
-        Record jobs handed to a node just before it was killed, after the
-        demo saved its jobs: their last observation is the handoff to it.
-        Wait `settle` seconds after the crash first, because a sender that
-        never got the handoff's acknowledgement takes the job back.
+        Record jobs that died with a crashed node but were missing from the
+        jobs saved just before the kill: jobs it was handed, or worked on,
+        between the save and its death. The node may have restarted since.
+
+        A job's owner is told by its latest observation: the node it was
+        forwarded to, else the node that observed it. The job is lost if
+        that node was killed after the observation (give or take `skew`
+        between clocks). Wait `settle` seconds after the kill first, because
+        a sender that never got a handoff's acknowledgement takes the job
+        back, and any owner still alive shows later activity.
         """
-        last: dict[str, dict] = {}
+        latest: dict[str, dict] = {}
         for o in sorted(seen, key=lambda o: o["time"]):
-            last[o["metric"]["job_id"]] = o
-        for job_id, o in last.items():
-            to = o["metric"].get("to")
-            if o["type"] == "JobForwarded" and to in self.down:
-                if time.monotonic() - self.crashed_at[to] > settle:
-                    self.lost_with.setdefault(job_id, to)
+            latest[o["metric"]["job_id"]] = o
+        now = time.time()
+        for job_id, o in latest.items():
+            if o["type"] == "JobCompleted":
+                continue
+            owner = o["metric"]["to"] if o["type"] == "JobForwarded" else o["node_id"]
+            if any(
+                o["time"] <= killed + skew and now - killed > settle
+                for killed in self.kills.get(owner, ())
+            ):
+                self.lost_with.setdefault(job_id, owner)
 
     def check_left(self, client: httpx.Client, grace: float) -> None:
         """
@@ -443,7 +457,7 @@ class ScenarioRunner:
                         self._save(str(target))
                         self._kill(str(target))
                         self.down.add(str(target))
-                        self.crashed_at[str(target)] = time.monotonic()
+                        self.kills.setdefault(str(target), []).append(time.time())
                         label = f"crashed {target}"
                     case "restart":
                         self._start(str(target))
@@ -756,7 +770,7 @@ def main() -> None:
                     runner.check_left(client, LEAVE_GRACE)
                 seen = observations(client)
                 if runner:
-                    runner.check_handoffs(seen)
+                    runner.check_crashes(seen)
                 completed = {o["metric"]["job_id"] for o in seen if o["type"] == "JobCompleted"}
                 failed = [o for o in seen if o["type"] == "JobFailed"]
                 if failed:
