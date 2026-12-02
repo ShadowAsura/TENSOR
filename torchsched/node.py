@@ -5,6 +5,7 @@ Combine components into one node that a runtime drives.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from random import Random
 
 from torchsched.interfaces.component import (
@@ -91,6 +92,26 @@ def _bound(fn, name: str):
     return fn
 
 
+@dataclass(frozen=True, slots=True)
+class StateSize:
+    """
+    How many records about other nodes a node holds.
+
+    `members` are membership records (SWIM records, a static member list),
+    `links` are contacts in other neighborhoods, and `statuses` are peers'
+    worker statuses kept by dissemination (zero for sampling, which keeps
+    no standing view). A node's records of itself count too.
+    """
+
+    members: int
+    links: int
+    statuses: int
+
+    @property
+    def total(self) -> int:
+        return self.members + self.links + self.statuses
+
+
 class Node:
     """
     Route each event to the component that owns it.
@@ -153,6 +174,18 @@ class Node:
     @property
     def node_id(self) -> NodeId:
         return self.ctx.node_id
+
+    def state_size(self) -> StateSize:
+        """
+        The records this node holds about the rest of the cluster right now.
+        A design that keeps no global state holds a number that does not
+        grow with the cluster.
+        """
+        return StateSize(
+            members=len(self.membership.view()),
+            links=len(self.membership.links()),
+            statuses=len(getattr(self.dissemination, "view", ())),
+        )
 
     def address_of(self, node_id: NodeId) -> str | None:
         """

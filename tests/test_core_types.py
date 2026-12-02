@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from torchsched.node import Node, NodeContext
+from torchsched.node import Node, NodeContext, StateSize
 from torchsched.types.actions import CancelTimer, Send, SetTimer
 from torchsched.types.events import Boot, ExecutionFinished, JobSubmitted, Received, TimerFired
 from torchsched.types.messages import (
@@ -375,3 +375,15 @@ def test_only_runtimes_import_io_runtimes():
             )
             violations += [f"{path.name}: imports {n}" for n in names if n in runtime_modules]
     assert not violations, violations
+
+
+def test_state_size_counts_the_records_a_node_holds():
+    node, _ = make_node()
+    assert node.state_size() == StateSize(members=0, links=1, statuses=0)
+
+    class Viewing(FakeDissemination):
+        view = {"n2": None, "n3": None}
+
+    node, _ = make_node(dissemination=Viewing())
+    size = node.state_size()
+    assert (size.statuses, size.total) == (2, 3)

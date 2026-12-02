@@ -76,6 +76,35 @@ unplaceable job circulates continuously and about 96% of all messages are
 with about the same mean delay, and jitter made no measurable difference.
 The default is 0 (the legacy behavior); use 0.1 for scaling experiments.
 
+### Cell designs: no node holds the whole cluster
+
+`cells-gossip`, `cells-periodic`, `cells-sampling` and `cells-beehive` run
+the same design inside cells (`"topology": "cells"`, described in `torchsched.clusters.from_config`): the
+cluster is split into `round(nodes / cell-size)` cells by hashing node ids,
+each cell is a full mesh with its own SWIM (when dynamic), and cells link
+in a ring with shortcuts through `--contacts` fixed contacts per linked
+cell. A job that fits nowhere in its cell moves on to another cell. They
+are opt-in: the default `--designs` leaves them out.
+
+```sh
+python -m experiments.sweep --out results/cells \
+    --designs gossip sampling beehive cells-gossip cells-sampling cells-beehive \
+    --placement backfill --membership static --seeds 5 \
+    --forward-hold 0.1 --scale-load --sweep nodes=24,96,384
+```
+
+`--cell-size` (default 8) and `--contacts` (default 5) set the baseline;
+`--sweep cell-size=...`, `--sweep contacts=...` and `--sweep radius=...`
+vary them for the cell designs only. Because the cell count follows the
+node count, a `nodes` sweep keeps cells the same size as the cluster grows.
+
+Every row reports the records each node holds about others when the run
+ends: `mean_node_state` over all nodes and `max_node_state` for the
+fullest one. A record is a membership record, a contact, or a peer's worker
+status (`Node.state_size`). It counts what the code holds, so a static
+member list counts in full, and a design that keeps no global state shows a
+number that does not grow with `nodes`.
+
 ### Node service time
 
 By default a node handles an event instantly, so a centralized coordinator

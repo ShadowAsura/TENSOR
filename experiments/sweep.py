@@ -36,6 +36,7 @@ from experiments.charts import (
     write_stacked_percentage_chart,
 )
 from experiments.runner import (
+    ALL_DESIGNS,
     DESIGNS,
     DEFAULT_PLACEMENTS,
     MEMBERSHIPS,
@@ -59,6 +60,8 @@ METRICS = (
     ("messages", "Mean network messages", 1.0, ""),
     ("traffic_bytes", "Mean network traffic", 0.001, "KB"),
     ("max_node_busy", "Busiest node's load", 100.0, "%"),
+    ("mean_node_state", "Mean records held per node", 1.0, ""),
+    ("max_node_state", "Most records held by one node", 1.0, ""),
 )
 
 ROW_FIELDS = (
@@ -99,6 +102,8 @@ ROW_FIELDS = (
     "traffic_bytes",
     "max_node_busy",
     "mean_node_busy",
+    "mean_node_state",
+    "max_node_state",
 )
 
 SUMMARY_FIELDS = (
@@ -118,6 +123,8 @@ SUMMARY_FIELDS = (
     "retry_interval",
     "radius",
     "sample_size",
+    "cell_size",
+    "contacts",
     "forward_hold",
     "forward_jitter",
     "service_event",
@@ -153,6 +160,10 @@ SUMMARY_FIELDS = (
     "max_node_busy_ci95",
     "mean_mean_node_busy",
     "mean_node_busy_ci95",
+    "mean_mean_node_state",
+    "mean_node_state_ci95",
+    "mean_max_node_state",
+    "max_node_state_ci95",
 )
 
 
@@ -177,7 +188,7 @@ def parse_sweep(text: str) -> tuple[str, list[float | int]]:
         raise argparse.ArgumentTypeError("sweep values must be finite")
     if len(set(values)) != len(values):
         raise argparse.ArgumentTypeError("sweep values must be unique")
-    if canonical in ("radius", "sample_size", "nodes", "jobs"):
+    if canonical in ("radius", "sample_size", "nodes", "jobs", "cell_size", "contacts"):
         if any(value != int(value) for value in values):
             raise argparse.ArgumentTypeError(f"{name} values must be integers")
         values = [int(value) for value in values]
@@ -188,9 +199,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--designs",
         nargs="+",
-        choices=DESIGNS,
+        choices=ALL_DESIGNS,
         default=list(DESIGNS),
-        help="designs to compare (default: all)",
+        help=(
+            "designs to compare (default: every design but the cell designs,"
+            " which are cells-gossip, cells-periodic, cells-sampling and cells-beehive)"
+        ),
     )
     parser.add_argument(
         "--placement",
@@ -220,6 +234,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--retry-interval", type=float, default=0.25)
     parser.add_argument("--radius", type=int, default=1)
     parser.add_argument("--sample-size", type=int, default=2)
+    parser.add_argument(
+        "--cell-size", type=int, default=8, help="nodes per cell, for the cells-* designs"
+    )
+    parser.add_argument(
+        "--contacts", type=int, default=5, help="links per neighboring cell (cells-* designs)"
+    )
     parser.add_argument(
         "--scale-load",
         action="store_true",
@@ -279,6 +299,8 @@ def arguments_to_setup(args: argparse.Namespace) -> Setup:
         retry_interval=args.retry_interval,
         radius=args.radius,
         sample_size=args.sample_size,
+        cell_size=args.cell_size,
+        contacts=args.contacts,
         forward_hold=args.forward_hold,
         forward_jitter=args.forward_jitter,
         scale_load=args.scale_load,
@@ -448,6 +470,8 @@ def write_html_report(
         ("mean_messages", "Messages"),
         ("mean_traffic_bytes", "Traffic (KB)"),
         ("mean_max_node_busy", "Busiest node (load)"),
+        ("mean_mean_node_state", "Records per node"),
+        ("mean_max_node_state", "Most records on a node"),
     )
 
     def table(rows: list[dict], *, include_sweep: bool = False) -> str:
