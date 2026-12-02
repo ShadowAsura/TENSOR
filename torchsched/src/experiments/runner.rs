@@ -1,5 +1,5 @@
 //! Reusable experiment execution and aggregation for seeded scheduling runs
-//! (mirrors `experiments/runner.py`).
+//! (the Python runner it replaced is gone).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -515,7 +515,7 @@ pub struct Row {
     pub case_index: usize,
 }
 
-/// The columns of `rows.csv` (experiments/sweep.py `ROW_FIELDS`).
+/// The columns of `rows.csv` (experiments/stats.py `ROW_FIELDS`).
 pub const ROW_FIELDS: [&str; 46] = [
     "case_index",
     "design",

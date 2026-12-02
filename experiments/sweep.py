@@ -1,11 +1,13 @@
 """
 Run every scheduling design on paired seeded workloads and sweep protocol parameters.
 
-The default run compares every design with strict FIFO and backfill placement,
-on static and dynamic membership (SWIM for peer-to-peer designs, the registry
-for centralized), on the same seeds. `--sweep` varies one parameter at a time
-while every other setting stays at its baseline; repeat it for several
-parameters:
+This is the reporting front end for the Rust `torch-sweep` binary, which runs
+the simulations (build it with `cargo build --release --manifest-path
+torchsched/Cargo.toml`). The default run compares every design with strict FIFO
+and backfill placement, on static and dynamic membership (SWIM for peer-to-peer
+designs, the registry for centralized), on the same seeds. `--sweep` varies one
+parameter at a time while every other setting stays at its baseline; repeat it
+for several parameters:
 
     python -m experiments.sweep --out results/baseline
     python -m experiments.sweep --out results/sweeps --seeds 100 \
@@ -14,7 +16,8 @@ parameters:
 
 The output directory gets raw per-seed rows, per-case summary statistics, an
 HTML report, and dependency-free SVG charts. Runs are deterministic: the same
-arguments and code produce the same metrics.
+arguments and code produce the same metrics. Options not given here keep the
+binary's defaults (see `torch-sweep --help`).
 """
 
 from __future__ import annotations
@@ -22,352 +25,186 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import math
 import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import time
 from collections import defaultdict
 from html import escape
 from pathlib import Path
 from typing import Any
 
-from torchsched.scenarios import load_scenario
-
 from experiments.charts import (
     write_bar_chart,
     write_line_chart,
     write_stacked_percentage_chart,
 )
-from experiments.runner import (
-    ALL_DESIGNS,
-    DESIGNS,
-    DEFAULT_PLACEMENTS,
-    MEMBERSHIPS,
-    PLACEMENTS,
-    SWEEP_PARAMETERS,
-    Setup,
-    expand_cases,
-    parameter_applies,
-    run_cases,
+from experiments.stats import (
+    METRICS,
+    ROW_FIELDS,
+    SUMMARY_FIELDS,
+    applicable_designs,
     summarize,
+    sweeps_in,
 )
 
-METRICS = (
-    ("delay", "Mean scheduling delay", 1.0, "s"),
-    ("completion_time", "Mean completion time", 1.0, "s"),
-    ("makespan", "Mean makespan", 1.0, "s"),
-    ("throughput", "Mean throughput", 1.0, "jobs/s"),
-    ("utilization", "Mean GPU utilization", 100.0, "%"),
-    ("rejected", "Mean rejected reservations", 1.0, ""),
-    ("retries", "Mean placement retries", 1.0, ""),
-    ("messages", "Mean network messages", 1.0, ""),
-    ("traffic_bytes", "Mean network traffic", 0.001, "KB"),
-    ("max_node_busy", "Busiest node's load", 100.0, "%"),
-    ("mean_node_state", "Mean records held per node", 1.0, ""),
-    ("max_node_state", "Most records held by one node", 1.0, ""),
-    ("mean_node_members", "Mean membership records per node", 1.0, ""),
-    ("mean_node_statuses", "Mean worker-status records per node", 1.0, ""),
-    ("mean_node_directory", "Mean join-directory records per node", 1.0, ""),
-    ("max_node_directory", "Most directory records on one node", 1.0, ""),
-)
-
-ROW_FIELDS = (
-    "case_index",
-    "design",
-    "placement",
-    "membership",
-    "sweep",
-    "value",
-    "seed",
-    "jobs",
-    "arrival_rate",
-    "l40_nodes",
-    "a100_nodes",
-    "latency",
-    "interval",
-    "max_staleness",
-    "retry_interval",
-    "radius",
-    "sample_size",
-    "forward_hold",
-    "forward_jitter",
-    "service_event",
-    "service_status",
-    "time_limit",
-    "workload",
-    "completed",
-    "lost",
-    "interrupted",
-    "delay",
-    "p95_delay",
-    "completion_time",
-    "p95_completion_time",
-    "makespan",
-    "throughput",
-    "utilization",
-    "rejected",
-    "retries",
-    "messages",
-    "traffic_bytes",
-    "max_node_busy",
-    "mean_node_busy",
-    "mean_node_state",
-    "max_node_state",
-    "mean_node_members",
-    "mean_node_links",
-    "mean_node_statuses",
-    "mean_node_directory",
-    "max_node_directory",
-)
-
-SUMMARY_FIELDS = (
-    "case_index",
-    "design",
-    "placement",
-    "membership",
-    "sweep",
-    "value",
-    "jobs",
-    "arrival_rate",
-    "l40_nodes",
-    "a100_nodes",
-    "latency",
-    "interval",
-    "max_staleness",
-    "retry_interval",
-    "radius",
-    "sample_size",
-    "cell_size",
-    "contacts",
-    "cell_hops",
-    "forward_hold",
-    "forward_jitter",
-    "service_event",
-    "service_status",
-    "time_limit",
-    "workload",
-    "seeds",
-    "mean_completed",
-    "completed_ci95",
-    "mean_lost",
-    "lost_ci95",
-    "mean_interrupted",
-    "interrupted_ci95",
-    "mean_delay",
-    "delay_ci95",
-    "mean_p95_delay",
-    "p95_delay_ci95",
-    "mean_completion_time",
-    "completion_time_ci95",
-    "mean_p95_completion_time",
-    "p95_completion_time_ci95",
-    "mean_makespan",
-    "makespan_ci95",
-    "mean_throughput",
-    "throughput_ci95",
-    "mean_utilization",
-    "utilization_ci95",
-    "mean_rejected",
-    "rejected_ci95",
-    "mean_retries",
-    "retries_ci95",
-    "mean_messages",
-    "messages_ci95",
-    "mean_traffic_bytes",
-    "traffic_bytes_ci95",
-    "mean_max_node_busy",
-    "max_node_busy_ci95",
-    "mean_mean_node_busy",
-    "mean_node_busy_ci95",
-    "mean_mean_node_state",
-    "mean_node_state_ci95",
-    "mean_max_node_state",
-    "max_node_state_ci95",
-    "mean_mean_node_members",
-    "mean_node_members_ci95",
-    "mean_mean_node_links",
-    "mean_node_links_ci95",
-    "mean_mean_node_statuses",
-    "mean_node_statuses_ci95",
-    "mean_mean_node_directory",
-    "mean_node_directory_ci95",
-    "mean_max_node_directory",
-    "max_node_directory_ci95",
-)
+ROOT = Path(__file__).resolve().parent.parent
+BUILD_HINT = "cargo build --release --manifest-path torchsched/Cargo.toml"
+DEFAULT_PLACEMENTS = ("strict", "backfill")
+ALL_PLACEMENTS = ("strict", "backfill", "sia")
+MEMBERSHIPS = ("static", "dynamic")
 
 
-def parse_sweep(text: str) -> tuple[str, list[float | int]]:
+def find_binary(name: str = "torch-sweep") -> Path | None:
     """
-    Parse `name=value,value`; integer-valued parameters stay integers.
+    The binary in $TORCH_BIN_DIR, else torchsched/target/release, else on PATH.
     """
-    if "=" not in text:
-        raise argparse.ArgumentTypeError("sweeps use name=value,value")
-    name, raw_values = text.split("=", 1)
-    canonical = SWEEP_PARAMETERS.get(name.strip().lower())
-    if canonical is None:
-        choices = ", ".join(sorted(SWEEP_PARAMETERS))
-        raise argparse.ArgumentTypeError(f"unknown sweep {name!r}; choices: {choices}")
-    try:
-        values = [float(part) for part in raw_values.split(",") if part]
-    except ValueError as error:
-        raise argparse.ArgumentTypeError("sweep values must be numeric") from error
-    if not values:
-        raise argparse.ArgumentTypeError("a sweep needs at least one value")
-    if any(not math.isfinite(value) for value in values):
-        raise argparse.ArgumentTypeError("sweep values must be finite")
-    if len(set(values)) != len(values):
-        raise argparse.ArgumentTypeError("sweep values must be unique")
-    if canonical in ("radius", "sample_size", "nodes", "jobs", "cell_size", "contacts", "cell_hops"):
-        if any(value != int(value) for value in values):
-            raise argparse.ArgumentTypeError(f"{name} values must be integers")
-        values = [int(value) for value in values]
-    return canonical, values
+    candidates = []
+    if os.environ.get("TORCH_BIN_DIR"):
+        candidates.append(Path(os.environ["TORCH_BIN_DIR"]) / name)
+    candidates.append(ROOT / "torchsched" / "target" / "release" / name)
+    for path in candidates:
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
+    found = shutil.which(name)
+    return Path(found) if found else None
+
+
+def require_binary(name: str = "torch-sweep") -> Path:
+    path = find_binary(name)
+    if path is None:
+        sys.exit(
+            f"error: {name} not found (looked in $TORCH_BIN_DIR, "
+            f"torchsched/target/release and PATH).\nBuild it with:\n  {BUILD_HINT}"
+        )
+    return path
+
+
+def run_sweep(binary: Path, arguments: list[str], work: Path) -> list[dict]:
+    """
+    Run `torch-sweep` into `work` and return the rows it wrote.
+    """
+    result = subprocess.run(
+        [str(binary), "--out", str(work), *arguments],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
+    if result.returncode != 0:
+        sys.exit(result.returncode)
+    return json.loads((work / "rows.json").read_text())
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--designs",
-        nargs="+",
-        choices=ALL_DESIGNS,
-        default=list(DESIGNS),
-        help=(
-            "designs to compare (default: every design but the cell designs, which are"
-            " cells-gossip, cells-periodic, cells-sampling and cells-beehive, and"
-            " global-periodic, periodic on a full mesh)"
+    """
+    The options of `torch-sweep`; those given are passed on unchanged.
+    """
+    add = parser.add_argument
+    add("--designs", nargs="+", help="designs to compare (default: every design but "
+        "the cell designs cells-gossip, cells-periodic, cells-sampling and "
+        "cells-beehive, and global-periodic, periodic on a full mesh)")
+    add("--placement", choices=("strict", "backfill", "sia", "both", "all"), default="both",
+        help="placement queue discipline (default: both)")
+    add("--membership", choices=("static", "dynamic", "both"), default="both",
+        help="static membership, dynamic (SWIM for peer-to-peer designs, the "
+        "registry for centralized), or both (default: both)")
+    add("--seeds", type=int, default=30, help="number of seeds")
+    add("--first-seed", type=int, default=0)
+    add("--jobs", type=int, help="jobs per seed (default 100)")
+    add("--workload", choices=("legacy", "heterogeneous"))
+    add("--arrival-rate", type=float)
+    add("--l40-nodes", type=int)
+    add("--a100-nodes", type=int)
+    add("--latency", type=float)
+    add("--interval", type=float)
+    add("--max-staleness", type=float)
+    add("--retry-interval", type=float)
+    add("--radius", type=int)
+    add("--sample-size", type=int)
+    add("--cell-size", type=int, help="nodes per cell, for the cells-* designs")
+    add("--contacts", type=int, help="links per neighboring cell (cells-* designs)")
+    add("--cell-hops", type=int, help="nodes of its cell a job is passed to before it "
+        "leaves for another cell (cells-* designs)")
+    add("--scale-load", action="store_true",
+        help="when sweeping nodes, scale jobs and arrival rate with the cluster")
+    add("--service-event", type=float,
+        help="seconds a node is busy handling any event (default: instantaneous)")
+    add("--service-status", type=float,
+        help="extra seconds per status record an event carries or scans")
+    add("--forward-hold", type=float,
+        help="seconds a node keeps a job it cannot place before forwarding it")
+    add("--forward-jitter", type=float,
+        help="fraction (0-1) by which each hold varies, uniformly")
+    add("--time-limit", type=float)
+    add("--scenario", type=Path, metavar="FILE",
+        help="inject this fault scenario (crashes, partitions, leaves; not joins) "
+        "into every run")
+    add("--sweep", action="append", default=[], metavar="NAME=VALUES",
+        help="one-factor-at-a-time values, for example interval=0.25,0.5,1")
+    add("--processes", type=int, help="parallel threads (default: all cores)")
+    add("--out", type=Path, required=True, help="output directory")
+
+
+def binary_arguments(args: argparse.Namespace) -> list[str]:
+    """
+    The command line for `torch-sweep` (everything but --out).
+    """
+    out: list[str] = []
+    if args.designs:
+        out += ["--designs", *args.designs]
+    out += ["--placement", args.placement, "--membership", args.membership]
+    out += ["--seeds", str(args.seeds), "--first-seed", str(args.first_seed)]
+    for name in (
+        "jobs", "workload", "arrival_rate", "l40_nodes", "a100_nodes", "latency",
+        "interval", "max_staleness", "retry_interval", "radius", "sample_size",
+        "cell_size", "contacts", "cell_hops", "service_event", "service_status",
+        "forward_hold", "forward_jitter", "time_limit", "processes", "scenario",
+    ):
+        value = getattr(args, name)
+        if value is not None:
+            out += ["--" + name.replace("_", "-"), str(value)]
+    if args.scale_load:
+        out.append("--scale-load")
+    for sweep in args.sweep:
+        out += ["--sweep", sweep]
+    return out
+
+
+def build_config(args: argparse.Namespace, rows: list[dict]) -> dict:
+    """
+    The run's settings: the baseline case's setup (as the binary resolved it),
+    plus what was asked for on the command line.
+    """
+    first = next(row for row in rows if row["sweep"] == "baseline")
+    designs = list(dict.fromkeys(row["design"] for row in rows))
+    return {
+        "designs": designs,
+        "placements": list(
+            {"both": DEFAULT_PLACEMENTS, "all": ALL_PLACEMENTS}.get(
+                args.placement, (args.placement,)
+            )
         ),
-    )
-    parser.add_argument(
-        "--placement",
-        choices=("strict", "backfill", "sia", "both", "all"),
-        default="both",
-        help="placement queue discipline (default: both)",
-    )
-    parser.add_argument(
-        "--membership",
-        choices=("static", "dynamic", "both"),
-        default="both",
-        help=(
-            "static membership, dynamic (SWIM for peer-to-peer designs, the"
-            " registry for centralized), or both (default: both)"
-        ),
-    )
-    parser.add_argument("--seeds", type=int, default=30, help="number of seeds")
-    parser.add_argument("--first-seed", type=int, default=0)
-    parser.add_argument("--jobs", type=int, default=100, help="jobs per seed")
-    parser.add_argument("--workload", choices=("legacy", "heterogeneous"), default="legacy")
-    parser.add_argument("--arrival-rate", type=float, default=5.0)
-    parser.add_argument("--l40-nodes", type=int, default=6)
-    parser.add_argument("--a100-nodes", type=int, default=6)
-    parser.add_argument("--latency", type=float, default=0.02)
-    parser.add_argument("--interval", type=float, default=0.5)
-    parser.add_argument("--max-staleness", type=float, default=3.0)
-    parser.add_argument("--retry-interval", type=float, default=0.25)
-    parser.add_argument("--radius", type=int, default=1)
-    parser.add_argument("--sample-size", type=int, default=2)
-    parser.add_argument(
-        "--cell-size", type=int, default=8, help="nodes per cell, for the cells-* designs"
-    )
-    parser.add_argument(
-        "--contacts", type=int, default=5, help="links per neighboring cell (cells-* designs)"
-    )
-    parser.add_argument(
-        "--cell-hops",
-        type=int,
-        default=None,
-        help=(
-            "nodes of its cell a job is passed to before it leaves for another cell"
-            " (cells-* designs; default: 0 for gossip and periodic, 2 for sampling and beehive)"
-        ),
-    )
-    parser.add_argument(
-        "--scale-load",
-        action="store_true",
-        help="when sweeping nodes, scale jobs and arrival rate with the cluster",
-    )
-    parser.add_argument(
-        "--service-event",
-        type=float,
-        default=0.0,
-        help="seconds a node is busy handling any event (default: instantaneous)",
-    )
-    parser.add_argument(
-        "--service-status",
-        type=float,
-        default=0.0,
-        help="extra seconds per status record an event carries or scans",
-    )
-    parser.add_argument(
-        "--forward-hold",
-        type=float,
-        default=0.0,
-        help="seconds a node keeps a job it cannot place before forwarding it",
-    )
-    parser.add_argument(
-        "--forward-jitter",
-        type=float,
-        default=0.0,
-        help="fraction (0-1) by which each hold varies, uniformly",
-    )
-    parser.add_argument("--time-limit", type=float, default=10_000.0)
-    parser.add_argument(
-        "--scenario",
-        type=Path,
-        default=None,
-        metavar="FILE",
-        help="inject this fault scenario (crashes, partitions, leaves; not joins) into "
-        "every run. Jobs go only to nodes it leaves alone, and delay then covers the "
-        "jobs that completed",
-    )
-    parser.add_argument(
-        "--sweep",
-        action="append",
-        type=parse_sweep,
-        default=[],
-        metavar="NAME=VALUES",
-        help="one-factor-at-a-time values, for example interval=0.25,0.5,1",
-    )
-    parser.add_argument(
-        "--processes",
-        type=int,
-        default=min(4, os.cpu_count() or 1),
-        help="parallel worker processes (default: up to 4)",
-    )
-    parser.add_argument("--out", type=Path, required=True, help="output directory")
-
-
-def arguments_to_setup(args: argparse.Namespace) -> Setup:
-    return Setup(
-        jobs=args.jobs,
-        arrival_rate=args.arrival_rate,
-        l40_nodes=args.l40_nodes,
-        a100_nodes=args.a100_nodes,
-        latency=args.latency,
-        interval=args.interval,
-        max_staleness=args.max_staleness,
-        retry_interval=args.retry_interval,
-        radius=args.radius,
-        sample_size=args.sample_size,
-        cell_size=args.cell_size,
-        contacts=args.contacts,
-        cell_hops=args.cell_hops,
-        forward_hold=args.forward_hold,
-        forward_jitter=args.forward_jitter,
-        scale_load=args.scale_load,
-        service_event=args.service_event,
-        service_status=args.service_status,
-        time_limit=args.time_limit,
-        workload=args.workload,
-    )
-
-
-def combine_sweeps(
-    parsed: list[tuple[str, list[float | int]]],
-) -> dict[str, list[float | int]]:
-    combined: dict[str, list[float | int]] = {}
-    for parameter, values in parsed:
-        if parameter in combined:
-            raise ValueError(f"{parameter.replace('_', '-')} was swept more than once")
-        combined[parameter] = values
-    return combined
+        "memberships": list(MEMBERSHIPS if args.membership == "both" else (args.membership,)),
+        "seeds": args.seeds,
+        "first_seed": args.first_seed,
+        "processes": args.processes,
+        **{
+            key: first[key]
+            for key in (
+                "jobs", "workload", "arrival_rate", "l40_nodes", "a100_nodes", "latency",
+                "interval", "max_staleness", "retry_interval", "radius", "sample_size",
+                "cell_size", "contacts", "cell_hops", "forward_hold", "forward_jitter",
+            )
+        },
+        "scale_load": args.scale_load,
+        **{key: first[key] for key in ("service_event", "service_status", "time_limit")},
+        "scenario": str(args.scenario) if args.scenario else None,
+        "sweeps": sweeps_in(rows),
+    }
 
 
 def write_csv(path: Path, rows: list[dict], fields: tuple[str, ...]) -> None:
@@ -443,6 +280,7 @@ def write_sweep_charts(
     written = []
     placements = sorted({summary["placement"] for summary in summaries})
     for parameter in sweeps:
+        applicable = applicable_designs(summaries, parameter)
         for placement in placements:
             for metric, title, scale, unit in METRICS:
                 grouped: dict[str, list[tuple[float, float]]] = defaultdict(list)
@@ -451,7 +289,7 @@ def write_sweep_charts(
                         continue
                     if summary["sweep"] not in ("baseline", parameter):
                         continue
-                    if not parameter_applies(parameter, summary["design"]):
+                    if summary["design"] not in applicable:
                         continue
                     x = (
                         baseline_value(summary, parameter)
@@ -628,81 +466,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     add_arguments(parser)
     args = parser.parse_args()
-    if args.seeds < 2:
-        parser.error("--seeds must be at least 2")
-    if args.seeds < 30:
-        print("note: fewer than 30 seeds; confidence intervals are rough")
-    try:
-        setup = arguments_to_setup(args)
-        setup.validate()
-        sweeps = combine_sweeps(args.sweep)
-        for parameter in sweeps:
-            if not any(parameter_applies(parameter, design) for design in args.designs):
-                parser.error(
-                    f"{parameter.replace('_', '-')} does not apply to any selected design"
-                )
-        if args.placement == "both":
-            placements = DEFAULT_PLACEMENTS
-        elif args.placement == "all":
-            placements = PLACEMENTS
-        else:
-            placements = (args.placement,)
-        memberships = MEMBERSHIPS if args.membership == "both" else (args.membership,)
-        cases = expand_cases(setup, args.designs, placements, sweeps, memberships)
-    except ValueError as error:
-        parser.error(str(error))
-
-    scenario = None
-    if args.scenario is not None:
-        try:
-            scenario = load_scenario(args.scenario)
-        except (OSError, ValueError, TypeError) as error:
-            parser.error(f"--scenario: {error}")
-        if scenario.joins:
-            parser.error("--scenario: joins are not supported in sweeps")
-        if scenario.leaves and "dynamic" not in memberships:
-            parser.error("--scenario: leaves need --membership dynamic")
-
+    binary = require_binary()
     started = time.perf_counter()
-    rows = run_cases(
-        cases,
-        first_seed=args.first_seed,
-        seed_count=args.seeds,
-        processes=args.processes,
-        scenario=scenario,
-    )
+    with tempfile.TemporaryDirectory() as work:
+        rows = run_sweep(binary, binary_arguments(args), Path(work))
     summaries = summarize(rows)
+    config = build_config(args, rows)
+    write_outputs(args.out, rows, summaries, config["sweeps"], config)
     elapsed = time.perf_counter() - started
-    config = {
-        "designs": args.designs,
-        "placements": list(placements),
-        "memberships": list(memberships),
-        "seeds": args.seeds,
-        "first_seed": args.first_seed,
-        "processes": args.processes,
-        "jobs": args.jobs,
-        "workload": args.workload,
-        "arrival_rate": args.arrival_rate,
-        "l40_nodes": args.l40_nodes,
-        "a100_nodes": args.a100_nodes,
-        "latency": args.latency,
-        "interval": args.interval,
-        "max_staleness": args.max_staleness,
-        "retry_interval": args.retry_interval,
-        "radius": args.radius,
-        "sample_size": args.sample_size,
-        "forward_hold": args.forward_hold,
-        "forward_jitter": args.forward_jitter,
-        "scale_load": args.scale_load,
-        "service_event": args.service_event,
-        "service_status": args.service_status,
-        "time_limit": args.time_limit,
-        "scenario": str(args.scenario) if args.scenario else None,
-        "sweeps": sweeps,
-    }
-    write_outputs(args.out, rows, summaries, sweeps, config)
     print(
-        f"{len(rows)} runs ({len(cases)} cases x {args.seeds} seeds) "
+        f"{len(rows)} runs ({len(summaries)} cases x {args.seeds} seeds) "
         f"in {elapsed:.1f} s; wrote {args.out}\n"
     )
     print_baseline(summaries)

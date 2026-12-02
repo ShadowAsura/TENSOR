@@ -1,5 +1,5 @@
 //! `--sweep name=v,v` parsing for `torch-sweep` (mirrors `parse_sweep` and
-//! `combine_sweeps` in `experiments/sweep.py`).
+//! the old Python `combine_sweeps`).
 
 use crate::experiments::runner::{is_integer_parameter, sweep_parameter};
 

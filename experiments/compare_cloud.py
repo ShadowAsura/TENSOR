@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
+import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 from statistics import mean
 
-from experiments.runner import Case, Setup, simulate
-from torchsched.scenarios import scenario_argument
+from experiments.sweep import require_binary
 
 METRICS = (
     ("delay", "delay (s)", "{:.2f}"),
@@ -41,14 +43,40 @@ METRICS = (
 )
 
 
-def simulated(run: dict, setup: Setup, scenario=None) -> dict:
-    design = run["design"]
-    placement = "beehive" if design == "beehive" else "backfill"
-    membership = {"static": "static", "swim": "swim", "registry": "registry"}[
-        run.get("membership", "static")
-    ]
-    case = Case(design, placement, membership, "baseline", None, setup)
-    return simulate(case, run["seed"], scenario)
+def simulate_runs(runs: list[dict], args: argparse.Namespace) -> dict[int, dict]:
+    """
+    Simulated rows for `runs`, by index, from `torch-sweep` (same seed and cluster).
+    """
+    binary = require_binary()
+    groups: dict[tuple, list[int]] = defaultdict(list)
+    for index, run in enumerate(runs):
+        membership = "static" if run.get("membership", "static") == "static" else "dynamic"
+        groups[(run["design"], membership, run["jobs"])].append(index)
+    simulated: dict[int, dict] = {}
+    for (design, membership, jobs), indexes in groups.items():
+        seeds = [runs[i]["seed"] for i in indexes]
+        first, last = min(seeds), max(seeds)
+        command = [
+            str(binary), "--designs", design, "--placement", "backfill",
+            "--membership", membership, "--jobs", str(jobs),
+            "--first-seed", str(first), "--seeds", str(max(2, last - first + 1)),
+            "--arrival-rate", str(args.arrival_rate),
+            "--l40-nodes", str(args.l40_nodes), "--a100-nodes", str(args.a100_nodes),
+            "--latency", str(args.latency), "--forward-hold", str(args.forward_hold),
+        ]
+        if args.scenario is not None:
+            command += ["--scenario", str(args.scenario)]
+        with tempfile.TemporaryDirectory() as work:
+            result = subprocess.run(
+                [*command, "--out", work], capture_output=True, text=True
+            )
+            if result.returncode != 0:
+                sys.exit(result.stderr)
+            rows = json.loads((Path(work) / "rows.json").read_text())
+        by_seed = {row["seed"]: row for row in rows}
+        for index in indexes:
+            simulated[index] = by_seed[runs[index]["seed"]]
+    return simulated
 
 
 def main() -> None:
@@ -61,7 +89,8 @@ def main() -> None:
     parser.add_argument("--forward-hold", type=float, default=0.1)
     parser.add_argument(
         "--scenario",
-        type=scenario_argument,
+        type=Path,
+        metavar="FILE",
         help="the fault scenario the runs used (JSON); jobs lost with crashed nodes are kept",
     )
     parser.add_argument("--format", choices=("text", "markdown"), default="text")
@@ -74,20 +103,12 @@ def main() -> None:
     if not runs:
         parser.error(f"no result files in {args.results}")
 
+    simulated = simulate_runs(runs, args)
     cloud: dict[str, list[dict]] = defaultdict(list)
     sim: dict[str, list[dict]] = defaultdict(list)
-    for run in runs:
-        setup = Setup(
-            jobs=run["jobs"],
-            arrival_rate=args.arrival_rate,
-            l40_nodes=args.l40_nodes,
-            a100_nodes=args.a100_nodes,
-            latency=args.latency,
-            forward_hold=args.forward_hold,
-        )
-        key = f"{run['design']}"
-        cloud[key].append(run)
-        sim[key].append(simulated(run, setup, args.scenario))
+    for index, run in enumerate(runs):
+        cloud[run["design"]].append(run)
+        sim[run["design"]].append(simulated[index])
 
     markdown = args.format == "markdown"
     for design in sorted(cloud):
