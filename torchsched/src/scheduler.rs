@@ -1,5 +1,4 @@
-//! The scheduler component: owns submitted jobs and places them on workers
-//! (mirrors `torchsched/scheduler.py`).
+//! The scheduler component: owns submitted jobs and places them on workers.
 //!
 //! Places queued jobs in rounds: look up candidates, plan, reserve, start.
 //! One round runs at a time. A new round starts when something may have
@@ -19,7 +18,7 @@
 //!
 //! `Scheduler<H>` is split into `st: State` (all data and the logic that no
 //! variant overrides) and `hooks: H` (a [`Hooks`] implementation holding a
-//! variant's own state). The few places Python's `BeehiveScheduler`
+//! variant's own state). The few places Beehive
 //! overrides are hook calls (`round_active`, `maybe_start_round`,
 //! `on_track`, `retry_job`, `on_job_removed`, `stop_in_flight`). A variant
 //! wraps a `Scheduler<MyHooks>`, handles its own events first and delegates
@@ -115,7 +114,7 @@ struct Assumed {
     order_key: (u64, u64),
 }
 
-/// Tunables of a [`Scheduler`] (the keyword arguments of the Python one).
+/// Tunables of a [`Scheduler`] .
 #[derive(Clone, Debug)]
 pub struct SchedulerConfig {
     /// Start a new round (and a new forwarding lap) this often while jobs wait.
@@ -135,7 +134,7 @@ impl Default for SchedulerConfig {
     }
 }
 
-/// Variant behavior. Python's `BeehiveScheduler` overrides these methods.
+/// Variant behavior. Beehive overrides these methods.
 pub trait Hooks {
     /// Whether a placement round is in progress.
     fn round_active(&self, st: &State) -> bool {
@@ -737,7 +736,7 @@ impl<H: Hooks> Scheduler<H> {
             let ci = st.cand_idx[&a.node_id];
             let need = st.jobs[&a.job_id].job.gpu_count;
             let slot = &mut free[offsets[ci] + a.group];
-            *slot = slot.saturating_sub(need); // Python would go negative; same effect on `>= gpu_count`
+            *slot = slot.saturating_sub(need); // saturate: only `>= gpu_count` matters
         }
         let (neighbors, live, links) = (ctx.neighbors(), ctx.live(), ctx.links());
         let mut forwarded = false;
@@ -1272,7 +1271,7 @@ mod tests {
         JobId::new(s)
     }
 
-    // ---- test_scheduler_assumptions.py ---------------------------------
+    // ---- assumed placements ---------------------------------
 
     fn coord() -> Harness {
         Harness::new("coordinator", 0, &["coordinator"], None, None, 5)
@@ -1412,7 +1411,7 @@ mod tests {
         assert!(!sends(&a).iter().any(|(_, m)| matches!(m, Message::StatusPush(_))));
     }
 
-    // ---- test_forwarding.py (scheduler behavior, driven by hand) --------
+    // ---- forwarding, driven by hand --------
 
     const RING: &[&str] = &["a", "b", "c"];
 
@@ -1516,7 +1515,7 @@ mod tests {
         assert!(forwards(&h.answer(vec![rec2("b", 0)])).is_empty());
     }
 
-    // ---- test_message_loss.py: forwarding handoffs ----------------------
+    // ---- message loss: forwarding handoffs ----------------------
 
     fn msg_loss_harness(me: &str) -> Harness {
         Harness::new(me, 0, RING, Some(0.0), None, 2)
@@ -1593,7 +1592,7 @@ mod tests {
         h.check();
     }
 
-    // ---- test_crashes.py / message loss: scheduler halves ---------------
+    // ---- crashes and message loss: the scheduler's side ---------------
 
     /// Run j1 through reserve, grant and start on worker "w"; returns the reservation.
     fn start_job(h: &mut Harness, id: &str, worker: &str) -> Tag {
@@ -1708,7 +1707,7 @@ mod tests {
         h.check();
     }
 
-    // ---- error paths beyond the Python suite ----------------------------
+    // ---- error paths ----------------------------
 
     #[test]
     fn resubmitting_a_known_or_finished_job_is_ignored() {

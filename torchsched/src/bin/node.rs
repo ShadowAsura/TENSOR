@@ -1,5 +1,4 @@
-//! `torch-node`: run one TORCH node as an HTTP service (mirrors
-//! `python -m torchsched.runtime.http`).
+//! `torch-node`: run one TORCH node as an HTTP service.
 //!
 //!     torch-node --cluster deploy/cluster.json --design centralized --node coordinator --port 8100
 //!

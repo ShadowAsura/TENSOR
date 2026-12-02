@@ -1,5 +1,4 @@
-//! A deterministic discrete-event runtime for experiments and tests
-//! (mirrors `torchsched/runtime/sim.py`).
+//! A deterministic discrete-event runtime for experiments and tests.
 //!
 //! Events are processed in time order, ties broken by scheduling order, so
 //! runs are deterministic. Every network message takes `latency` seconds;
@@ -95,7 +94,7 @@ pub struct ServiceModel {
 }
 
 impl ServiceModel {
-    /// Validated constructor (Python raises ValueError on negative times).
+    /// Validated constructor (times must be nonnegative).
     pub fn new(per_event: f64, per_status: f64) -> Result<ServiceModel, String> {
         if !(per_event >= 0.0) || !(per_status >= 0.0) {
             return Err("service times must be non-negative".into());

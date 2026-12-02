@@ -1,5 +1,5 @@
 //! A node's contacts in other cells: which are alive, and when to ask for
-//! more (mirrors `torchsched/membership/contacts.py`).
+//! more.
 
 use std::rc::Rc;
 
@@ -8,7 +8,7 @@ use crate::types::ids::NodeId;
 use crate::types::Member;
 use crate::util::{ord_map, ord_set, FxMap, OrdMap};
 
-/// Sort node ids by name (what Python's `sorted` does), so orders do not
+/// Sort node ids by name so orders do not
 /// depend on the order ids happened to be interned in.
 pub fn sort_by_name(nodes: &mut [NodeId]) {
     nodes.sort_unstable_by(|a, b| a.name().cmp(b.name()));

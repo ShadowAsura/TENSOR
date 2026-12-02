@@ -1,4 +1,4 @@
-//! Neighborhood layouts (mirrors `torchsched/topology.py`).
+//! Neighborhood layouts.
 //!
 //! [`StableRing`] and [`FullMesh`] are [`TopologyPolicy`]s that each node
 //! applies to its own live member set, so they follow churn.
@@ -7,9 +7,6 @@
 //! [`cell_of`] and [`cell_links`] split a cluster into a fixed number of
 //! cells and link the cells in a small world. Both are pure functions of the
 //! node id and the cell count, so no node needs a list of the others.
-//!
-//! Hashing differs from Python (which used blake2b); the structure is the
-//! same, the particular random choices are not.
 
 use std::cell::RefCell;
 use std::cmp::Ordering;

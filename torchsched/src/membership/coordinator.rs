@@ -1,5 +1,4 @@
-//! Membership for the centralized design: a registry at the coordinator
-//! (mirrors `torchsched/membership/coordinator.py`).
+//! Membership for the centralized design: a registry at the coordinator.
 //!
 //! Only the coordinator needs to know the cluster, so workers simply
 //! register with it. There is no gossip.

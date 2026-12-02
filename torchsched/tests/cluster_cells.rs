@@ -1,4 +1,4 @@
-//! End-to-end port of test_cell_forwarding.py: jobs crossing from cell to cell.
+//! Cells, end to end: jobs crossing from cell to cell.
 
 mod common;
 

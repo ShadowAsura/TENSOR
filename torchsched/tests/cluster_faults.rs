@@ -1,5 +1,4 @@
-//! Ports of test_crashes.py, the random-loss part of test_message_loss.py and
-//! test_dynamic_membership.py (end to end).
+//! Crashes, random message loss and dynamic membership, end to end.
 
 mod common;
 

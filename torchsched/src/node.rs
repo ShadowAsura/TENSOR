@@ -1,5 +1,4 @@
-//! Combine components into one node that a runtime drives
-//! (mirrors `torchsched/node.py`).
+//! Combine components into one node that a runtime drives.
 
 use std::rc::Rc;
 

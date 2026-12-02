@@ -1,4 +1,4 @@
-//! Port of `tests/test_http_runtime.py`: whole clusters in one process.
+//! The HTTP runtime: whole clusters in one process.
 //!
 //! Every node gets its own `Runtime` and its own HTTP server on an ephemeral
 //! loopback port, so nodes talk over real HTTP requests.

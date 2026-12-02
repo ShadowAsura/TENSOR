@@ -1,4 +1,4 @@
-//! Forward jobs from cell to cell (mirrors `torchsched/forwarding/cells.py`).
+//! Forward jobs from cell to cell.
 
 use crate::interfaces::{ForwardingPolicy, NodeSet};
 use crate::forwarding::ring::RingForwarding;

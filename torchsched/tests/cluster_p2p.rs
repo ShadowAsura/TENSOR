@@ -1,5 +1,5 @@
-//! End-to-end ports of test_gossip.py, test_periodic.py, test_sampling.py,
-//! test_beehive.py and test_forwarding.py.
+//! Peer-to-peer designs, end to end: gossip, periodic, sampling, Beehive and
+//! forwarding.
 
 mod common;
 

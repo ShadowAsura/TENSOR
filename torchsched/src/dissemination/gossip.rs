@@ -1,5 +1,4 @@
-//! Gossip dissemination: nodes periodically share what they know with a peer
-//! (mirrors `torchsched/dissemination/gossip.py`).
+//! Gossip dissemination: nodes periodically share what they know with a peer.
 
 use std::sync::Arc;
 
@@ -77,8 +76,7 @@ impl GossipDissemination {
         let Some(own) = ctx.local_status(now) else { return };
         match self.mode {
             PushMode::Gossip => {
-                // Python samples from the sorted neighbors; a uniform choice
-                // over the (deterministic) insertion order is equivalent.
+                // A uniform choice over the (deterministic) insertion order.
                 let target = *neighbors.get_index(self.rng.below(neighbors.len())).unwrap();
                 let mut statuses = Vec::with_capacity(1 + self.view.len());
                 statuses.push(own);

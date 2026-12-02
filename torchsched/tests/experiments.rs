@@ -1,4 +1,4 @@
-//! Port of tests/test_sweep.py (the parts that do not need charts or reports).
+//! Experiment runner: case expansion, setup validation, rows and metrics.
 
 use torch::experiments::runner::*;
 
@@ -290,7 +290,7 @@ fn rows_record_the_hops_a_design_used_and_the_split_state() {
 }
 
 #[test]
-fn csv_has_the_python_columns_and_json_the_row_names() {
+fn csv_has_the_report_columns_and_json_the_row_names() {
     let row = simulate(&one(&tiny(), "centralized", "static"), 0, None).unwrap();
     let csv = rows_to_csv(&[row.clone()]);
     let header = csv.lines().next().unwrap();

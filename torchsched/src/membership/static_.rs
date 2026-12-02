@@ -1,4 +1,4 @@
-//! Membership from a fixed list (mirrors `torchsched/membership/static.py`).
+//! Membership from a fixed list.
 
 use crate::interfaces::{Component, Ctx, MembershipRole, NodeSet};
 use crate::types::events::{Action, Event, EventKind};

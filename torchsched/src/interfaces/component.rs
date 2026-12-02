@@ -1,5 +1,4 @@
-//! The component interface and the four roles a node is built from
-//! (mirrors `torchsched/interfaces/`).
+//! The component interface and the four roles a node is built from.
 //!
 //! Every component is a sans-I/O state machine: `handle` gets an event and
 //! the current time and pushes the actions it wants onto `out`. A component

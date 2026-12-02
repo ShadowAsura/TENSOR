@@ -1,8 +1,8 @@
-//! Encode messages to bytes and back (mirrors `torchsched/codec.py`).
+//! Encode messages to bytes and back.
 //!
 //! The format is compact JSON: `{"type": <message kind>, "body": {...}}`,
 //! with nested models (`Job`, `Status`, ...) as objects of their fields and
-//! tuples as arrays. Decoding is strict, like Python's: every field must be
+//! tuples as arrays. Decoding is strict: every field must be
 //! present (an optional one as `null`), unknown fields and wrong types are
 //! rejected, and models are validated (`GpuGroup`, `Job`, `Status`).
 
@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer};
 use crate::types::messages::Message;
 use crate::types::{GpuGroup, Job, NodeSpec, Status};
 
-/// Anything that is not a valid encoded message (Python: `ValueError`).
+/// Anything that is not a valid encoded message .
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodecError(pub String);
 
@@ -80,7 +80,7 @@ fn check_spec(spec: &NodeSpec) -> Result<(), CodecError> {
     spec.gpus.iter().try_for_each(check_group)
 }
 
-/// The invariants Python's `__post_init__` methods enforce, plus finiteness
+/// The model invariants, plus finiteness
 /// (JSON has no NaN or infinity).
 pub fn check_job(job: &Job) -> Result<(), CodecError> {
     if job.job_id.name().is_empty() {
@@ -141,7 +141,7 @@ pub fn decode(data: &[u8]) -> Result<Message, CodecError> {
         Ok(v) => v,
         Err(e) => return invalid(format!("not JSON: {e}")),
     };
-    // Checked on the raw value so the errors read like Python's; the typed
+    // Checked on the raw value so the errors are readable; the typed
     // parse below re-reads `data` to keep the order of object keys.
     let Some(object) = payload.as_object() else {
         return invalid("expected an object with exactly 'type' and 'body'");
@@ -345,7 +345,7 @@ mod tests {
             encode(&msg).unwrap(),
             br#"{"type":"StartRequest","body":{"reservation_id":"w1:1:0"}}"#.to_vec()
         );
-        // jobs carry their runtimes as an object, like Python's mapping
+        // jobs carry their runtimes as an object, keyed by GPU type
         let data: Value = serde_json::from_slice(&encode(&ReserveRequest { request_id: tag("c", 1, 1), job: job(), group: None }.into()).unwrap()).unwrap();
         assert_eq!(data["body"]["job"]["runtime_by_gpu"], json!({"A100": 1.5, "L40": 2.0}));
         assert_eq!(data["body"]["group"], Value::Null);
@@ -433,7 +433,7 @@ mod tests {
     #[test]
     fn wire_size_matches_the_encoding() {
         for msg in samples() {
-            // Ids print differently from Python, but the size is that of this encoding.
+            // The size is that of this encoding.
             assert_eq!(crate::types::messages::wire_size(&msg), encode(&msg).unwrap().len());
         }
     }

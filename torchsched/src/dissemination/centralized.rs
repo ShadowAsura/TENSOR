@@ -1,5 +1,4 @@
-//! Centralized dissemination: every worker reports to one coordinator
-//! (mirrors `torchsched/dissemination/centralized.py`).
+//! Centralized dissemination: every worker reports to one coordinator.
 
 use std::sync::Arc;
 

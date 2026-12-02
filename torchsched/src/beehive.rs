@@ -1,5 +1,4 @@
-//! Beehive's local-first, reservation-probing scheduling strategy
-//! (mirrors `torchsched/beehive.py`).
+//! Beehive's local-first, reservation-probing scheduling strategy.
 //!
 //! One placement attempt at a time. The attempt first reserves on the local
 //! worker; if that is rejected it asks `probe_count` random neighbors for a
@@ -16,14 +15,10 @@
 //! node.scheduler = Some(Box::new(sched));
 //! ```
 //!
-//! `BeehiveScheduler::new(&NodeInfo, BeehiveConfig) -> Result<_, String>`
-//! (the `Err` is Python's `ValueError`). Python's `clusters.beehive` maps to
-//! `BeehiveConfig { probe_count, probe_timeout, route_wait, max_hops,
-//! retry_interval, heartbeat_timeout: Some(3.0) with heartbeats else None,
-//! cells, cell_seed: seed, cell_hops }`; `cells: None` selects plain
-//! [`BeeForwarding`]. The placement policy is `FirstFit::new(false)`.
-//! `cell_hops` is the Python `cell_hops` (`None`: until the cell is used up;
-//! `clusters` supplies `DEFAULT_CELL_HOPS["beehive"]` = `Some(2)`).
+//! `new` fails on invalid settings. `cells: None` selects plain
+//! [`BeeForwarding`]; `cell_hops: None` walks a cell until it is used up
+//! (`clusters` supplies `Some(2)` by default). The placement policy is
+//! `FirstFit::new(false)`.
 //!
 //! Node wiring: the scheduler claims everything `Scheduler` does plus
 //! `ReleaseReply`, and sends `ReserveRequest` to its own node (so the node
@@ -273,8 +268,7 @@ impl Hooks for BeeHooks {
     }
 }
 
-/// Construction parameters of a [`BeehiveScheduler`] (the keyword arguments
-/// of the Python constructor; `Default` matches its defaults).
+/// Construction parameters of a [`BeehiveScheduler`].
 #[derive(Clone, Debug)]
 pub struct BeehiveConfig {
     /// Neighbors asked for a grant (>= 1).
@@ -594,7 +588,7 @@ fn _unused(_: Arc<Job>, _: FxSet<u8>) {
 }
 
 // ==================================================
-// Tests (tests/test_beehive.py, and the Beehive part of test_cell_forwarding.py)
+// Tests
 // ==================================================
 
 #[cfg(test)]
@@ -782,7 +776,7 @@ mod tests {
             .is_none());
     }
 
-    // ---- BeeCellForwarding (test_cell_forwarding.py) ----
+    // ---- BeeCellForwarding ----
 
     const CELLS: usize = 3;
     const SEED: u64 = 0;

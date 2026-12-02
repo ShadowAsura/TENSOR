@@ -1,6 +1,4 @@
-//! Builders that assemble nodes into a cluster for one scheduling design
-//! (mirrors `torchsched/clusters.py`, minus the config-file helpers that
-//! only the HTTP runtime uses).
+//! Builders that assemble nodes into a cluster for one scheduling design.
 //!
 //! Every builder returns nodes whose `rebuild` makes a fresh copy with a
 //! given incarnation (a restart). Policies are described by small `Clone`
@@ -604,7 +602,7 @@ pub struct SwimSetup {
     pub cell_seed: u64,
     pub cell_radius: usize,
     pub contacts: usize,
-    /// Protocol options (`SwimConfig::default()` has the Python defaults);
+    /// Protocol options (`SwimConfig::default()` has the defaults);
     /// `introducers`, `seeds`, `scope`, `links` and `cells` are filled in here.
     pub options: SwimConfig,
 }

@@ -1,6 +1,5 @@
 //! SWIM membership with the optimizations listed in section 4 of
-//! <https://www.cs.cornell.edu/projects/Quicksilver/public_pdfs/SWIM.pdf>
-//! (mirrors `torchsched/membership/swim.py`).
+//! <https://www.cs.cornell.edu/projects/Quicksilver/public_pdfs/SWIM.pdf>.
 //!
 //! Every `period` seconds, ping one member, chosen round-robin from a list
 //! shuffled each time it is used up (4.3: round-robin probe target selection).
@@ -67,8 +66,8 @@ const T_FORGET: u8 = 5; // a = node
 
 type RecordKey = (u64, u64, u8);
 
-/// Cell-aware options (`cell_of` given in Python). All fields but `cell_of`
-/// have the Python defaults; use [`CellsConfig::new`] and override.
+/// Cell-aware options . All fields but `cell_of`
+/// have defaults; use [`CellsConfig::new`] and override.
 #[derive(Clone)]
 pub struct CellsConfig {
     /// Which cell a node is in.
@@ -107,7 +106,7 @@ impl CellsConfig {
     }
 }
 
-/// SWIM options. `SwimConfig::default()` has the Python defaults.
+/// SWIM options. `SwimConfig::default()` has the usual settings.
 #[derive(Clone)]
 pub struct SwimConfig {
     /// Nodes to `Join` through on Boot (self is ignored).
@@ -239,7 +238,7 @@ pub struct SwimMembership {
 impl SwimMembership {
     /// Build SWIM membership for the node described by `info` (its id,
     /// incarnation = `boot`, seed, address). `topology` chooses neighborhoods
-    /// from the live set. Errors (with the Python messages) on invalid
+    /// from the live set. Errors on invalid
     /// parameters. The RNG stream is `Rng::seeded(info.seed, [node hash,
     /// incarnation], "swim")`.
     ///
@@ -1235,7 +1234,7 @@ mod tests {
         TimerKey::with2(T_PING_TIMEOUT, seq.node.0 as u64, seq.n)
     }
 
-    // ---- one component (tests/test_swim.py) ----
+    // ---- one component ----
 
     #[test]
     fn boot_with_introducers_joins_until_answered() {

@@ -1,5 +1,5 @@
 //! Sampling dissemination: probe a few random neighbors when asked, keep no
-//! view (mirrors `torchsched/dissemination/sampling.py`).
+//! view.
 
 use std::sync::Arc;
 
@@ -52,7 +52,7 @@ pub struct SamplingDissemination {
 
 impl SamplingDissemination {
     /// `sample_size` (>= 1) counts this node itself, so `sample_size - 1`
-    /// neighbors are probed per lookup; `probe_timeout` (> 0, Python default
+    /// neighbors are probed per lookup; `probe_timeout` (> 0, default
     /// 1.0) seconds bounds the wait. Panics on invalid arguments.
     pub fn new(info: &NodeInfo, sample_size: usize, probe_timeout: f64) -> Self {
         assert!(sample_size >= 1, "sample_size must be at least 1 (this node itself)");

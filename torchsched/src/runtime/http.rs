@@ -1,4 +1,4 @@
-//! Run one node as an HTTP service (mirrors `torchsched/runtime/http.py`).
+//! Run one node as an HTTP service.
 //!
 //! Each process hosts one [`Node`]. Messages travel as [`codec`] bytes in
 //! `POST /messages`, with the sender in the `X-Torch-Sender` header. A

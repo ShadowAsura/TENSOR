@@ -1,10 +1,7 @@
-//! Sia-inspired joint placement for fixed-size simulated jobs
-//! (mirrors `torchsched/placement/sia.py`).
+//! Sia-inspired joint placement for fixed-size simulated jobs.
 //!
-//! Deviation: Python solves the 0/1 program with HiGHS (`scipy.optimize.milp`,
-//! node limit 10,000). Here it is solved with `good_lp`'s pure-Rust `microlp`
-//! backend, which has no node limit. Objective and constraints are identical;
-//! when several optima tie, the chosen one may differ from HiGHS's.
+//! The 0/1 program is solved with `good_lp`'s pure-Rust `microlp` backend,
+//! which has no search-node limit.
 
 use std::sync::Arc;
 
@@ -233,7 +230,7 @@ mod tests {
         assert_eq!(SiaPlacement::new().plan(&jobs, &candidates, 0.0), vec![a("one", "n", 0)]);
     }
 
-    // ---- property and differential tests (the Python solver mocks are not portable) ----
+    // ---- property and differential tests ----
 
     fn objective(jobs: &[Arc<Job>], candidates: &[Arc<Status>], plan: &[Assignment]) -> f64 {
         plan.iter()

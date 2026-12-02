@@ -1,9 +1,8 @@
-//! Messages exchanged between nodes, and between components of one node
-//! (mirrors `torchsched/types/messages.py`).
+//! Messages exchanged between nodes, and between components of one node.
 //!
 //! `Message` is an enum with one struct per kind, serialized as
-//! `{"type": "<Kind>", "body": {...}}` like the Python wire format, so
-//! `wire_size` approximates the Python byte counts. `Job` and `Status`
+//! `{"type": "<Kind>", "body": {...}}` which is what
+//! `wire_size` measures. `Job` and `Status`
 //! travel as `Arc`s: cloning a message never deep-copies them.
 
 use serde::{Deserialize, Serialize};
@@ -138,7 +137,7 @@ messages! {
     ReportStatus {},
 }
 
-/// Size of the message as the Python codec's compact JSON would encode it
+/// Size of the message in the compact JSON wire encoding
 /// (approximately: ids serialize as their names). Allocation-free.
 pub fn wire_size(msg: &Message) -> usize {
     struct Counter(usize);

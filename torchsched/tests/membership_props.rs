@@ -1,5 +1,5 @@
 //! Randomized and edge-case checks of the membership components through
-//! their public interface (beyond the Python suite).
+//! their public interface.
 
 use torch::interfaces::{Component, Ctx, MembershipRole};
 use torch::types::events::{Action, Event, TimerKey};

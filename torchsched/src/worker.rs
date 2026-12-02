@@ -1,5 +1,4 @@
-//! The worker component: owns a node's GPU groups
-//! (mirrors `torchsched/worker.py`).
+//! The worker component: owns a node's GPU groups.
 
 use std::sync::Arc;
 
@@ -20,7 +19,7 @@ const KIND_HEARTBEAT: u8 = 2;
 /// Retransmitter key kind for `JobFinished`.
 const RT_FINISHED: u8 = 1;
 
-/// Tunables of a [`Worker`] (Python keyword arguments of `Worker.__init__`).
+/// Tunables of a [`Worker`] .
 #[derive(Clone, Debug)]
 pub struct WorkerConfig {
     /// A reservation not started within this many seconds expires. Must be > 0.
@@ -82,9 +81,9 @@ impl Worker {
     /// Build the worker of the node described by `info`:
     /// `Worker::new(&info, WorkerConfig { lease_seconds, request_timeout,
     /// max_sends, heartbeat_interval })` (`WorkerConfig::default()` matches
-    /// the Python defaults: 30.0, 1.0, 5, `Some(1.0)`).
+    /// the defaults: 30.0, 1.0, 5, `Some(1.0)`).
     ///
-    /// Fails (Python `ValueError`) if the node has no GPU group,
+    /// Fails if the node has no GPU group,
     /// `lease_seconds <= 0`, or `heartbeat_interval` is `Some(x)` with
     /// `x <= 0`. Reservation ids are
     /// `Tag::new(node_id, (incarnation << 40) | counter)`.
@@ -661,7 +660,7 @@ mod tests {
         assert!(!reply.granted && reply.reason == Some("node is leaving"));
     }
 
-    // ---- error paths beyond the Python suite ----------------------------
+    // ---- error paths ----------------------------
 
     #[test]
     fn release_of_a_running_or_unknown_reservation_is_acknowledged_but_changes_nothing() {

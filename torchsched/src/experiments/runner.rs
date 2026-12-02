@@ -1,5 +1,4 @@
-//! Reusable experiment execution and aggregation for seeded scheduling runs
-//! (the Python runner it replaced is gone).
+//! Reusable experiment execution and aggregation for seeded scheduling runs.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -332,7 +331,7 @@ fn placement_kind(name: &str) -> PlacementKind {
 
 /// Build a case's nodes, using ring forwarding for peer-to-peer designs.
 ///
-/// Static membership uses the legacy ring with shortcuts (or a full mesh)
+/// Static membership uses a fixed ring with shortcuts (or a full mesh)
 /// over the configured order. SWIM uses a stable ring over the live members
 /// (or a full mesh), with ring forwarding in the same hashed order; every
 /// node starts knowing the cluster. The cell designs split the cluster into
@@ -457,7 +456,7 @@ fn mean(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / values.len() as f64
 }
 
-/// One simulation's metrics, with the field names of the Python row dict.
+/// One simulation's metrics, as written to `rows.json` and `rows.csv`.
 #[derive(Clone, Debug, Serialize)]
 pub struct Row {
     pub design: String,

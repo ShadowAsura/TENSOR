@@ -1,5 +1,5 @@
-//! Synthetic, seeded job workloads (mirrors `torchsched/workloads.py`).
-//! Streams are new (not bit-identical to Python's `random`); distributions match.
+//! Synthetic, seeded job workloads.
+//! Every stream is a pure function of its seed.
 
 use std::sync::Arc;
 

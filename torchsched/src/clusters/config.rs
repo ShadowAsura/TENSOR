@@ -1,6 +1,4 @@
-//! Build nodes from a cluster config file (mirrors `from_config` and
-//! `with_membership` in `torchsched/clusters.py`, and `needed_addresses` and
-//! `load_runtime` in `torchsched/runtime/http.py`).
+//! Build nodes from a cluster config file.
 //!
 //! One JSON file can hold every design's section; `"design"` picks one.
 //!
@@ -27,7 +25,7 @@
 //! }
 //! ```
 //!
-//! See the Python docstring of `from_config` for what cells and SWIM mean.
+//! See the top-level README for what cells and SWIM mean.
 //! Other keys are ignored.
 
 use std::rc::Rc;

@@ -1,5 +1,4 @@
-//! Inputs a runtime delivers to a node, and outputs a node returns
-//! (mirrors `types/events.py` and `types/actions.py`).
+//! Inputs a runtime delivers to a node, and outputs a node returns.
 
 use std::sync::Arc;
 
@@ -55,7 +54,7 @@ pub enum Comp {
 
 /// A timer's key within one component: a small `kind` the component defines
 /// plus up to two integer arguments (e.g. an interned id's `.0` as `u64`, or
-/// a `Tag::n`). Python used tuples like `("lease", "job-7")`.
+/// a `Tag::n`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TimerKey {
     pub comp: Comp, // stamped by Node; components pass any value (use `local`)

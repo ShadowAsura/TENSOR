@@ -1,4 +1,4 @@
-//! Observations components emit for metrics (mirrors `types/metrics.py`).
+//! Observations components emit for metrics.
 
 use std::borrow::Cow;
 
@@ -9,7 +9,7 @@ use crate::types::ids::{GpuType, GroupIndex, JobId, NodeId};
 /// Free-text reasons. Prefer `Cow::Borrowed("static reason")`.
 pub type Reason = Cow<'static, str>;
 
-/// Serializes as the object of its fields (like Python's `to_data`); the
+/// Serializes as the object of its fields; the
 /// kind is [`Metric::name`].
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
@@ -28,7 +28,7 @@ pub enum Metric {
 }
 
 impl Metric {
-    /// The Python class name, e.g. `"JobCompleted"`.
+    /// The variant name, e.g. `"JobCompleted"`.
     pub fn name(&self) -> &'static str {
         match self {
             Metric::JobAccepted { .. } => "JobAccepted",

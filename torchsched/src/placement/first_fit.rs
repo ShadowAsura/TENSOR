@@ -1,5 +1,4 @@
-//! First-fit placement, with or without backfilling
-//! (mirrors `torchsched/placement/first_fit.py`).
+//! First-fit placement, with or without backfilling.
 
 use std::sync::Arc;
 

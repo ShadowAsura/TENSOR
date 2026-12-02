@@ -1,5 +1,4 @@
-//! Periodic dissemination: every node pushes its own status to all neighbors
-//! (mirrors `torchsched/dissemination/periodic.py`).
+//! Periodic dissemination: every node pushes its own status to all neighbors.
 
 use super::gossip::{GossipDissemination, PushMode};
 use crate::interfaces::{Component, Ctx, DisseminationRole};

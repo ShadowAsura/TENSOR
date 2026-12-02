@@ -115,7 +115,7 @@ fn lost_status_messages_are_bridged_by_forwarding() {
     assert_eq!(sim.nodes[&id("a")].dissemination.view_len(), 2); // b and c
 }
 
-// ---- simulator + scenario (test_scenario_files.py) --------------------------------
+// ---- simulator + scenario --------------------------------
 
 fn abc_a100() -> Simulator {
     let specs: Vec<NodeSpec> = ["a", "b", "c"].iter().map(|n| spec(n, vec![gpu("A100", 1, 80.0)])).collect();

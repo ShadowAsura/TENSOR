@@ -1,4 +1,4 @@
-//! Plain data shared by every component (mirrors `torchsched/types/models.py`).
+//! Plain data shared by every component.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -15,7 +15,7 @@ pub struct GpuGroup {
 }
 
 impl GpuGroup {
-    /// Validating constructor (Python `GpuGroup.__post_init__`).
+    /// Validating constructor.
     pub fn new(gpu_type: GpuType, count: u32, vram_gb: f64) -> Result<GpuGroup, String> {
         let g = GpuGroup { gpu_type, count, vram_gb };
         g.validate()?;
@@ -50,7 +50,7 @@ impl NodeSpec {
     pub fn gpu_count(&self) -> u32 {
         self.gpus.iter().map(|g| g.count).sum()
     }
-    /// Validating constructor (Python `NodeSpec.__post_init__`, plus group checks).
+    /// Validating constructor.
     pub fn checked(node_id: NodeId, gpus: Vec<GpuGroup>) -> Result<NodeSpec, String> {
         let s = NodeSpec::new(node_id, gpus);
         s.validate()?;
@@ -73,13 +73,13 @@ pub struct Job {
     pub job_id: JobId,
     pub gpu_count: u32,
     pub min_vram_gb: f64,
-    /// On the wire an object `{"A100": 1.5}`, like Python's mapping.
+    /// On the wire an object `{"A100": 1.5}`.
     #[serde(with = "runtimes")]
     pub runtime_by_gpu: Vec<(GpuType, f64)>,
 }
 
 impl Job {
-    /// Validating constructor (Python `Job.__post_init__`).
+    /// Validating constructor.
     pub fn checked(
         job_id: JobId,
         gpu_count: u32,
@@ -131,7 +131,7 @@ pub struct Status {
 }
 
 impl Status {
-    /// Validating constructor (Python `Status.__post_init__`).
+    /// Validating constructor.
     pub fn checked(
         spec: NodeSpec,
         free_gpus: Vec<u32>,

@@ -1,6 +1,5 @@
-//! More ports of tests/test_sweep.py, tests/test_sia_placement.py (end to end)
-//! and tests/test_fault_experiment.py (both removed from Python), plus checks that the CSV columns equal
-//! the Python `ROW_FIELDS` in experiments/stats.py.
+//! Sweeps end to end (including Sia and fault scenarios), plus checks that the
+//! CSV columns equal `ROW_FIELDS` in experiments/stats.py.
 
 use torch::experiments::runner::*;
 use torch::scenarios::from_json;
@@ -14,7 +13,7 @@ fn case(setup: &Setup, design: &str, placement: &str, membership: &str) -> Case 
 }
 
 /// The quoted names of a top-level tuple `NAME = ( ... )` in experiments/stats.py.
-fn python_tuple(name: &str) -> Vec<String> {
+fn report_tuple(name: &str) -> Vec<String> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../experiments/stats.py");
     let text = std::fs::read_to_string(path).unwrap();
     let start = text.find(&format!("\n{name} = (")).unwrap_or_else(|| panic!("{name} not found"));
@@ -24,28 +23,28 @@ fn python_tuple(name: &str) -> Vec<String> {
 }
 
 #[test]
-fn row_fields_equal_the_python_row_fields_in_order() {
-    let python = python_tuple("ROW_FIELDS");
-    assert!(python.len() > 40);
-    assert_eq!(ROW_FIELDS.iter().map(|s| s.to_string()).collect::<Vec<_>>(), python);
+fn row_fields_equal_the_report_row_fields_in_order() {
+    let fields = report_tuple("ROW_FIELDS");
+    assert!(fields.len() > 40);
+    assert_eq!(ROW_FIELDS.iter().map(|s| s.to_string()).collect::<Vec<_>>(), fields);
 }
 
 #[test]
-fn csv_header_and_json_cover_every_python_row_field() {
-    let python = python_tuple("ROW_FIELDS");
+fn csv_header_and_json_cover_every_report_row_field() {
+    let fields = report_tuple("ROW_FIELDS");
     let row = simulate(&case(&tiny(), "centralized", "backfill", "static"), 0, None).unwrap();
     let csv = rows_to_csv(&[row.clone()]);
-    assert_eq!(csv.lines().next().unwrap(), python.join(","));
+    assert_eq!(csv.lines().next().unwrap(), fields.join(","));
     let json = row.to_json();
-    for field in &python {
+    for field in &fields {
         assert!(json.get(field.as_str()).is_some(), "row json lacks {field}");
     }
-    assert_eq!(csv.lines().nth(1).unwrap().split(',').count(), python.len());
+    assert_eq!(csv.lines().nth(1).unwrap().split(',').count(), fields.len());
 }
 
 #[test]
-fn summary_metrics_are_python_summary_columns() {
-    let summary = python_tuple("SUMMARY_FIELDS");
+fn summary_metrics_are_report_summary_columns() {
+    let summary = report_tuple("SUMMARY_FIELDS");
     for metric in SUMMARY_METRICS {
         assert!(summary.contains(&format!("mean_{metric}")), "mean_{metric}");
     }

@@ -1,5 +1,4 @@
-//! Ports of tests/test_centralized.py (end to end), test_service_model.py and
-//! the centralized scenarios of test_message_loss.py.
+//! The centralized design end to end, the service model, and message loss.
 
 mod common;
 
@@ -263,16 +262,14 @@ fn centralized_rejects_a_worker_named_like_the_coordinator() {
     assert!(centralized(&[clash], PlacementKind::Strict, &CentralizedOptions::default()).is_err());
 }
 
-// ---- legacy baseline (invariants only) ---------------------------------------
+// ---- strict FIFO invariants --------------------------------------------------
 //
-// The Python test compares against recorded timelines drawn from Python's
-// `random` stream; Rust has its own stream, so we run the same cases (seed,
-// job count, rate, cluster) from the recorded file and assert the invariants
-// any strict-FIFO run must satisfy.
+// Run the recorded cases (seed, job count, rate, cluster) and assert what any
+// strict-FIFO run must satisfy.
 
 #[test]
-fn strict_fifo_keeps_the_legacy_baseline_invariants() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/legacy_centralized_timelines.json");
+fn strict_fifo_keeps_its_invariants() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/strict_fifo_cases.json");
     let data: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let cases = data["data"].as_array().unwrap();
     assert_eq!(cases.len(), 4);

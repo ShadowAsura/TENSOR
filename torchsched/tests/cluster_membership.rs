@@ -1,5 +1,4 @@
-//! Cluster-level ports of test_cell_membership.py, test_cell_joins.py,
-//! test_cell_contacts.py and test_coordinator_membership.py, built with the
+//! Cluster-level membership: cells, joins, contacts and the registry, built with the
 //! real `clusters::swim` factory, plus extra edge cases.
 
 mod common;
@@ -34,7 +33,7 @@ fn set_of(v: impl IntoIterator<Item = NodeId>) -> NodeSet {
 }
 
 /// A cell seed under which every one of `cells` cells holds at least
-/// `min` of the given nodes (the Python tests rely on seed 0 doing so).
+/// `min` of the given nodes (the tests rely on that).
 fn populated_seed(ids: &[NodeId], cells: usize, min: usize) -> u64 {
     (0..2000)
         .find(|s| (0..cells).all(|c| ids.iter().filter(|n| cell(**n, cells, *s) == c).count() >= min))
@@ -71,7 +70,7 @@ fn swim_nodes(ids: &[NodeId], cells: usize, seed: u64, contacts: usize) -> Vec<t
     gossip_nodes(ids, Layout::Dynamic(f), cells, seed)
 }
 
-/// Static cells as the Python config builds them.
+/// Static cells as a cluster file builds them.
 fn static_layout(ids: &[NodeId], cells: usize, seed: u64, contacts: usize) -> Layout {
     let groups = topology::cell_members(ids, cells, seed).unwrap();
     let neighborhoods = groups

@@ -1,6 +1,6 @@
 //! `torch-sweep`: run scheduling designs on paired seeded workloads and sweep
-//! protocol parameters (mirrors `python -m experiments.sweep`, minus charts
-//! and the HTML report). Writes `rows.json` and `rows.csv` into `--out`.
+//! protocol parameters. Writes `rows.json` and `rows.csv` into `--out`; charts
+//! and the HTML report come from `python -m experiments.sweep`, which runs this binary.
 
 use std::path::PathBuf;
 use std::time::Instant;

@@ -1,5 +1,4 @@
-//! Forward jobs to the next scheduler around a ring
-//! (mirrors `torchsched/forwarding/ring.py`).
+//! Forward jobs to the next scheduler around a ring.
 
 use crate::interfaces::{ForwardingPolicy, NodeSet};
 use crate::types::ids::NodeId;
@@ -12,7 +11,7 @@ use crate::util::{FxMap, Rng};
 /// By default the ring is [`ring_order`] over the live members, so the ring
 /// closes around dead and departed nodes and takes in new ones. Built with
 /// `StableRing` and the same seed, the next node is always a neighbor. With
-/// an explicit `order` (the legacy layout, with static membership) the ring
+/// an explicit `order` (used with static membership) the ring
 /// is that fixed order instead.
 ///
 /// A lap ends when the next node has already tried the job on this lap, or

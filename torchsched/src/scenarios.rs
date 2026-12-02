@@ -1,8 +1,8 @@
-//! Fault scenarios (mirrors `torchsched/scenarios.py`).
+//! Fault scenarios.
 //!
 //! A scenario is JSON; every section is optional: `crashes`,
 //! `random_crashes`, `partitions`, `losses`, `joins`, `leaves`. Times are
-//! workload seconds. See the Python module for the full description.
+//! workload seconds.
 
 use std::fmt;
 use std::path::Path;
@@ -57,7 +57,7 @@ impl Default for MessageLoss {
 }
 
 impl MessageLoss {
-    /// Check the invariants Python's `__post_init__` enforces.
+    /// Check the scenario's invariants.
     pub fn validate(&self) -> Result<()> {
         if !(0.0..=1.0).contains(&self.probability) {
             return err("probability must be between 0 and 1");

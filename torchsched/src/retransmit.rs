@@ -1,5 +1,4 @@
-//! Resend a message until it is acknowledged, a bounded number of times
-//! (mirrors `torchsched/retransmit.py`).
+//! Resend a message until it is acknowledged, a bounded number of times.
 //!
 //! Tracks messages that need an acknowledgement, for one component. `send`
 //! sends a message and arms a resend timer. The owning component routes

@@ -1,5 +1,4 @@
-//! Ports of the Node composition / NodeContext / purity tests in
-//! `tests/test_core_types.py`.
+//! Node composition and routing, and the rule that the core does no I/O.
 
 use std::sync::Arc;
 
@@ -239,7 +238,7 @@ fn conflicting_components_are_rejected() {
 #[test]
 fn context_reads_are_bound_by_node() {
     let info = NodeInfo { spec: mixed(), incarnation: 1, seed: 42, address: None };
-    // Unbound: neighbors() panics (Python RuntimeError).
+    // Unbound: neighbors() panics.
     let unbound = info.ctx(None, None);
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unbound.neighbors().len())).is_err());
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unbound.links().len())).is_err());
