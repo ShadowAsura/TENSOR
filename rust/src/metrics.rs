@@ -2,12 +2,17 @@
 
 use std::borrow::Cow;
 
+use serde::Serialize;
+
 use crate::ids::{GpuType, GroupIndex, JobId, NodeId};
 
 /// Free-text reasons. Prefer `Cow::Borrowed("static reason")`.
 pub type Reason = Cow<'static, str>;
 
-#[derive(Clone, Debug)]
+/// Serializes as the object of its fields (like Python's `to_data`); the
+/// kind is [`Metric::name`].
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
 pub enum Metric {
     JobAccepted { job_id: JobId },
     JobForwarded { job_id: JobId, to: NodeId },
@@ -20,4 +25,21 @@ pub enum Metric {
     JobInterrupted { job_id: JobId, worker: NodeId, reason: Reason },
     /// Terminal failure: the job will not be retried.
     JobFailed { job_id: JobId, reason: Reason },
+}
+
+impl Metric {
+    /// The Python class name, e.g. `"JobCompleted"`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Metric::JobAccepted { .. } => "JobAccepted",
+            Metric::JobForwarded { .. } => "JobForwarded",
+            Metric::ReservationRejected { .. } => "ReservationRejected",
+            Metric::PlacementRetried { .. } => "PlacementRetried",
+            Metric::RequestAbandoned { .. } => "RequestAbandoned",
+            Metric::JobStarted { .. } => "JobStarted",
+            Metric::JobCompleted { .. } => "JobCompleted",
+            Metric::JobInterrupted { .. } => "JobInterrupted",
+            Metric::JobFailed { .. } => "JobFailed",
+        }
+    }
 }
