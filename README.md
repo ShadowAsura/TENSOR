@@ -155,7 +155,8 @@ With SWIM, cells also handle churn:
 
 **What it holds and what it costs.** The experiment runner reports each
 node's records about other nodes at the end of a run (membership records,
-links, and the worker statuses that gossip and periodic keep). In the
+links, the worker statuses that gossip and periodic keep, and the SWIM join
+directory). In the
 simulator, with static membership, cells of about 8 nodes, 5 contacts, and
 load scaled with the cluster (5 seeds):
 
@@ -176,6 +177,11 @@ mean scheduling delay by 4% to 9%. See
 `cells-*` designs.
 
 **Limits.**
+- The join directory holds up to `directory_size` nodes per cell it has heard
+  of, so an entry point's state grows with the number of cells (it is counted
+  in the state metric, but is not constant). Computing `cell_links` also scans
+  every cell, a cost of O(cells²) per cell, cached and independent of nodes per
+  cell.
 - Hashed cells are uneven, and a cell smaller than `contacts` is always
   short of links and asks about it once a minute.
 - The directory is a best-effort hint: it forgets nodes only when a requester

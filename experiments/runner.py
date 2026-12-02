@@ -477,6 +477,8 @@ def simulate(case: Case, seed: int, scenario: Scenario | None = None) -> dict:
         "mean_node_members": sum(size.members for size in sizes) / len(sizes),
         "mean_node_links": sum(size.links for size in sizes) / len(sizes),
         "mean_node_statuses": sum(size.statuses for size in sizes) / len(sizes),
+        "mean_node_directory": sum(size.directory for size in sizes) / len(sizes),
+        "max_node_directory": max(size.directory for size in sizes),
         "message_counts": dict(result.messages),
         "message_bytes": dict(result.message_bytes),
     }
@@ -571,21 +573,27 @@ def expand_cases(
     return cases
 
 
-def _run_task(task: tuple[int, Case, int]) -> tuple[int, dict]:
-    case_index, case, seed = task
-    return case_index, simulate(case, seed)
+def _run_task(task: tuple[int, Case, int, Scenario | None]) -> tuple[int, dict]:
+    case_index, case, seed, scenario = task
+    return case_index, simulate(case, seed, scenario)
 
 
 def run_cases(
-    cases: Sequence[Case], *, first_seed: int, seed_count: int, processes: int = 1
+    cases: Sequence[Case],
+    *,
+    first_seed: int,
+    seed_count: int,
+    processes: int = 1,
+    scenario: Scenario | None = None,
 ) -> list[dict]:
     """
     Run every case on every seed, preserving deterministic result order.
+    With a `scenario`, every run injects its faults (see `simulate`).
     """
     if seed_count < 1:
         raise ValueError("seed_count must be positive")
     tasks = [
-        (case_index, case, seed)
+        (case_index, case, seed, scenario)
         for case_index, case in enumerate(cases)
         for seed in range(first_seed, first_seed + seed_count)
     ]
@@ -625,6 +633,8 @@ def summarize(rows: Sequence[dict]) -> list[dict]:
 
     metrics = (
         "completed",
+        "lost",
+        "interrupted",
         "delay",
         "p95_delay",
         "completion_time",
@@ -643,6 +653,8 @@ def summarize(rows: Sequence[dict]) -> list[dict]:
         "mean_node_members",
         "mean_node_links",
         "mean_node_statuses",
+        "mean_node_directory",
+        "max_node_directory",
     )
     summaries = []
     for case_index in sorted(grouped):

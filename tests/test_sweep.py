@@ -387,7 +387,8 @@ def test_rows_record_the_hops_a_design_used_and_the_split_state():
     assert rows["gossip"]["cell_hops"] is None
     assert rows["cells-gossip"]["cell_hops"] == 0 and rows["cells-sampling"]["cell_hops"] == 2
     for row in rows.values():
-        parts = row["mean_node_members"] + row["mean_node_links"] + row["mean_node_statuses"]
+        parts = (row["mean_node_members"] + row["mean_node_links"] + row["mean_node_statuses"]
+                 + row["mean_node_directory"])
         assert parts == pytest.approx(row["mean_node_state"])
     # Sampling keeps no worker status: its records are the node list it samples from.
     assert rows["cells-sampling"]["mean_node_statuses"] == 0

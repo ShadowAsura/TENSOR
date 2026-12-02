@@ -234,6 +234,12 @@ class SwimMembership:
     def links(self) -> frozenset[NodeId]:
         return self._links if self._contacts is None else self._contacts.links()
 
+    def directory_count(self) -> int:
+        """
+        Nodes of other cells held in the join directory.
+        """
+        return sum(len(bucket) for bucket in self._directory.values())
+
     def link_address(self, node_id: NodeId) -> str | None:
         """
         The address advertised by a contact, if it is one and told us.

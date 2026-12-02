@@ -30,6 +30,8 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
+from torchsched.scenarios import load_scenario
+
 from experiments.charts import (
     write_bar_chart,
     write_line_chart,
@@ -64,6 +66,8 @@ METRICS = (
     ("max_node_state", "Most records held by one node", 1.0, ""),
     ("mean_node_members", "Mean membership records per node", 1.0, ""),
     ("mean_node_statuses", "Mean worker-status records per node", 1.0, ""),
+    ("mean_node_directory", "Mean join-directory records per node", 1.0, ""),
+    ("max_node_directory", "Most directory records on one node", 1.0, ""),
 )
 
 ROW_FIELDS = (
@@ -91,6 +95,8 @@ ROW_FIELDS = (
     "time_limit",
     "workload",
     "completed",
+    "lost",
+    "interrupted",
     "delay",
     "p95_delay",
     "completion_time",
@@ -109,6 +115,8 @@ ROW_FIELDS = (
     "mean_node_members",
     "mean_node_links",
     "mean_node_statuses",
+    "mean_node_directory",
+    "max_node_directory",
 )
 
 SUMMARY_FIELDS = (
@@ -140,6 +148,10 @@ SUMMARY_FIELDS = (
     "seeds",
     "mean_completed",
     "completed_ci95",
+    "mean_lost",
+    "lost_ci95",
+    "mean_interrupted",
+    "interrupted_ci95",
     "mean_delay",
     "delay_ci95",
     "mean_p95_delay",
@@ -176,6 +188,10 @@ SUMMARY_FIELDS = (
     "mean_node_links_ci95",
     "mean_mean_node_statuses",
     "mean_node_statuses_ci95",
+    "mean_mean_node_directory",
+    "mean_node_directory_ci95",
+    "mean_max_node_directory",
+    "max_node_directory_ci95",
 )
 
 
@@ -291,6 +307,15 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="fraction (0-1) by which each hold varies, uniformly",
     )
     parser.add_argument("--time-limit", type=float, default=10_000.0)
+    parser.add_argument(
+        "--scenario",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="inject this fault scenario (crashes, partitions, leaves; not joins) into "
+        "every run. Jobs go only to nodes it leaves alone, and delay then covers the "
+        "jobs that completed",
+    )
     parser.add_argument(
         "--sweep",
         action="append",
@@ -495,6 +520,8 @@ def write_html_report(
         ("mean_mean_node_members", "Members / node"),
         ("mean_mean_node_links", "Links / node"),
         ("mean_mean_node_statuses", "Statuses / node"),
+        ("mean_mean_node_directory", "Directory / node"),
+        ("mean_max_node_directory", "Largest directory"),
         ("mean_max_node_state", "Most records on a node"),
     )
 
@@ -582,7 +609,7 @@ def write_outputs(
 def print_baseline(summaries: list[dict]) -> None:
     print(
         f"{'case':44s}{'delay':>8s}{'completion':>12s}{'utilization':>13s}"
-        f"{'rejected':>10s}{'messages':>10s}{'KB':>8s}"
+        f"{'rejected':>10s}{'messages':>10s}{'KB':>8s}{'lost':>6s}"
     )
     for summary in summaries:
         if summary["sweep"] != "baseline":
@@ -592,6 +619,7 @@ def print_baseline(summaries: list[dict]) -> None:
             f"{summary['mean_delay']:8.3f}{summary['mean_completion_time']:12.3f}"
             f"{summary['mean_utilization']:12.1%}{summary['mean_rejected']:10.1f}"
             f"{summary['mean_messages']:10.0f}{summary['mean_traffic_bytes'] / 1000:8.0f}"
+            f"{summary['mean_lost']:6.1f}"
         )
 
 
@@ -623,12 +651,24 @@ def main() -> None:
     except ValueError as error:
         parser.error(str(error))
 
+    scenario = None
+    if args.scenario is not None:
+        try:
+            scenario = load_scenario(args.scenario)
+        except (OSError, ValueError, TypeError) as error:
+            parser.error(f"--scenario: {error}")
+        if scenario.joins:
+            parser.error("--scenario: joins are not supported in sweeps")
+        if scenario.leaves and "dynamic" not in memberships:
+            parser.error("--scenario: leaves need --membership dynamic")
+
     started = time.perf_counter()
     rows = run_cases(
         cases,
         first_seed=args.first_seed,
         seed_count=args.seeds,
         processes=args.processes,
+        scenario=scenario,
     )
     summaries = summarize(rows)
     elapsed = time.perf_counter() - started
@@ -656,6 +696,7 @@ def main() -> None:
         "service_event": args.service_event,
         "service_status": args.service_status,
         "time_limit": args.time_limit,
+        "scenario": str(args.scenario) if args.scenario else None,
         "sweeps": sweeps,
     }
     write_outputs(args.out, rows, summaries, sweeps, config)

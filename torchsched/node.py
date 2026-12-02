@@ -98,18 +98,21 @@ class StateSize:
     How many records about other nodes a node holds.
 
     `members` are membership records (SWIM records, a static member list),
-    `links` are contacts in other neighborhoods, and `statuses` are peers'
+    `links` are contacts in other neighborhoods, `statuses` are peers'
     worker statuses kept by dissemination (zero for sampling, which keeps
-    no standing view). A node's records of itself count too.
+    no standing view), and `directory` is the best-effort list of nodes in
+    other cells that SWIM keeps to redirect joiners (a few per cell, so it
+    grows with the number of cells). A node's records of itself count too.
     """
 
     members: int
     links: int
     statuses: int
+    directory: int = 0
 
     @property
     def total(self) -> int:
-        return self.members + self.links + self.statuses
+        return self.members + self.links + self.statuses + self.directory
 
 
 class Node:
@@ -181,10 +184,12 @@ class Node:
         A design that keeps no global state holds a number that does not
         grow with the cluster.
         """
+        directory = getattr(self.membership, "directory_count", None)
         return StateSize(
             members=len(self.membership.view()),
             links=len(self.membership.links()),
             statuses=len(getattr(self.dissemination, "view", ())),
+            directory=directory() if directory is not None else 0,
         )
 
     def address_of(self, node_id: NodeId) -> str | None:

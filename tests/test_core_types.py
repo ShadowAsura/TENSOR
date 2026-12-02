@@ -387,3 +387,14 @@ def test_state_size_counts_the_records_a_node_holds():
     node, _ = make_node(dissemination=Viewing())
     size = node.state_size()
     assert (size.statuses, size.total) == (2, 3)
+
+
+def test_state_size_counts_the_join_directory():
+    class Directory(FakeDissemination):
+        pass
+
+    node, _ = make_node(dissemination=Directory())
+    assert node.state_size().directory == 0
+    node.membership.directory_count = lambda: 7
+    size = node.state_size()
+    assert size.directory == 7 and size.total == size.links + size.members + 7
