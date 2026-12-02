@@ -24,6 +24,17 @@
 #       --membership swim --scenario deploy/scenarios/join-leave.json
 #   docker compose -f deploy/compose.yaml --profile joiners down
 #
+# TORCH_CLUSTER (default deploy/cluster.json) picks the cluster file. With
+# deploy/cluster-cells.json the peer-to-peer designs run in cells: each node
+# knows only its own cell and a few contacts in the cells it links to. Use
+# the same file for the demo:
+#
+#   export TORCH_DESIGN=gossip TORCH_MEMBERSHIP=swim \
+#          TORCH_CLUSTER=deploy/cluster-cells.json
+#   docker compose -f deploy/compose.yaml up --build -d
+#   python -m deploy.demo --cluster deploy/cluster-cells.json --design gossip \
+#       --membership swim --scenario deploy/scenarios/join-leave.json
+#
 # Startup: under centralized, workers report their status as soon as they
 # start, so they wait for the coordinator to be healthy. Peer-to-peer designs
 # start together: early gossip or periodic pushes to peers that are not up
@@ -40,7 +51,7 @@ x-node: &node
     - torchsched.runtime.http
     - --host=0.0.0.0
     - --port=8000
-    - --cluster=deploy/cluster.json
+    - --cluster=${TORCH_CLUSTER:-deploy/cluster.json}
     - --design=${TORCH_DESIGN:?set TORCH_DESIGN to centralized, gossip, periodic, sampling or beehive}
     - --execution-scale=${TORCH_EXECUTION_SCALE:-0.1}
     - --membership=${TORCH_MEMBERSHIP:-static}

@@ -55,7 +55,16 @@
   the legacy static ring (`ring_with_shortcuts` and fixed-order
   `RingForwarding`) and its comparisons.
 
-## Next
+- **Cells: no node holds the whole cluster.** The cluster is split into
+  hash-assigned cells, each a full mesh with its own SWIM, linked in a
+  small world through a few contacts per neighboring cell. Jobs cross cells
+  through those contacts. SWIM cells handle joins through introducers (a
+  directory of cells, redirects to the joiner's cell) and keep contacts
+  alive (probing, replacement, and learning of cells formed later). Works
+  in the simulator, the experiment runner (`cells-*` designs, a state-size
+  metric) and the HTTP runtime. See the Cells section of the README.
+
+## Possible Enhancements
 
 1. **Remaining failure gaps**:
    - jobs held by a crashed scheduler are lost; add a retry policy, for
@@ -70,14 +79,16 @@
      periodic full-state sync with an introducer would repair it
    - the sets of finished jobs and seen handoffs grow without bound
    - timeouts (1 s) are fixed and conservative next to a 20 ms network
-2. **Lower traffic.** `ForwardJob` lapping is about 70% of bytes and full
+2. **Cells.**
+   - a churn scenario (crashes, joins, leaves) inside the sweep, so cells
+     and flat designs compare under faults as a normal experiment
+   - the directory is best-effort and the entry points are a fixed short
+     list; a periodic refresh would make both sturdier
+   - the SWIM sweep at 384 nodes for the flat designs is slow; compare it
+     with the cell designs once it is cheaper
+   - a job's walk across cells does not backtrack
+3. **Lower traffic.** `ForwardJob` lapping is about 70% of bytes and full
    `NodeSpec`s in status records about 25% (see the experiments README).
-3. **Cloud deployment.** Terraform for AWS, an SSH launcher and a crash
-   backend for the demo are written (`deploy/aws`, `deploy/cloud.py`), with
-   CPU VMs that declare GPUs and simulated execution. Not yet run against
-   a real account: apply it, run each design and a crash scenario, and
-   compare with the simulator. Real GPU VMs (L40S, A100) remain optional
-   and need quota.
 4. **Course deliverables.** The IEEE report with UML diagrams and
    demonstration snapshots, the recorded presentation and slides, and the
    division of work.

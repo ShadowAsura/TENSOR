@@ -20,8 +20,8 @@ needs physical GPUs.
 | `sampling` | No standing view. For each placement round, a scheduler probes `sample_size - 1` random neighbors (Sparrow-style). |
 
 The peer-to-peer designs (all but centralized) run a worker and a scheduler
-on every node, with neighborhoods from a ring with seeded shortcuts or a
-full mesh. In all of them:
+on every node, with neighborhoods from a ring with seeded shortcuts, a
+full mesh, or [cells](#cells). In all of them:
 
 - Workers own their GPUs. A reservation is granted or rejected atomically
   at the worker, so stale views can cause rejections but never overbooking.
@@ -99,6 +99,97 @@ Membership is a component (`MembershipRole`), and the neighborhood rule
 is a policy (`TopologyPolicy`), so another protocol, for example a
 consensus-based one, can be swapped in without touching the rest.
 
+## Cells
+
+By default every node holds the whole member list: a static layout names
+every node, and SWIM keeps a record of each one. `"topology": "cells"`
+removes that, so what a node holds stays the same size as the cluster grows.
+
+- **Cells.** A node's cell is a hash of its id modulo `cells`, which any node
+  can compute for any other without a list. Cells come out uneven.
+- **Inside a cell** everyone is a neighbor, as on a full mesh. Each cell runs
+  its own SWIM (or, with static membership, is a fixed group), and gossip,
+  periodic, sampling and Beehive run within it exactly as they do on a whole
+  cluster. A node's member list is its cell.
+- **Between cells.** Cells are linked in a small world: a ring of `radius`
+  cells either side, plus one hashed shortcut each. The graph is computed
+  from the cell count alone. A node keeps up to `contacts` links (default 5)
+  into each cell its own cell links to. Links are not members and carry no
+  status: they are only used to forward jobs.
+- **Leaving a cell.** A job that fits nowhere is passed around its cell for
+  `cell_hops` hops, then sent to a random contact in a linked cell it has not
+  visited, and so on until no unvisited cell is linked; then the lap ends and
+  waiting jobs retry. The default is 0 for gossip and periodic, whose nodes
+  already see their whole cell, so a second node would add nothing, and 2 for
+  sampling and Beehive, which only sampled it. `null` walks the whole cell.
+
+With SWIM, cells also handle churn:
+
+- **Joining.** A joiner joins through its own cell's nodes if the config has
+  any. It also uses the `introducers`, a short list of entry points. An
+  introducer in another cell answers with nodes of the joiner's cell, taken
+  from a directory it keeps (a few initial workers of every cell, plus every
+  joiner it has seen). If it knows none, the joiner is the first node of its
+  cell.
+- **Contacts.** Each node probes one contact every `link_probe_every` ticks.
+  One miss hides a contact from forwarding and two drop it. A cell with fewer
+  than `contacts` links is asked about, a different source each time (a live
+  contact there, an entry point, a cell-mate), backing off up to a minute.
+  New contacts are probed before they count. So a node's links recover when
+  contacts die, and a cell formed later by joiners becomes reachable.
+- **Static cells** are a fixed layout: contacts are never replaced and
+  joiners are not allowed.
+
+```json
+"gossip": {
+  "topology": "cells", "cells": 12, "contacts": 5, "cell_hops": 0,
+  "interval": 0.5, "max_staleness": 3.0, "retry_interval": 0.25,
+  "membership": {"kind": "swim", "introducers": ["w1", "w2", "w3"]}
+}
+```
+
+`radius` is the cell graph's ring. The SWIM options `directory_size`,
+`redirect_size`, `link_probe_every`, `link_misses`, `contact_retry` and
+`contact_retry_max` tune the above; see `torchsched.clusters.from_config`.
+[deploy/cluster-cells.json](deploy/cluster-cells.json) is a working example.
+
+**What it holds and what it costs.** The experiment runner reports each
+node's records about other nodes at the end of a run (membership records,
+links, and the worker statuses that gossip and periodic keep). In the
+simulator, with static membership, cells of about 8 nodes, 5 contacts, and
+load scaled with the cluster (5 seeds):
+
+| Nodes | gossip (ring) | cells-gossip | sampling | cells-sampling |
+| --- | --- | --- | --- | --- |
+| 24 | 27 | 26 | 24 | 18 |
+| 96 | 99 | 34 | 96 | 26 |
+| 384 | 387 | 34 | 384 | 26 |
+
+Sampling keeps no worker status; its records are the list of nodes it can
+sample from, which any random sampler needs. Cells shrink that list to the
+cell plus contacts. Scheduling delay and utilization of the cell designs
+matched or slightly beat the flat ones at every size, within the noise of 5
+seeds. With SWIM, contact maintenance adds about 4% to 15% more messages and
+1% to 4% more bytes when nothing fails. When a fifth of the nodes crash for good, it cut
+mean scheduling delay by 4% to 9%. See
+[experiments/README.md](experiments/README.md) to rerun these with the
+`cells-*` designs.
+
+**Limits.**
+- Hashed cells are uneven, and a cell smaller than `contacts` is always
+  short of links and asks about it once a minute.
+- The directory is a best-effort hint: it forgets nodes only when a requester
+  reports them dead, and it holds a few entries per cell, not every node.
+- The entry points are a short list every node may be told: a small global
+  set, like introducers elsewhere.
+- A job's walk across cells does not backtrack, so a lap can end before every
+  cell is tried; retries start new laps.
+- Jobs held by a crashed scheduler are still lost, as everywhere.
+- Over HTTP, a node needs the addresses of its cell and links (static) or its
+  introducers, entry points and initial links (SWIM). A node that sends it
+  something from another cell gives its own address in the request, and the
+  receiver keeps up to 256 of those to reply to.
+
 ## Layout
 
 | Path | Contents |
@@ -108,8 +199,8 @@ consensus-based one, can be swapped in without touching the rest.
 | `torchsched/node.py` | `Node`: routes events to its worker, membership, dissemination and scheduler components |
 | `torchsched/worker.py`, `scheduler.py` | Two-phase reserve and start at workers; queued placement rounds at schedulers |
 | `torchsched/dissemination/` | `centralized`, `gossip`, `periodic`, `sampling` |
-| `torchsched/placement/`, `forwarding/`, `topology.py` | First fit, ring forwarding, neighborhood layouts and policies |
-| `torchsched/membership/` | Static, SWIM, and the centralized registry |
+| `torchsched/placement/`, `forwarding/`, `topology.py` | First fit, ring and cell forwarding, neighborhood layouts and policies, the cell graph |
+| `torchsched/membership/` | Static, SWIM (with cells and `contacts.py`), and the centralized registry |
 | `torchsched/clusters.py` | Builds every node of a design, in code or from a JSON config |
 | `torchsched/runtime/` | `sim.py` (deterministic simulator) and `http.py` (FastAPI + httpx) |
 | `experiments/` | Paired comparisons with recorded legacy results, and performance history |
@@ -297,6 +388,12 @@ Docker:
 python -m torchsched.runtime.http --cluster deploy/cluster.json --design gossip --node l40-1 --port 8000
 ```
 
+To run the peer-to-peer designs in [cells](#cells), point `TORCH_CLUSTER` at
+[deploy/cluster-cells.json](deploy/cluster-cells.json) (and pass the same
+file to the demo with `--cluster`). It has the same nodes, so every scenario
+file works. A node's HTTP address map only has to list the nodes it talks to
+(see the limits under Cells); the Compose setup lists them all.
+
 ## Status
 
 See [ROADMAP.md](ROADMAP.md) for what is done and what is next.
@@ -314,7 +411,8 @@ own worker, then requests temporary reservations from up to `probe_count`
 neighbors. It starts one grant and releases the others; leases recover
 reservations when messages are lost. Unplaced jobs wait `route_wait`
 before routing to a random live unvisited neighbor, up to `max_hops` per
-lap, then retry locally. Each node handles one placement attempt at a time,
+lap, then retry locally. In cells, the random walk runs for `cell_hops` hops
+and then goes on to other cells. Each node handles one placement attempt at a time,
 so a slow probe can delay other queued jobs at that node. The seeded ring-with-shortcuts topology and SWIM
 membership are TORCH's existing approximations of the paper's overlay.
 
