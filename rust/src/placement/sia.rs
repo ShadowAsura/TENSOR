@@ -232,4 +232,121 @@ mod tests {
         // reference = 1, runtime 0 -> infinite utility -> fallback (first fit backfill)
         assert_eq!(SiaPlacement::new().plan(&jobs, &candidates, 0.0), vec![a("one", "n", 0)]);
     }
+
+    // ---- property and differential tests (the Python solver mocks are not portable) ----
+
+    fn objective(jobs: &[Arc<Job>], candidates: &[Arc<Status>], plan: &[Assignment]) -> f64 {
+        plan.iter()
+            .map(|a| {
+                let job = jobs.iter().find(|j| j.job_id == a.job_id).unwrap();
+                let status = candidates.iter().find(|c| c.node_id() == a.node_id).unwrap();
+                let group = &status.spec.gpus[a.group];
+                let reference = job.runtime_by_gpu.iter().map(|(_, r)| *r).fold(f64::NEG_INFINITY, f64::max);
+                let utility = job.gpu_count as f64 * reference / job.runtime_on(group.gpu_type).unwrap();
+                2.0 - 1.0 / utility.sqrt()
+            })
+            .sum()
+    }
+
+    /// Check a plan is legal: each job once, only fitting groups, never over free GPUs.
+    fn assert_valid(jobs: &[Arc<Job>], candidates: &[Arc<Status>], plan: &[Assignment]) {
+        let mut used: std::collections::BTreeMap<(&str, usize), u32> = Default::default();
+        let mut seen = std::collections::BTreeSet::new();
+        for a in plan {
+            assert!(seen.insert(a.job_id.name()), "job placed twice");
+            let job = jobs.iter().find(|j| j.job_id == a.job_id).unwrap();
+            let status = candidates.iter().find(|c| c.node_id() == a.node_id).unwrap();
+            assert!(status.fitting_groups(job).any(|g| g == a.group), "does not fit");
+            *used.entry((a.node_id.name(), a.group)).or_default() += job.gpu_count;
+        }
+        for c in candidates {
+            for (g, free) in c.free_gpus.iter().enumerate() {
+                assert!(used.get(&(c.node_id().name(), g)).copied().unwrap_or(0) <= *free, "overbooked");
+            }
+        }
+    }
+
+    /// Best objective over every assignment of jobs to (candidate, group) or nothing.
+    fn brute_force(jobs: &[Arc<Job>], candidates: &[Arc<Status>]) -> f64 {
+        fn rec(
+            i: usize,
+            jobs: &[Arc<Job>],
+            cands: &[Arc<Status>],
+            free: &mut Vec<Vec<i64>>,
+            score: f64,
+            best: &mut f64,
+        ) {
+            if i == jobs.len() {
+                *best = best.max(score);
+                return;
+            }
+            rec(i + 1, jobs, cands, free, score, best);
+            let job = &jobs[i];
+            let reference = job.runtime_by_gpu.iter().map(|(_, r)| *r).fold(f64::NEG_INFINITY, f64::max);
+            for (ci, c) in cands.iter().enumerate() {
+                for gi in c.fitting_groups(job) {
+                    if free[ci][gi] >= job.gpu_count as i64 {
+                        let u = job.gpu_count as f64 * reference / job.runtime_on(c.spec.gpus[gi].gpu_type).unwrap();
+                        free[ci][gi] -= job.gpu_count as i64;
+                        rec(i + 1, jobs, cands, free, score + 2.0 - 1.0 / u.sqrt(), best);
+                        free[ci][gi] += job.gpu_count as i64;
+                    }
+                }
+            }
+        }
+        let mut free: Vec<Vec<i64>> = candidates.iter().map(|c| c.free_gpus.iter().map(|f| *f as i64).collect()).collect();
+        let mut best = 0.0;
+        rec(0, jobs, candidates, &mut free, 0.0, &mut best);
+        best
+    }
+
+    #[test]
+    fn prefers_the_faster_gpu_type_when_it_can() {
+        let candidates = vec![status("slow", &[("L40", 1, 48.0)], None), status("fast", &[("A100", 1, 80.0)], None)];
+        let jobs = vec![job("j", 1, 0.0, &[("L40", 8.0), ("A100", 6.0)])];
+        assert_eq!(SiaPlacement::new().plan(&jobs, &candidates, 0.0), vec![a("j", "fast", 0)]);
+        // With the fast group full, it falls back to the slow one rather than waiting.
+        let full = vec![status("slow", &[("L40", 1, 48.0)], None), status("fast", &[("A100", 1, 80.0)], Some(vec![0]))];
+        assert_eq!(SiaPlacement::new().plan(&jobs, &full, 0.0), vec![a("j", "slow", 0)]);
+    }
+
+    #[test]
+    fn random_instances_are_valid_deterministic_and_optimal() {
+        use crate::util::Rng;
+        let mut rng = Rng::new(12345);
+        let mut mismatches = Vec::new();
+        for case in 0..400 {
+            let n_nodes = 1 + rng.below(3);
+            let candidates: Vec<Arc<Status>> = (0..n_nodes)
+                .map(|i| {
+                    let mut groups: Vec<(&str, u32, f64)> = Vec::new();
+                    if rng.below(3) != 0 {
+                        groups.push(("L40", 1 + rng.below(3) as u32, 48.0));
+                    }
+                    if groups.is_empty() || rng.below(2) == 0 {
+                        groups.push(("A100", 1 + rng.below(3) as u32, 80.0));
+                    }
+                    let free = groups.iter().map(|g| rng.below(g.1 as usize + 1) as u32).collect();
+                    status(&format!("n{i}"), &groups, Some(free))
+                })
+                .collect();
+            let n_jobs = 1 + rng.below(6);
+            let jobs: Vec<Arc<Job>> = (0..n_jobs)
+                .map(|i| {
+                    let l40 = rng.uniform(1.0, 20.0);
+                    let speed = rng.uniform(0.2, 1.0);
+                    let vram = if rng.below(3) == 0 { 60.0 } else { 20.0 };
+                    job(&format!("j{i}"), 1 + rng.below(2) as u32, vram, &[("L40", l40), ("A100", l40 * speed)])
+                })
+                .collect();
+            let plan = SiaPlacement::new().plan(&jobs, &candidates, 0.0);
+            assert_valid(&jobs, &candidates, &plan);
+            assert_eq!(plan, SiaPlacement::new().plan(&jobs, &candidates, 0.0), "nondeterministic");
+            let (got, best) = (objective(&jobs, &candidates, &plan), brute_force(&jobs, &candidates));
+            if got < best - 1e-6 {
+                mismatches.push((case, got, best));
+            }
+        }
+        assert!(mismatches.is_empty(), "Sia is suboptimal on {} instances: {:?}", mismatches.len(), mismatches);
+    }
 }
