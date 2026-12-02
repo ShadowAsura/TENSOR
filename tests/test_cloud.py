@@ -9,9 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from deploy.cloud import SshControl, main, nodes_to_run
-from deploy.demo import metrics_row
-from torchsched.types.models import Job
-from torchsched.workloads import Submission
+from deploy.demo import Submission, ToolError, find_tool, metrics_row, percentile
 
 HOSTS = {"w1": "ec2-user@10.0.0.1", "w2": "ec2-user@10.0.0.2", "coordinator": "ec2-user@10.0.0.9"}
 
@@ -108,12 +106,21 @@ def test_cli_needs_the_generated_ssh_map(tmp_path):
 # ==================================================
 
 
+def job(job_id, gpu_count):
+    return {
+        "job_id": job_id,
+        "gpu_count": gpu_count,
+        "min_vram_gb": 24,
+        "runtime_by_gpu": {"L40": 5.0},
+    }
+
+
 def ob(time, kind, node="w1", **metric):
     return {"time": time, "node_id": node, "type": kind, "metric": metric}
 
 
 def test_metrics_row_matches_the_simulator_definitions():
-    jobs = [Job("a", 2, 24, {"L40": 5.0}), Job("b", 1, 24, {"L40": 5.0})]
+    jobs = [job("a", 2), job("b", 1)]
     workload = [Submission(0.0, jobs[0]), Submission(1.0, jobs[1])]
     seen = [
         ob(10.0, "JobAccepted", job_id="a"),
@@ -139,13 +146,33 @@ def test_metrics_row_matches_the_simulator_definitions():
 
 
 def test_metrics_row_uses_the_run_that_completed_after_a_crash():
-    job = Job("a", 1, 24, {"L40": 5.0})
     seen = [
         ob(0.0, "JobAccepted", job_id="a"),
         ob(1.0, "JobStarted", node="w1", job_id="a", worker="w1", gpu_type="L40"),  # crashed
         ob(4.0, "JobStarted", node="w2", job_id="a", worker="w2", gpu_type="L40"),
         ob(9.0, "JobCompleted", node="w2", job_id="a", worker="w2"),
     ]
-    row = metrics_row([Submission(0.0, job)], seen, set(), sent=0, size=0, gpu_capacity=2)
+    row = metrics_row([Submission(0.0, job("a", 1))], seen, set(), sent=0, size=0, gpu_capacity=2)
     assert row["delay"] == pytest.approx(4.0)  # to the start that finished
     assert row["completion_time"] == pytest.approx(9.0)
+
+
+def test_percentile_interpolates_without_mutating():
+    values = [4.0, 1.0, 3.0, 2.0]
+    assert percentile(values, 0) == 1.0
+    assert percentile(values, 50) == pytest.approx(2.5)
+    assert percentile(values, 95) == pytest.approx(3.85)
+    assert percentile([7.0], 95) == 7.0
+    assert values == [4.0, 1.0, 3.0, 2.0]
+    with pytest.raises(ValueError):
+        percentile([], 50)
+
+
+def test_find_tool_prefers_the_env_dir_and_explains_a_missing_build(tmp_path, monkeypatch):
+    tool = tmp_path / "torch-tools"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("TORCH_BIN_DIR", str(tmp_path))
+    assert find_tool() == str(tool)
+    with pytest.raises(ToolError, match="cargo build --release --manifest-path torchsched/Cargo.toml"):
+        find_tool("torch-no-such-tool")

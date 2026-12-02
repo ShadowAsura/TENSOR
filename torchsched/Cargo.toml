@@ -16,6 +16,10 @@ name = "torch-node"
 path = "src/bin/node.rs"
 required-features = ["http"]
 
+[[bin]]
+name = "torch-tools"
+path = "src/bin/tools.rs"
+
 [[test]]
 name = "http_runtime"
 required-features = ["http"]

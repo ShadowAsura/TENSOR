@@ -4,7 +4,11 @@ Runs the same nodes as the Docker demo on EC2 VMs, to check that the
 simulated behavior carries over to a real network, real clocks and real
 failures. Terraform creates the VMs; `deploy/cloud.py` starts and stops the
 nodes over SSH, so one set of VMs runs every design; `deploy/demo.py` submits
-a seeded workload and writes metrics in the simulator's format.
+a seeded workload and writes metrics in the simulator's format. The
+demo needs `httpx` and the `torch-tools` binary of the Rust crate; build it
+once from the repository root with
+`cargo build --release --manifest-path torchsched/Cargo.toml`
+(or set `TORCH_BIN_DIR` to a directory that holds it).
 
 **Jobs are still simulated.** A node sleeps for a job's runtime instead of
 using a GPU, and the VMs are small CPU instances that declare GPUs in the
@@ -91,7 +95,7 @@ containers). Finish with `python -m deploy.cloud ... stop` and then
 
 ## Comparing with the simulator
 
-`--results` writes the metrics named as in `experiments/runner.py`:
+`--results` writes the metrics named like the rows `torch-sweep` writes:
 `delay`, `p95_delay`, `completion_time`, `p95_completion_time`, `makespan`,
 `throughput`, `utilization`, `rejected`, `retries`, `messages` and
 `traffic_bytes` (plus `lost`, the jobs a crashed node took with it). Run the
@@ -99,7 +103,7 @@ simulator with the same settings, using the measured round-trip time for
 `--latency`, for example:
 
 ```sh
-python -m experiments.sweep --out results/sim --designs gossip --placement backfill \
+torchsched/target/release/torch-sweep --out results/sim --designs gossip --placement backfill \
     --membership static --jobs 100 --arrival-rate 5 --latency 0.0002 \
     --l40-nodes 6 --a100-nodes 6 --forward-hold 0.1
 ```

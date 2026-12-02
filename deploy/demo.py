@@ -17,8 +17,8 @@ were not up yet) does not count. Job ids carry a per-run prefix, because
 schedulers remember finished jobs and would ignore reused ids, so the demo
 can run again on the same cluster. It exits nonzero if any check fails.
 
-`--scenario FILE` injects the faults a scenario file describes (see
-`torchsched.scenarios`; examples are in deploy/scenarios). Its times are
+`--scenario FILE` injects the faults a scenario file describes (the format
+is that of `torchsched/src/scenarios.rs`; examples are in deploy/scenarios). Its times are
 workload seconds, scaled by `--execution-scale` like arrivals, and random
 crashes are picked with `--seed`:
 
@@ -52,40 +52,204 @@ adds or removes.
 restarts become `docker kill` and `docker start` over SSH, and message
 losses and leaves work as before. Partitions and joins need Compose.
 
-`--results FILE` writes the run's metrics as JSON, named as in
-`experiments/runner.py`, so a cluster run lines up with a simulated one.
+`--results FILE` writes the run's metrics as JSON, named like the rows
+`torch-sweep` writes, so a cluster run lines up with a simulated one.
 Use `--execution-scale 1` for that: times are wall-clock seconds, so a
 scaled run is not comparable with the simulator.
 Jobs a crashed node's scheduler held (forwarded to it) are lost with it, as
 there is no retry policy yet; they are reported but not counted as
 failures. Failed sends are expected with crashes and partitions, as are
 dropped messages with losses; both are reported.
+
+The seeded workload, scenario parsing and validation, and random crashes
+come from `torch-tools`, a binary of the Rust crate, so the demo and the
+simulator share one implementation. Build it once from the repository root
+(or point TORCH_BIN_DIR at a directory holding it):
+
+    cargo build --release --manifest-path torchsched/Cargo.toml
+
+The demo needs only httpx and the standard library.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import subprocess
 import sys
 import threading
 import time
 from collections import Counter
-from dataclasses import replace
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import mean
 
 import httpx
 
-from experiments.runner import percentile
-from torchsched.clusters import with_membership
-from torchsched.codec import to_data
-from torchsched.scenarios import Partition, Scenario, loss_to_data, scenario_argument
-from torchsched.workloads import poisson_workload
-
 COUNTERS = ("messages_sent", "bytes_sent", "send_failures", "dropped")
 SEND_TIMEOUT = 5.0  # HttpRuntime's default request timeout
 LEAVE_GRACE = 2.0  # HttpRuntime's default leave grace
+
+
+BUILD_HINT = "cargo build --release --manifest-path torchsched/Cargo.toml"
+
+
+def percentile(values: Sequence[float], percent: float) -> float:
+    """
+    Linearly interpolated percentile, with no input mutation.
+    """
+    if not values:
+        raise ValueError("percentile needs at least one value")
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * percent / 100
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    fraction = position - lower
+    return ordered[lower] * (1 - fraction) + ordered[upper] * fraction
+
+
+class ToolError(Exception):
+    """
+    A `torch-tools` binary that is missing, or that rejected its input.
+    """
+
+
+def find_tool(name: str = "torch-tools") -> str:
+    """
+    The path of a binary of the Rust crate: in $TORCH_BIN_DIR, else in
+    torchsched/target/release/, else on the PATH.
+    """
+    candidates = []
+    if os.environ.get("TORCH_BIN_DIR"):
+        candidates.append(Path(os.environ["TORCH_BIN_DIR"]) / name)
+    candidates.append(Path(__file__).resolve().parent.parent / "torchsched/target/release" / name)
+    for path in candidates:
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    if found := shutil.which(name):
+        return found
+    raise ToolError(
+        f"cannot find the {name} binary (looked in "
+        f"{', '.join(str(c.parent) for c in candidates)} and on the PATH); "
+        f"build it with: {BUILD_HINT}"
+    )
+
+
+def run_tool(*args: str, stdin: str | None = None) -> dict:
+    """
+    Run `torch-tools` and return its JSON output. A failure raises ToolError
+    with the tool's own message.
+    """
+    done = subprocess.run(
+        [find_tool(), *args], input=stdin, capture_output=True, text=True, check=False
+    )
+    if done.returncode != 0:
+        message = done.stderr.strip().removeprefix("torch-tools: error: ").split("\n\n")[0]
+        raise ToolError(message or f"torch-tools exited with {done.returncode}")
+    return json.loads(done.stdout)
+
+
+@dataclass(frozen=True)
+class Submission:
+    """
+    One job of the workload: `job` is the `POST /jobs` body.
+    """
+
+    at: float
+    job: dict
+
+
+@dataclass(frozen=True)
+class Crash:
+    node: str
+    at: float
+    restart_at: float | None
+
+
+@dataclass(frozen=True)
+class Partition:
+    nodes: frozenset[str]
+    at: float
+    heal_at: float | None
+
+    def active(self, time: float) -> bool:
+        return self.at <= time and (self.heal_at is None or time < self.heal_at)
+
+
+@dataclass(frozen=True)
+class Join:
+    node: str
+    at: float
+    gpus: list[dict]
+
+
+@dataclass(frozen=True)
+class Leave:
+    node: str
+    at: float
+
+
+@dataclass
+class Scenario:
+    """
+    A resolved scenario, as `torch-tools scenario` prints it. `losses` are
+    the `PUT /faults` entries, in scenario seconds.
+    """
+
+    crashes: list[Crash] = field(default_factory=list)
+    partitions: list[Partition] = field(default_factory=list)
+    losses: list[dict] = field(default_factory=list)
+    joins: list[Join] = field(default_factory=list)
+    leaves: list[Leave] = field(default_factory=list)
+    crashed: frozenset[str] = frozenset()
+    partitioned: frozenset[str] = frozenset()
+    joined: frozenset[str] = frozenset()
+    nodes: frozenset[str] = frozenset()
+
+    @classmethod
+    def from_data(cls, data: dict) -> "Scenario":
+        return cls(
+            crashes=[Crash(**c) for c in data["crashes"]],
+            partitions=[
+                Partition(frozenset(p["nodes"]), p["at"], p["heal_at"]) for p in data["partitions"]
+            ],
+            losses=data["losses"],
+            joins=[Join(**j) for j in data["joins"]],
+            leaves=[Leave(**e) for e in data["leaves"]],
+            crashed=frozenset(data["crashed"]),
+            partitioned=frozenset(data["partitioned"]),
+            joined=frozenset(data["joined"]),
+            nodes=frozenset(data["nodes"]),
+        )
+
+
+def load_workload(seed: int, jobs: int, arrival_rate: float) -> list[Submission]:
+    data = run_tool(
+        "workload", "--seed", str(seed), "--jobs", str(jobs), "--arrival-rate", str(arrival_rate)
+    )
+    return [Submission(s["at"], s["job"]) for s in data["submissions"]]
+
+
+def resolve_scenario(path: str, seed: int, workers: list[str], horizon: float) -> Scenario:
+    """
+    Load and validate a scenario file; random crashes hit `workers`, within
+    the workload's `horizon` unless the scenario sets a window.
+    """
+    data = run_tool(
+        "scenario", path, "--seed", str(seed), "--nodes", ",".join(workers), "--horizon", str(horizon)
+    )
+    return Scenario.from_data(data)
+
+
+def with_membership(config: dict, kind: str) -> dict:
+    """
+    `config` with its design's membership set to `kind` (static, swim or
+    registry), by the Rust crate's own rule.
+    """
+    return run_tool("membership", kind, stdin=json.dumps(config))
 
 
 def new_client() -> httpx.Client:
@@ -342,7 +506,7 @@ class ScenarioRunner:
             return
         losses = []
         for loss in self.scenario.losses:
-            data = loss_to_data(loss)
+            data = dict(loss)
             data["start"] = self._wall_start + loss.start * self.scale
             if loss.end is not None:
                 data["end"] = self._wall_start + loss.end * self.scale
@@ -434,8 +598,8 @@ def check_scenario(
         entry = joiners.get(join.node)
         if entry is None:
             parser.error(f"{join.node} is not one of the config's joiners")
-        if [tuple(g.values()) for g in entry["gpus"]] != [
-            (g.gpu_type, g.count, g.vram_gb) for g in join.spec.gpus
+        if [(g["gpu_type"], g["count"], g["vram_gb"]) for g in entry["gpus"]] != [
+            (g["gpu_type"], g["count"], g["vram_gb"]) for g in join.gpus
         ]:
             parser.error(f"{join.node}'s GPUs differ between the scenario and the config")
     for partition in scenario.partitions:
@@ -460,7 +624,7 @@ def main() -> None:
     parser.add_argument("--arrival-rate", type=float, default=5.0, help="jobs per workload second")
     parser.add_argument("--execution-scale", type=float, default=0.1)
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for jobs")
-    parser.add_argument("--scenario", type=scenario_argument, help="scenario file of faults")
+    parser.add_argument("--scenario", help="scenario file of faults")
     parser.add_argument(
         "--compose", default="deploy/compose.yaml", help="Compose file of the cluster"
     )
@@ -480,7 +644,10 @@ def main() -> None:
     if not config.get("design"):
         parser.error("the config has no design; pass --design")
     if args.membership:
-        config = with_membership(config, args.membership)
+        try:
+            config = with_membership(config, args.membership)
+        except ToolError as error:
+            parser.error(str(error))
     dynamic = args.membership in ("swim", "registry")
     joiners = {entry["id"]: entry for entry in config.get("joiners", [])}
     workers = [worker["id"] for worker in config["workers"]]
@@ -493,19 +660,24 @@ def main() -> None:
     urls = {node_id: config["published"][node_id] for node_id in nodes}
 
     run = f"{int(time.time()) % 100_000:05d}"
-    workload = [
-        replace(s, job=replace(s.job, job_id=f"{run}-{s.job.job_id}"))
-        for s in poisson_workload(args.seed, args.jobs, args.arrival_rate)
-    ]
-    job_ids = {submission.job.job_id for submission in workload}
+    try:
+        workload = [
+            Submission(s.at, {**s.job, "job_id": f"{run}-{s.job['job_id']}"})
+            for s in load_workload(args.seed, args.jobs, args.arrival_rate)
+        ]
+    except ToolError as error:
+        parser.error(str(error))
+    job_ids = {submission.job["job_id"] for submission in workload}
 
     runner = None
     scenario = Scenario()
     if args.scenario is not None:
         # Random crashes hit workers only, as in the simulator experiments.
         try:
-            scenario = args.scenario.resolve(args.seed, workers, horizon=workload[-1].at)
-        except ValueError as error:
+            scenario = resolve_scenario(
+                args.scenario, args.seed, workers, workload[-1].at if workload else 0.0
+            )
+        except ToolError as error:
             parser.error(str(error))
         check_scenario(parser, scenario, nodes, joiners, dynamic)
         if args.backend == "ssh":
@@ -570,9 +742,9 @@ def main() -> None:
                 if delay > 0:
                     time.sleep(delay)
                 target = targets[index % len(targets)]
-                response = client.post(f"{urls[target]}/jobs", json=to_data(submission.job))
+                response = client.post(f"{urls[target]}/jobs", json=submission.job)
                 if response.status_code != 202:
-                    fail(f"submitting {submission.job.job_id} to {target}: {response.text}")
+                    fail(f"submitting {submission.job["job_id"]} to {target}: {response.text}")
             print(f"submitted {len(workload)} jobs (ids {run}-job-N) to {', '.join(targets)}")
 
             deadline = time.monotonic() + args.timeout
@@ -650,7 +822,7 @@ def metrics_row(
     **meta,
 ) -> dict:
     """
-    One run's metrics, named as in `experiments/runner.py`'s rows.
+    One run's metrics, named like the rows `torch-sweep` writes.
 
     Times come from the nodes' wall clocks, so keep them synchronized (NTP).
     Arrival is when the first node accepted the job. A job's run is its last
@@ -671,7 +843,7 @@ def metrics_row(
             and o["metric"]["worker"] == finish["metric"]["worker"]
         ):
             starts[o["metric"]["job_id"]] = o["time"]
-    gpus = {s.job.job_id: s.job.gpu_count for s in workload}
+    gpus = {s.job["job_id"]: s.job["gpu_count"] for s in workload}
     done = [j for j in finished if j in accepted and j in starts]
     delays = [starts[j] - accepted[j] for j in done]
     completions = [finished[j]["time"] - accepted[j] for j in done]
@@ -739,7 +911,7 @@ def report(
         f"{'run':>6s} {'fwd':>4s} {'runs':>5s}"
     )
     for submission in workload:
-        job_id = submission.job.job_id
+        job_id = submission.job["job_id"]
         short = job_id.removeprefix(f"{run}-")
         if job_id not in finishes:
             holder = runner.lost_with[job_id]
