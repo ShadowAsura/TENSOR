@@ -19,6 +19,7 @@ pub mod runner;
 pub mod scenarios;
 pub mod scheduler;
 pub mod sim;
+pub mod sweep_args;
 pub mod testkit;
 pub mod topology;
 pub mod types;

@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use torch::runner::*;
 use torch::scenarios::load_scenario;
+use torch::sweep_args::parse_sweep;
 
 const USAGE: &str = "usage: torch-sweep --out DIR [options]
   --designs D...        designs (default: centralized global-gossip gossip periodic sampling beehive;
@@ -33,28 +34,6 @@ fn parse<T: std::str::FromStr>(flag: &str, v: &str) -> T {
     v.parse().unwrap_or_else(|_| fail(format!("bad value {v:?} for {flag}")))
 }
 
-fn parse_sweep(text: &str) -> (String, Vec<f64>) {
-    let Some((name, raw)) = text.split_once('=') else { fail("sweeps use name=value,value") };
-    let Some(canonical) = sweep_parameter(&name.trim().to_lowercase()) else {
-        fail(format!("unknown sweep {name:?}"))
-    };
-    let values: Vec<f64> = raw.split(',').filter(|p| !p.is_empty()).map(|p| parse(name, p)).collect();
-    if values.is_empty() {
-        fail("a sweep needs at least one value");
-    }
-    if values.iter().any(|v| !v.is_finite()) {
-        fail("sweep values must be finite");
-    }
-    for (i, v) in values.iter().enumerate() {
-        if values[..i].contains(v) {
-            fail("sweep values must be unique");
-        }
-    }
-    if is_integer_parameter(canonical) && values.iter().any(|v| *v != v.trunc()) {
-        fail(format!("{name} values must be integers"));
-    }
-    (canonical.to_string(), values)
-}
 
 fn main() {
     let mut args = std::env::args().skip(1).peekable();
@@ -112,7 +91,7 @@ fn main() {
             "--service-status" => setup.service_status = parse(&flag, v),
             "--time-limit" => setup.time_limit = parse(&flag, v),
             "--sweep" => {
-                let (name, values) = parse_sweep(v);
+                let (name, values) = parse_sweep(v).unwrap_or_else(|e| fail(e));
                 if sweeps.iter().any(|(n, _)| *n == name) {
                     fail(format!("{name} was swept more than once"));
                 }
