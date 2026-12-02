@@ -135,7 +135,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--scale-load", action="store_true",
         help="when sweeping nodes, scale jobs and arrival rate with the cluster")
     add("--service-event", type=float,
-        help="seconds a node is busy handling any event (default: instantaneous)")
+        help="seconds a node is busy handling a message from another node or a "
+        "submitted job (default: instantaneous)")
     add("--service-status", type=float,
         help="extra seconds per status record an event carries or scans")
     add("--forward-hold", type=float,

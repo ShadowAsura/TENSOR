@@ -135,19 +135,22 @@ number that does not grow with `nodes`.
 
 By default a node handles an event instantly, so a centralized coordinator
 looks free at any scale. `--service-event` and `--service-status` give every
-node a single-server queue: handling an event takes `service-event` seconds
-plus `service-status` for each `Status` record it carries or scans (a
-pushed or reported status, or each candidate in a lookup reply). The
+node a single-server queue. A message from another node or a submitted job
+takes `service-event` seconds, and any event takes `service-status` for each
+`Status` record it carries or scans (a pushed or reported status, or each
+candidate in a lookup reply). A node's timers and messages to itself stay in
+process, as in the HTTP runtime, so they cost nothing beyond their records,
+but they still wait in the queue. The
 coordinator therefore pays for every update it ingests and for scanning
 every worker when it plans, while a node with a small neighborhood pays for
 its neighbors only. Messages a node sends leave when its work finishes.
 
 The report adds the busiest node's load: the share of the run it spent
 handling events (`mean_max_node_busy`). A value near 100% means a
-bottleneck. With 100 microseconds per event and 5 microseconds per status
-and constant load per node, the coordinator's load was 5% at 96 nodes, 17%
-at 384 and 62% at 1,536, while every distributed design's busiest node stayed
-under 1%.
+bottleneck. With 100 microseconds per request and 5 microseconds per status
+and constant load per node (`--forward-hold 0.1`, 5 seeds), the coordinator's
+load was 3% at 96 nodes, 10% at 384 and 38% at 1,536, while every distributed
+design's busiest node stayed under 1.5%.
 
 These costs are assumptions, not measurements. The simulator's own handlers
 take about 2 microseconds per event and 1 to 4 per status, because it does

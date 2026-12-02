@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use torch::clusters::{centralized, CentralizedOptions, PlacementKind};
-use torch::types::events::Event;
+use torch::types::events::{Event, TimerKey};
 use torch::types::ids::{JobId, NodeId};
 use torch::types::messages::{LookupReply, Message, MsgKind, StatusChanged, StatusPush};
 use torch::types::metrics::Metric;
@@ -130,15 +130,20 @@ fn status(name: &str) -> std::sync::Arc<Status> {
 }
 
 #[test]
-fn service_cost_is_per_event_plus_per_status_carried() {
+fn service_cost_is_per_network_request_plus_per_status_carried() {
     let model = ServiceModel { per_event: 0.001, per_status: 0.0001 };
     let (one, two) = (status("a"), status("b"));
-    let recv = |msg: Message| Event::Received { sender: id("x"), msg };
-    assert_eq!(model.cost(&Event::JobSubmitted(a100_job("j", 1.0))), 0.001);
-    assert!((model.cost(&recv(StatusChanged { status: one.clone() }.into())) - 0.0011).abs() < 1e-12);
-    assert!((model.cost(&recv(StatusPush { statuses: vec![one.clone(), two] }.into())) - 0.0012).abs() < 1e-12);
-    let lookup = recv(LookupReply { lookup_id: torch::types::ids::Tag::new(id("x"), 1), candidates: vec![one; 10] }.into());
-    assert!((model.cost(&lookup) - 0.002).abs() < 1e-12);
+    let cost = |event: &Event| model.cost(id("me"), event);
+    let recv = |from: &str, msg: Message| Event::Received { sender: id(from), msg };
+    assert_eq!(cost(&Event::JobSubmitted(a100_job("j", 1.0))), 0.001);
+    assert!((cost(&recv("x", StatusChanged { status: one.clone() }.into())) - 0.0011).abs() < 1e-12);
+    assert!((cost(&recv("x", StatusPush { statuses: vec![one.clone(), two] }.into())) - 0.0012).abs() < 1e-12);
+    let lookup = || LookupReply { lookup_id: torch::types::ids::Tag::new(id("me"), 1), candidates: vec![one.clone(); 10] };
+    assert!((cost(&recv("x", lookup().into())) - 0.002).abs() < 1e-12);
+    // In process: only the records are paid for.
+    assert!((cost(&recv("me", lookup().into())) - 0.001).abs() < 1e-12);
+    assert_eq!(cost(&Event::TimerFired(TimerKey::local(1))), 0.0);
+    assert_eq!(cost(&Event::Boot), 0.0);
 }
 
 fn run_service(workers: usize, jobs: usize, service: Option<ServiceModel>) -> SimResult {

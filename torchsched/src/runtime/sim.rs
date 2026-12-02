@@ -85,8 +85,12 @@ pub struct SimResult {
     pub lost_jobs: OrdSet<JobId>,
 }
 
-/// How long a node is busy handling one event, in seconds: `per_event`
-/// plus `per_status` for every `Status` record the event carries or scans.
+/// How long a node is busy handling one event, in seconds: `per_event` for a
+/// request that arrives over the network (a message from another node, or a
+/// submitted job), plus `per_status` for every `Status` record the event
+/// carries or scans. A node's timers and messages to itself stay in process
+/// (as in the HTTP runtime), so they pay for their records only, though they
+/// still wait their turn on a busy node.
 #[derive(Clone, Copy, Debug)]
 pub struct ServiceModel {
     pub per_event: f64,
@@ -102,8 +106,14 @@ impl ServiceModel {
         Ok(ServiceModel { per_event, per_status })
     }
 
-    pub fn cost(&self, event: &Event) -> f64 {
-        self.per_event + self.per_status * status_count(event) as f64
+    pub fn cost(&self, node: NodeId, event: &Event) -> f64 {
+        let remote = match event {
+            Event::Received { sender, .. } => *sender != node,
+            Event::JobSubmitted(_) => true,
+            _ => false,
+        };
+        let request = if remote { self.per_event } else { 0.0 };
+        request + self.per_status * status_count(event) as f64
     }
 }
 
@@ -295,7 +305,7 @@ impl Simulator {
             buf.clear();
             self.nodes.get_mut(&node).expect("node exists").handle(&event, time, &mut buf);
             if serviced {
-                let cost = self.service.unwrap().cost(&event);
+                let cost = self.service.unwrap().cost(node, &event);
                 if cost > 0.0 {
                     // The node's output leaves when the work is done.
                     self.now = time + cost;
