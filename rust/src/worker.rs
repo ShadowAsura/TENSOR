@@ -660,4 +660,109 @@ mod tests {
         let reply = one(replies(&h.reserve(2, j2(), None, "sched", 2.0)));
         assert!(!reply.granted && reply.reason == Some("node is leaving"));
     }
+
+    // ---- error paths beyond the Python suite ----------------------------
+
+    #[test]
+    fn release_of_a_running_or_unknown_reservation_is_acknowledged_but_changes_nothing() {
+        let mut h = H::new(10.0);
+        let rid = granted(&mut h, 1, None);
+        h.recv("sched", StartRequest { reservation_id: rid }, 1.0);
+        let free = h.w.status(1.0).free_gpus.clone();
+        let version = h.w.version();
+        let a = h.recv("sched", ReleaseRequest { reservation_id: rid }, 2.0);
+        assert!(matches!(&a[..], [Action::Send { msg: Message::ReleaseReply(_), .. }]));
+        let unknown = Tag::new(NodeId::new("w1"), 999);
+        let a = h.recv("sched", ReleaseRequest { reservation_id: unknown }, 2.0);
+        assert!(matches!(&a[..], [Action::Send { msg: Message::ReleaseReply(_), .. }]));
+        assert_eq!((h.w.status(2.0).free_gpus.clone(), h.w.version()), (free, version));
+        // Releasing twice after a real release is harmless as well.
+        let rid2 = granted(&mut h, 2, None);
+        assert_eq!(h.recv("sched", ReleaseRequest { reservation_id: rid2 }, 3.0).len(), 3);
+        assert_eq!(h.recv("sched", ReleaseRequest { reservation_id: rid2 }, 3.0).len(), 1);
+    }
+
+    #[test]
+    fn same_request_id_from_different_schedulers_is_not_a_duplicate() {
+        let mut h = H::new(10.0);
+        let a = one(replies(&h.reserve(1, j1(), None, "s1", 0.0)));
+        let b = one(replies(&h.reserve(1, j2(), None, "s2", 0.0)));
+        assert!(a.granted && b.granted && a.reservation_id != b.reservation_id);
+        // Only the holder can start its own reservation.
+        let wrong = h.recv("s2", StartRequest { reservation_id: a.reservation_id.unwrap() }, 1.0);
+        assert!(!one(start_replies(&wrong)).started);
+    }
+
+    #[test]
+    fn a_retried_request_is_still_answered_while_leaving_but_new_ones_are_not() {
+        let mut h = H::new(10.0);
+        let rid = granted(&mut h, 1, None);
+        h.handle(Event::Leave, 1.0);
+        let again = one(replies(&h.reserve(1, j1(), None, "sched", 2.0)));
+        assert!(again.granted && again.reservation_id == Some(rid));
+        let fresh = one(replies(&h.reserve(2, j2(), None, "sched", 2.0)));
+        assert!(!fresh.granted);
+        // The granted work can still start and run.
+        let s = h.recv("sched", StartRequest { reservation_id: rid }, 3.0);
+        assert!(one(start_replies(&s)).started);
+    }
+
+    #[test]
+    fn a_rejected_request_is_not_remembered_so_a_retry_can_succeed_later() {
+        let mut h = H::new(10.0);
+        let held = granted(&mut h, 1, Some(0));
+        let big = job("j3", 2, 40.0, &[("L40", 1.0)]);
+        let no = one(replies(&h.reserve(7, big.clone(), Some(0), "sched", 1.0)));
+        assert!(!no.granted);
+        h.recv("sched", ReleaseRequest { reservation_id: held }, 2.0);
+        let yes = one(replies(&h.reserve(7, big, Some(0), "sched", 3.0)));
+        assert!(yes.granted);
+    }
+
+    #[test]
+    fn finished_notice_is_sent_at_most_max_sends_times() {
+        let i = info(spec());
+        let w = Worker::new(&i, WorkerConfig { max_sends: 3, ..Default::default() }).unwrap();
+        let mut h = H { info: i, stub: StubMembership::new(&[], &[]), w };
+        let rid = granted(&mut h, 1, None);
+        h.recv("sched", StartRequest { reservation_id: rid }, 1.0);
+        let first = h.handle(Event::ExecutionFinished { reservation_id: rid, succeeded: true, reason: None }, 2.0);
+        let mut sent = first.iter().filter(|a| matches!(a, Action::Send { msg: Message::JobFinished(_), .. })).count();
+        let rt = TimerKey::with2(RESEND_KIND_BASE + RT_FINISHED, rid.node.0 as u64, rid.n);
+        for step in 0..6 {
+            let a = h.handle(Event::TimerFired(rt), 3.0 + step as f64);
+            sent += a.iter().filter(|a| matches!(a, Action::Send { msg: Message::JobFinished(_), .. })).count();
+        }
+        assert_eq!(sent, 3);
+    }
+
+    #[test]
+    fn heartbeats_rearm_after_the_worker_goes_idle() {
+        let mut h = H::new(10.0);
+        let r1 = granted(&mut h, 1, None);
+        h.recv("sched", StartRequest { reservation_id: r1 }, 1.0);
+        h.handle(Event::ExecutionFinished { reservation_id: r1, succeeded: true, reason: None }, 2.0);
+        assert!(h.handle(Event::TimerFired(TimerKey::local(KIND_HEARTBEAT)), 2.5).is_empty());
+        let r2 = granted(&mut h, 2, None);
+        let a = h.recv("sched", StartRequest { reservation_id: r2 }, 3.0);
+        assert!(has_timer(&a, TimerKey::local(KIND_HEARTBEAT), 1.0));
+    }
+
+    #[test]
+    fn heartbeats_list_each_holders_reservations_separately() {
+        let mut h = H::new(10.0);
+        let a = one(replies(&h.reserve(1, job("x", 1, 40.0, &[("A100", 1.0)]), None, "s1", 0.0))).reservation_id.unwrap();
+        let b = one(replies(&h.reserve(2, job("y", 1, 40.0, &[("A100", 1.0)]), None, "s2", 0.0))).reservation_id.unwrap();
+        h.recv("s1", StartRequest { reservation_id: a }, 1.0);
+        h.recv("s2", StartRequest { reservation_id: b }, 1.0);
+        let hb = h.handle(Event::TimerFired(TimerKey::local(KIND_HEARTBEAT)), 2.0);
+        let beats: Vec<_> = hb
+            .iter()
+            .filter_map(|x| match x {
+                Action::Send { to, msg: Message::Heartbeat(m) } => Some((to.name(), m.reservation_ids.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(beats, vec![("s1", vec![a]), ("s2", vec![b])]);
+    }
 }
