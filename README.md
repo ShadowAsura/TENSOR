@@ -204,6 +204,7 @@ mean scheduling delay by 4% to 9%. See
 | `torchsched/clusters.py` | Builds every node of a design, in code or from a JSON config |
 | `torchsched/runtime/` | `sim.py` (deterministic simulator) and `http.py` (FastAPI + httpx) |
 | `experiments/` | Paired comparisons with recorded legacy results, and performance history |
+| `rust/` | A Rust port of everything above: simulator, `torch-sweep`, and `torch-node`, the HTTP node the Docker image runs (see [rust/README.md](rust/README.md)) |
 | `deploy/` | Docker image, one cluster config and Compose file for every design, and an end-to-end demo |
 
 The core has no I/O. A node takes one event at a time (`Node.handle(event,
@@ -387,6 +388,10 @@ Docker:
 ```sh
 python -m torchsched.runtime.http --cluster deploy/cluster.json --design gossip --node l40-1 --port 8000
 ```
+
+The Docker image runs the Rust implementation instead: `torch-node` takes the
+same flags and serves the same API (build and run it as described in
+[rust/README.md](rust/README.md)).
 
 To run the peer-to-peer designs in [cells](#cells), point `TORCH_CLUSTER` at
 [deploy/cluster-cells.json](deploy/cluster-cells.json) (and pass the same
