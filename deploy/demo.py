@@ -416,7 +416,8 @@ class ScenarioRunner:
         nodes stay down.
         """
         self._stop.set()
-        self._thread.join(timeout=30)
+        if self._thread.ident is not None:  # start() may have failed before it
+            self._thread.join(timeout=30)
         for index in list(self._active):
             try:
                 self._heal(index)
@@ -507,9 +508,9 @@ class ScenarioRunner:
         losses = []
         for loss in self.scenario.losses:
             data = dict(loss)
-            data["start"] = self._wall_start + loss.start * self.scale
-            if loss.end is not None:
-                data["end"] = self._wall_start + loss.end * self.scale
+            data["start"] = self._wall_start + loss["start"] * self.scale
+            if loss.get("end") is not None:
+                data["end"] = self._wall_start + loss["end"] * self.scale
             losses.append(data)
         seed = self.seed * 1000 + sorted(self.urls).index(node_id)
         response = client.put(f"{self.urls[node_id]}/faults", json={"losses": losses, "seed": seed})

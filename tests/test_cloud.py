@@ -9,7 +9,15 @@ from types import SimpleNamespace
 import pytest
 
 from deploy.cloud import SshControl, main, nodes_to_run
-from deploy.demo import Submission, ToolError, find_tool, metrics_row, percentile
+from deploy.demo import (
+    Scenario,
+    ScenarioRunner,
+    Submission,
+    ToolError,
+    find_tool,
+    metrics_row,
+    percentile,
+)
 
 HOSTS = {"w1": "ec2-user@10.0.0.1", "w2": "ec2-user@10.0.0.2", "coordinator": "ec2-user@10.0.0.9"}
 
@@ -176,3 +184,34 @@ def test_find_tool_prefers_the_env_dir_and_explains_a_missing_build(tmp_path, mo
     assert find_tool() == str(tool)
     with pytest.raises(ToolError, match="cargo build --release --manifest-path torchsched/Cargo.toml"):
         find_tool("torch-no-such-tool")
+
+
+def test_injected_losses_move_scenario_times_to_the_wall_clock():
+    sent = {}
+
+    def put(url, json):
+        sent[url] = json
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
+
+    # the shape `torch-tools scenario` prints: `end` only when the loss ends
+    scenario = Scenario(
+        losses=[
+            {"probability": 0.05, "start": 0.0},
+            {"probability": 1.0, "start": 1.0, "end": 3.0, "kinds": ["StatusPush"]},
+        ]
+    )
+    runner = ScenarioRunner(scenario, {"w1": "http://w1"}, "compose.yaml", scale=0.5, seed=2)
+    runner._wall_start = 100.0
+    runner._install_losses(SimpleNamespace(put=put), "w1")
+    assert sent["http://w1/faults"] == {
+        "losses": [
+            {"probability": 0.05, "start": 100.0},
+            {"probability": 1.0, "start": 100.5, "end": 101.5, "kinds": ["StatusPush"]},
+        ],
+        "seed": 2000,
+    }
+    assert scenario.losses[1]["start"] == 1.0  # the scenario is not modified
+
+
+def test_cleanup_of_a_runner_that_never_started_does_not_raise():
+    ScenarioRunner(Scenario(), {}, "compose.yaml", scale=1.0, seed=0).cleanup()
