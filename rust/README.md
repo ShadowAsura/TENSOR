@@ -4,6 +4,25 @@ A Rust port of the `torchsched` package: the same message-driven nodes, a
 deterministic simulator, a sweep tool, and an HTTP runtime that runs one node
 per process.
 
+## Layout
+
+`src/` mirrors the Python package:
+
+| Module | Contents |
+| --- | --- |
+| `types/` | ids, models, messages, events and actions, metrics |
+| `interfaces/` | the component roles, and the placement/forwarding/topology policy traits |
+| `worker`, `scheduler`, `beehive`, `retransmit`, `node` | the node and its components |
+| `membership/`, `dissemination/`, `placement/`, `forwarding/`, `topology` | the pluggable protocols and policies |
+| `scenarios`, `workloads` | faults and seeded job streams |
+| `clusters/` | builders that assemble nodes into a design, and cluster-file loading (`config`) |
+| `runtime/` | `sim` (deterministic simulator) and `http` (one node as a service) |
+| `experiments/` | the seeded runner and sweep argument parsing |
+| `codec` | the wire format |
+| `util`, `testkit` | deterministic hashing/RNG/collections, and test helpers |
+
+`src/bin/` holds `torch-sweep` and `torch-node`; `tests/` holds the integration tests.
+
 ## Build
 
 ```sh
@@ -38,7 +57,7 @@ code 0 or 1; used by the Compose health check). SIGTERM leaves gracefully
 and then exits.
 
 The cluster file is the one the Python runtime reads
-(`deploy/cluster.json`, `deploy/cluster-cells.json`); see `src/config.rs` for
+(`deploy/cluster.json`, `deploy/cluster-cells.json`); see `src/clusters/config.rs` for
 the keys and `needed_addresses` for which addresses a node must be given. The
 HTTP API is the Python one: `GET /health`, `POST /messages` (sender in
 `X-Torch-Sender`, its address in `X-Torch-Sender-Address`), `POST /jobs`
