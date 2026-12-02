@@ -22,35 +22,77 @@ struct Interner {
 
 static INTERNER: RwLock<Option<Interner>> = RwLock::new(None);
 
-fn intern(s: &str) -> u32 {
-    if let Some(i) = INTERNER.read().unwrap().as_ref() {
-        if let Some(&id) = i.index.get(s) {
-            return id;
+thread_local! {
+    /// A per-thread copy of the interner's entries, so lookups by id (hot)
+    /// and repeat interning take no shared lock: with many simulation
+    /// threads, a shared `RwLock` read is a cache-line ping-pong.
+    static LOCAL: std::cell::RefCell<Local> = std::cell::RefCell::new(Local::default());
+}
+
+#[derive(Default)]
+struct Local {
+    names: Vec<&'static str>,
+    hashes: Vec<u64>,
+    index: FxMap<&'static str, u32>,
+}
+
+impl Local {
+    fn sync(&mut self) {
+        let guard = INTERNER.read().unwrap();
+        let shared = guard.as_ref().unwrap();
+        for id in self.names.len()..shared.names.len() {
+            self.names.push(shared.names[id]);
+            self.hashes.push(shared.hashes[id]);
+            self.index.insert(shared.names[id], id as u32);
         }
     }
-    let mut guard = INTERNER.write().unwrap();
-    let i = guard.get_or_insert_with(|| Interner {
-        names: Vec::new(),
-        hashes: Vec::new(),
-        index: FxMap::default(),
-    });
-    if let Some(&id) = i.index.get(s) {
+}
+
+fn intern(s: &str) -> u32 {
+    if let Some(id) = LOCAL.with(|l| l.borrow().index.get(s).copied()) {
         return id;
     }
-    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
-    let id = i.names.len() as u32;
-    i.names.push(leaked);
-    i.hashes.push(hash_str(leaked));
-    i.index.insert(leaked, id);
+    let id = {
+        let mut guard = INTERNER.write().unwrap();
+        let shared = guard.get_or_insert_with(|| Interner {
+            names: Vec::new(),
+            hashes: Vec::new(),
+            index: FxMap::default(),
+        });
+        match shared.index.get(s) {
+            Some(&id) => id,
+            None => {
+                let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
+                let id = shared.names.len() as u32;
+                shared.names.push(leaked);
+                shared.hashes.push(hash_str(leaked));
+                shared.index.insert(leaked, id);
+                id
+            }
+        }
+    };
+    LOCAL.with(|l| l.borrow_mut().sync());
     id
 }
 
 fn name_of(id: u32) -> &'static str {
-    INTERNER.read().unwrap().as_ref().unwrap().names[id as usize]
+    LOCAL.with(|l| {
+        if let Some(n) = l.borrow().names.get(id as usize) {
+            return *n;
+        }
+        l.borrow_mut().sync();
+        l.borrow().names[id as usize]
+    })
 }
 
 fn hash_of(id: u32) -> u64 {
-    INTERNER.read().unwrap().as_ref().unwrap().hashes[id as usize]
+    LOCAL.with(|l| {
+        if let Some(h) = l.borrow().hashes.get(id as usize) {
+            return *h;
+        }
+        l.borrow_mut().sync();
+        l.borrow().hashes[id as usize]
+    })
 }
 
 macro_rules! sym {
