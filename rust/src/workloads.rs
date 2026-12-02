@@ -58,3 +58,7 @@ pub fn heterogeneous_workload(seed: u64, count: usize, arrival_rate: f64) -> Vec
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "workloads_tests.rs"]
+mod tests;
