@@ -361,3 +361,17 @@ fn a_leaving_scheduler_hands_off_its_queue() {
         .iter()
         .all(|o| !(matches!(o.metric, Metric::JobCompleted { .. }) && o.node_id == id("n5"))));
 }
+
+#[test]
+#[should_panic(expected = "unknown node")]
+fn crashing_an_unknown_node_is_rejected() {
+    let mut sim = crash_cluster(&["a", "b", "c"], true);
+    sim.crash(id("zz"), 1.0, None);
+}
+
+#[test]
+#[should_panic(expected = "restart_at must be after")]
+fn restart_must_follow_the_crash() {
+    let mut sim = crash_cluster(&["a", "b", "c"], true);
+    sim.crash(id("a"), 2.0, Some(1.0));
+}

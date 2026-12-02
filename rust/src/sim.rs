@@ -95,6 +95,14 @@ pub struct ServiceModel {
 }
 
 impl ServiceModel {
+    /// Validated constructor (Python raises ValueError on negative times).
+    pub fn new(per_event: f64, per_status: f64) -> Result<ServiceModel, String> {
+        if !(per_event >= 0.0) || !(per_status >= 0.0) {
+            return Err("service times must be non-negative".into());
+        }
+        Ok(ServiceModel { per_event, per_status })
+    }
+
     pub fn cost(&self, event: &Event) -> f64 {
         self.per_event + self.per_status * status_count(event) as f64
     }

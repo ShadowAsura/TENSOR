@@ -262,3 +262,60 @@ fn centralized_rejects_a_worker_named_like_the_coordinator() {
     let clash = spec("coordinator", vec![gpu("A100", 1, 80.0)]);
     assert!(centralized(&[clash], PlacementKind::Strict, &CentralizedOptions::default()).is_err());
 }
+
+// ---- legacy baseline (invariants only) ---------------------------------------
+//
+// The Python test compares against recorded timelines drawn from Python's
+// `random` stream; Rust has its own stream, so we run the same cases (seed,
+// job count, rate, cluster) from the recorded file and assert the invariants
+// any strict-FIFO run must satisfy.
+
+#[test]
+fn strict_fifo_keeps_the_legacy_baseline_invariants() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/legacy_centralized_timelines.json");
+    let data: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases = data["data"].as_array().unwrap();
+    assert_eq!(cases.len(), 4);
+    for case in cases {
+        let n = |k: &str| case[k].as_u64().unwrap();
+        let (seed, count) = (n("seed"), n("jobs") as usize);
+        let rate = case["arrival_rate"].as_f64().unwrap();
+        let specs = mixed(n("l40_nodes") as usize, n("a100_nodes") as usize);
+        let jobs = workload(seed, count, rate);
+        let sim = run_centralized(&specs, &jobs, PlacementKind::Strict, 0.0);
+        let result = &sim.result;
+        let label = format!("seed{seed}-{count}jobs");
+
+        assert_eq!(completed(result).len(), count, "{label}");
+        assert_eq!(completion_counts(result).values().filter(|c| **c != 1).count(), 0, "{label}");
+        assert_never_overbooked(result, 2);
+
+        let tl = timeline(result);
+        let arrival: FxMap<JobId, f64> = jobs.iter().map(|(j, at)| (j.job_id, *at)).collect();
+        let by_job: FxMap<JobId, _> = jobs.iter().map(|(j, _)| (j.job_id, j.clone())).collect();
+        let mut types = FxMap::default();
+        for o in &result.observations {
+            if let Metric::JobStarted { job_id, gpu_type, .. } = &o.metric {
+                types.insert(*job_id, *gpu_type);
+            }
+        }
+        for (job_id, (start, finish, worker)) in &tl {
+            assert!(*start >= arrival[job_id] - 1e-9, "{label}: {job_id} started before arriving");
+            let runtime = by_job[job_id].runtime_by_gpu.iter().find(|(t, _)| *t == types[job_id]).unwrap().1;
+            assert!((finish - start - runtime).abs() < 1e-9, "{label}: {job_id} ran {} not {runtime}", finish - start);
+            assert!(worker.name().starts_with(&types[job_id].name().to_lowercase()), "{label}");
+        }
+        // Strict FIFO: jobs start in arrival order.
+        let mut order: Vec<_> = tl.iter().map(|(j, (s, _, _))| (arrival[j], *s)).collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(order.windows(2).all(|w| w[0].1 <= w[1].1 + 1e-9), "{label}: FIFO order violated");
+    }
+}
+
+#[test]
+fn negative_service_times_are_rejected() {
+    assert!(ServiceModel::new(-1.0, 0.0).is_err());
+    assert!(ServiceModel::new(0.0, -1.0).is_err());
+    assert!(ServiceModel::new(f64::NAN, 0.0).is_err());
+    assert!(ServiceModel::new(0.0, 0.0).is_ok());
+}
