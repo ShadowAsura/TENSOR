@@ -245,6 +245,7 @@ fn swim_spec() -> clusters::PeerSpec {
         retry_interval: 0.25,
         seed: SEED,
         lease_seconds: 30.0,
+        addresses: Default::default(),
         heartbeats: false,
         beehive: None,
     }
@@ -258,6 +259,7 @@ fn swim_sim() -> Simulator {
         retry_interval: 0.25,
         seed: SEED,
         lease_seconds: 30.0,
+        addresses: Default::default(),
     };
     let nodes = clusters::gossip(&specs, Layout::Dynamic(swim_membership()), &opts, 0.5, 3.0).unwrap();
     Simulator::new(nodes, 0.02, 0, None)

@@ -4,10 +4,14 @@
 
 pub mod beehive;
 pub mod clusters;
+pub mod codec;
 pub mod component;
+pub mod config;
 pub mod dissemination;
 pub mod events;
 pub mod forwarding;
+#[cfg(feature = "http")]
+pub mod http;
 pub mod ids;
 pub mod membership;
 pub mod messages;

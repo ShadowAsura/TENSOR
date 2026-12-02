@@ -297,7 +297,7 @@ fn state_size_counts_the_join_directory() {
 }
 
 /// Core rule: no I/O, real clocks, threads, or global randomness in the
-/// sans-I/O core (everything in `src/` except `src/bin` and the file loader).
+/// sans-I/O core (everything in `src/` except `src/bin`, `http.rs` and `config.rs`).
 #[test]
 fn core_does_not_use_io_clocks_or_global_randomness() {
     const FORBIDDEN: [&str; 12] = [
@@ -306,6 +306,9 @@ fn core_does_not_use_io_clocks_or_global_randomness() {
     ];
     // Files allowed to touch the filesystem or threads (runtime-ish drivers).
     const ALLOWED_THREADS: [&str; 1] = ["runner.rs"];
+    // Runtime layers around the core: the HTTP node runtime and the cluster
+    // config loader (which stamps a boot time as the node's incarnation).
+    const RUNTIME_LAYERS: [&str; 2] = ["http.rs", "config.rs"];
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();
@@ -323,6 +326,9 @@ fn core_does_not_use_io_clocks_or_global_randomness() {
     let mut violations = Vec::new();
     for f in files {
         let name = f.file_name().unwrap().to_str().unwrap().to_string();
+        if RUNTIME_LAYERS.contains(&name.as_str()) {
+            continue;
+        }
         let text = std::fs::read_to_string(&f).unwrap();
         for (i, line) in text.lines().enumerate() {
             let t = line.trim_start();

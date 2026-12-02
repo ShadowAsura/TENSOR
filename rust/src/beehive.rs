@@ -389,7 +389,9 @@ impl BeehiveScheduler {
     fn bee_reply(&mut self, sender: NodeId, reply: &ReserveReply, ctx: &Ctx<'_>, out: &mut Vec<Action>) {
         let (me, inc) = (self.inner.st.me, self.inner.st.incarnation);
         // Only answers to our own Beehive requests (see `State::new_id`).
-        if reply.request_id.node != me || (reply.request_id.n >> 40) != inc {
+        // The incarnation fills the high 24 bits of the counter; a runtime that
+        // uses boot milliseconds as the incarnation keeps only its low 24 bits.
+        if reply.request_id.node != me || (reply.request_id.n >> 40) != (inc & 0xFF_FFFF) {
             return;
         }
         let rid = reply.request_id;

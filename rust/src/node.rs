@@ -119,6 +119,15 @@ impl Node {
         self.info.spec.node_id
     }
 
+    /// The address membership has learned for `node_id`, if any (a contact
+    /// in another cell is not a member, but may have advertised one).
+    pub fn address_of(&self, node_id: NodeId) -> Option<&str> {
+        match self.membership.member(node_id) {
+            Some(member) => member.address.as_deref(),
+            None => self.membership.link_address(node_id),
+        }
+    }
+
     pub fn state_size(&self) -> StateSize {
         StateSize {
             members: self.membership.view_len(),

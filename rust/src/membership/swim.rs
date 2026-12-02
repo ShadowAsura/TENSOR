@@ -1026,6 +1026,15 @@ impl MembershipRole for SwimMembership {
             None => &self.fixed_links,
         }
     }
+    fn members(&self) -> Vec<&Member> {
+        self.members.values().collect()
+    }
+    fn link_address(&self, id: NodeId) -> Option<&str> {
+        SwimMembership::link_address(self, id)
+    }
+    fn address_hints(&self) -> Vec<NodeId> {
+        self.introducers.iter().chain(self.entry_points.iter()).copied().collect()
+    }
 }
 
 #[cfg(test)]

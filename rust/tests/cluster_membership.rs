@@ -320,6 +320,7 @@ fn joining(initial: &[NodeId], contacts: usize) -> (Simulator, clusters::NodeBui
         lease_seconds: 30.0,
         heartbeats: false,
         beehive: None,
+        addresses: Default::default(),
     });
     (Simulator::new(nodes, 0.02, 0, None), build)
 }

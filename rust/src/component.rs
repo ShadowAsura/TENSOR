@@ -47,6 +47,20 @@ pub trait MembershipRole: Component {
     fn directory_len(&self) -> usize {
         0
     }
+    /// Every record held, in insertion order (including dead and departed nodes).
+    fn members(&self) -> Vec<&Member> {
+        Vec::new()
+    }
+    /// The address a contact outside the view advertised, if any.
+    fn link_address(&self, _id: NodeId) -> Option<&str> {
+        None
+    }
+    /// Nodes besides the links whose addresses this node needs to be given
+    /// up front (a runtime's `needed_addresses`): static members,
+    /// introducers and entry points, or the coordinator.
+    fn address_hints(&self) -> Vec<NodeId> {
+        Vec::new()
+    }
 }
 
 /// Keeps a view of peers' state and answers `LookupRequest`.
