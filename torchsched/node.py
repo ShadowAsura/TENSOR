@@ -5,6 +5,7 @@ Combine components into one node that a runtime drives.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from random import Random
 
 from torchsched.interfaces.component import (
@@ -41,6 +42,7 @@ class NodeContext:
         self._rngs: dict[str, Random] = {}
         self._neighbors: Callable[[], frozenset[NodeId]] | None = None
         self._live: Callable[[], frozenset[NodeId]] | None = None
+        self._links: Callable[[], frozenset[NodeId]] | None = None
         self._local_status: Callable[[float], Status | None] | None = None
 
     @property
@@ -65,6 +67,12 @@ class NodeContext:
     def neighbors(self) -> frozenset[NodeId]:
         return _bound(self._neighbors, "neighbors")()
 
+    def links(self) -> frozenset[NodeId]:
+        """
+        Contacts in other neighborhoods, usable only for forwarding jobs.
+        """
+        return _bound(self._links, "links")()
+
     def live(self) -> frozenset[NodeId]:
         """
         Every node membership currently counts as a member, this one included.
@@ -82,6 +90,26 @@ def _bound(fn, name: str):
     if fn is None:
         raise RuntimeError(f"NodeContext.{name} used before Node bound it")
     return fn
+
+
+@dataclass(frozen=True, slots=True)
+class StateSize:
+    """
+    How many records about other nodes a node holds.
+
+    `members` are membership records (SWIM records, a static member list),
+    `links` are contacts in other neighborhoods, and `statuses` are peers'
+    worker statuses kept by dissemination (zero for sampling, which keeps
+    no standing view). A node's records of itself count too.
+    """
+
+    members: int
+    links: int
+    statuses: int
+
+    @property
+    def total(self) -> int:
+        return self.members + self.links + self.statuses
 
 
 class Node:
@@ -140,18 +168,35 @@ class Node:
 
         ctx._neighbors = membership.neighbors
         ctx._live = membership.live
+        ctx._links = membership.links
         ctx._local_status = worker.status if worker is not None else None
 
     @property
     def node_id(self) -> NodeId:
         return self.ctx.node_id
 
+    def state_size(self) -> StateSize:
+        """
+        The records this node holds about the rest of the cluster right now.
+        A design that keeps no global state holds a number that does not
+        grow with the cluster.
+        """
+        return StateSize(
+            members=len(self.membership.view()),
+            links=len(self.membership.links()),
+            statuses=len(getattr(self.dissemination, "view", ())),
+        )
+
     def address_of(self, node_id: NodeId) -> str | None:
         """
         The address membership has learned for `node_id`, if any.
         """
         member = self.membership.view().get(node_id)
-        return member.address if member is not None else None
+        if member is not None:
+            return member.address
+        # a contact in another cell is not a member, but may have an address
+        lookup = getattr(self.membership, "link_address", None)
+        return lookup(node_id) if lookup is not None else None
 
     def handle(self, event: Event, now: float) -> list[Action]:
         if isinstance(event, (Boot, Leave)):

@@ -341,3 +341,12 @@ def test_a_partition_longer_than_dead_ttl_leaves_two_clusters():
         side = {"n0", "n1"} if node_id in ("n0", "n1") else set(IDS) - {"n0", "n1"}
         assert node.ctx.live() == side
         assert set(node.membership.view()) == side
+
+
+def test_links_are_fixed_contacts_that_swim_ignores():
+    member = swim(seeds=["b"], links=["x", "y"])
+    assert member.links() == {"x", "y"}
+    member.handle(Boot(), 0.0)
+    assert member.links() == {"x", "y"}
+    assert member.live() == {"a", "b"}
+    assert swim().links() == frozenset()

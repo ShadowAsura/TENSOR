@@ -296,6 +296,42 @@ class JoinReply(Message):
 
 
 @dataclass(frozen=True, slots=True)
+class JoinRedirect(Message):
+    """
+    The receiver is not in the joiner's cell (cells membership). `members`
+    are nodes it knows of in `cell`, the joiner's own cell, to join through
+    instead. Empty: the receiver knows of none, so the joiner may be the
+    first node in its cell.
+    """
+
+    cell: int
+    members: tuple[Member, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ContactRequest(Message):
+    """
+    Cells membership: "name some live nodes in `cell`". `dead` are contacts
+    in that cell the sender has just given up on, so a receiver that keeps a
+    directory can forget them.
+    """
+
+    cell: int
+    dead: tuple[NodeId, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ContactReply(Message):
+    """
+    Some nodes in `cell` the sender believes are alive. The receiver probes
+    them before it relies on them.
+    """
+
+    cell: int
+    members: tuple[Member, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class Alive(Message):
     """
     Worker -> coordinator: renew this node's membership lease.

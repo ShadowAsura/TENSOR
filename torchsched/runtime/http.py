@@ -11,9 +11,12 @@ Run a node from a cluster config (see `torchsched.clusters.from_config`):
     python -m torchsched.runtime.http --cluster deploy/cluster.json --design centralized --node coordinator
 
 The config's `"addresses"` maps node ids to base URLs. With static
-membership it must list every node. With dynamic membership a node needs
-only its own address (which membership advertises) and those of its
-introducers; it learns the rest from membership. `--design` overrides the
+membership it must list every member a node counts (with cells, its own
+cell) and its links. With dynamic membership a node needs only its own
+address (which membership advertises) and those of its introducers, entry
+points and initial links; it learns the rest from membership. A node also
+sends its own address with every message, so a node in another cell that
+contacts it can be answered (`HttpRuntime.learn_address`). `--design` overrides the
 config's `"design"`, so one file can hold every design's section.
 
 A node leaves gracefully on `POST /leave`, or when the process is asked
@@ -29,7 +32,7 @@ import asyncio
 import json
 import logging
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -69,6 +72,9 @@ from torchsched.types.models import Job, NodeId, ReservationId
 log = logging.getLogger(__name__)
 
 SENDER_HEADER = "X-Torch-Sender"
+# The sender's own base URL, so the receiver can answer a node it has no
+# other way to find (see `HttpRuntime.learn_address`).
+SENDER_ADDRESS_HEADER = "X-Torch-Sender-Address"
 
 
 class HttpRuntime:
@@ -76,9 +82,10 @@ class HttpRuntime:
     Drives one node with real time, real timers, and HTTP messages.
 
     `addresses` maps node ids to base URLs; nodes missing there are looked
-    up in membership (`Node.address_of`). A message to a node with no
-    known address, or one whose POST fails, is dropped and counted in
-    `send_failures`, like a message lost on the network. `execution_scale` multiplies every job's
+    up in membership (`Node.address_of`), then among the addresses senders
+    gave (`learn_address`). A message to a node with no known address, or
+    one whose POST fails, is dropped and counted in `send_failures`, like a
+    message lost on the network. `execution_scale` multiplies every job's
     runtime, so demos can run simulated jobs faster than real time.
 
     With `fault_injection`, `inject` installs message losses (as in the
@@ -97,12 +104,18 @@ class HttpRuntime:
         timeout: float = 5.0,
         fault_injection: bool = False,
         leave_grace: float = 2.0,
+        learned_limit: int = 256,
     ):
         if execution_scale <= 0:
             raise ValueError("execution_scale must be positive")
         if leave_grace < 0:
             raise ValueError("leave_grace must be nonnegative")
+        if learned_limit < 1:
+            raise ValueError("learned_limit must be positive")
         self.leave_grace = leave_grace
+        self.learned_limit = learned_limit
+        # sender -> base URL, from `SENDER_ADDRESS_HEADER`, oldest first
+        self._learned: OrderedDict[NodeId, str] = OrderedDict()
         self.left = False  # left the cluster: no longer handles events
         self.node = node
         self.addresses = {node_id: url.rstrip("/") for node_id, url in addresses.items()}
@@ -245,9 +258,34 @@ class HttpRuntime:
         await asyncio.sleep(duration)
         self.deliver(ExecutionFinished(reservation_id, True))
 
+    def own_address(self) -> str | None:
+        """
+        The base URL this node tells the nodes it sends to.
+        """
+        return self.addresses.get(self.node_id) or self.node.ctx.address
+
+    def learn_address(self, node_id: NodeId, url: str) -> None:
+        """
+        Remember the address a sender gave, to answer it with. A node in
+        another cell that forwards a job to us, or probes us as a contact,
+        is not one of our members, so membership cannot say where it is.
+        Senders we can already find (in the config, or in membership) are
+        not kept. At most `learned_limit` are, the most recently heard from,
+        so the table does not grow with the cluster. The cluster is trusted:
+        a sender can claim any address.
+        """
+        if not url.startswith(("http://", "https://")):
+            return
+        if node_id in self.addresses or self.node.address_of(node_id):
+            return
+        self._learned.pop(node_id, None)
+        self._learned[node_id] = url.rstrip("/")
+        while len(self._learned) > self.learned_limit:
+            self._learned.popitem(last=False)
+
     async def _send(self, to: NodeId, msg: Message) -> None:
         kind = type(msg).__name__
-        url = self.addresses.get(to) or self.node.address_of(to)
+        url = self.addresses.get(to) or self.node.address_of(to) or self._learned.get(to)
         if url is None:
             self.send_failures[kind] += 1
             log.warning("node %s: no address for %s; dropped %s", self.node_id, to, kind)
@@ -262,11 +300,10 @@ class HttpRuntime:
             return
         assert self._client is not None
         try:
-            response = await self._client.post(
-                f"{url}/messages",
-                content=body,
-                headers={SENDER_HEADER: self.node_id, "Content-Type": "application/json"},
-            )
+            headers = {SENDER_HEADER: self.node_id, "Content-Type": "application/json"}
+            if (own := self.own_address()) is not None:
+                headers[SENDER_ADDRESS_HEADER] = own
+            response = await self._client.post(f"{url}/messages", content=body, headers=headers)
             response.raise_for_status()
         except httpx.HTTPError as error:
             self._failed(kind, to, error)
@@ -301,6 +338,7 @@ class HttpRuntime:
             "send_failures": dict(self.send_failures),
             "dropped": dict(self.dropped),
             "observations": len(self.observations),
+            "learned_addresses": len(self._learned),
             "left": self.left,
             "members": {
                 node_id: to_data(member)
@@ -348,6 +386,8 @@ def create_app(runtime: HttpRuntime) -> FastAPI:
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
         runtime.messages_received[type(msg).__name__] += 1
+        if (address := request.headers.get(SENDER_ADDRESS_HEADER)) is not None:
+            runtime.learn_address(sender, address)
         runtime.deliver(Received(sender, msg))
         return Response(status_code=202)
 
@@ -449,6 +489,30 @@ def create_app(runtime: HttpRuntime) -> FastAPI:
     return app
 
 
+def needed_addresses(node: Node) -> set[NodeId]:
+    """
+    The nodes whose addresses `node` must be given in the config.
+
+    With static membership: itself, every member it counts (with cells, its
+    own cell) and its links. With dynamic membership: itself, its
+    introducers and entry points, its initial links, and the coordinator if
+    there is one; the rest it learns from membership, or from the address a
+    sender gives (`HttpRuntime.learn_address`).
+    """
+    membership = node.membership
+    if isinstance(membership, StaticMembership):
+        return {node.node_id, *membership.view(), *membership.links()}
+    needed = {
+        node.node_id,
+        *getattr(membership, "introducers", ()),
+        *getattr(membership, "entry_points", ()),
+        *membership.links(),
+    }
+    if (coordinator := getattr(membership, "coordinator", None)) is not None:
+        needed.add(coordinator)
+    return needed
+
+
 def load_runtime(config: Mapping[str, Any], node_id: NodeId, **options) -> HttpRuntime:
     """
     Build `node_id`'s runtime from a cluster config with an `"addresses"` map.
@@ -462,15 +526,7 @@ def load_runtime(config: Mapping[str, Any], node_id: NodeId, **options) -> HttpR
         raise ValueError(f"node {node_id!r} is not in the cluster ({sorted(nodes)})")
     addresses = config.get("addresses", {})
     node = nodes[node_id]
-    if isinstance(node.membership, StaticMembership):
-        needed = set(nodes)
-    else:
-        # The rest are learned from membership.
-        membership = node.membership
-        needed = {node_id, *getattr(membership, "introducers", ())}
-        if (coordinator := getattr(membership, "coordinator", None)) is not None:
-            needed.add(coordinator)
-    missing = needed - set(addresses)
+    missing = needed_addresses(node) - set(addresses)
     if missing:
         raise ValueError(f"no address for {sorted(missing)}")
     if node.rebuild is not None:

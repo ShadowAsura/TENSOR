@@ -19,15 +19,20 @@ class StaticMembership:
 
     `members` lists every node of the cluster (default: the neighbors).
     They all count as alive forever, at boot 0, since nothing is learned
-    about them.
+    about them. `links` are fixed contacts in other neighborhoods.
     """
 
     name: ClassVar[str] = "membership"
     accepts: ClassVar[frozenset[type]] = frozenset()
 
     def __init__(
-        self, neighbors: Iterable[NodeId] = (), *, members: Iterable[NodeId] | None = None
+        self,
+        neighbors: Iterable[NodeId] = (),
+        *,
+        members: Iterable[NodeId] | None = None,
+        links: Iterable[NodeId] = (),
     ):
+        self._links = frozenset(links)
         self._neighbors = frozenset(neighbors)
         self._members = frozenset(members) if members is not None else self._neighbors
         self._view = MappingProxyType(
@@ -48,3 +53,6 @@ class StaticMembership:
 
     def neighbors(self) -> frozenset[NodeId]:
         return self._neighbors
+
+    def links(self) -> frozenset[NodeId]:
+        return self._links

@@ -1,0 +1,121 @@
+{
+  "seed": 0,
+  "placement": {
+    "backfill": true
+  },
+  "centralized": {
+    "coordinator": "coordinator"
+  },
+  "gossip": {
+    "topology": "cells",
+    "forwarding": "ring",
+    "interval": 0.5,
+    "max_staleness": 3.0,
+    "retry_interval": 0.25,
+    "cells": 2,
+    "contacts": 2
+  },
+  "periodic": {
+    "topology": "cells",
+    "forwarding": "ring",
+    "interval": 0.5,
+    "max_staleness": 3.0,
+    "retry_interval": 0.25,
+    "cells": 2,
+    "contacts": 2
+  },
+  "sampling": {
+    "topology": "cells",
+    "forwarding": "ring",
+    "sample_size": 2,
+    "retry_interval": 0.25,
+    "probe_timeout": 1.0,
+    "cells": 2,
+    "contacts": 2
+  },
+  "workers": [
+    {
+      "id": "l40-1",
+      "gpus": [
+        {
+          "gpu_type": "L40",
+          "count": 2,
+          "vram_gb": 48
+        }
+      ]
+    },
+    {
+      "id": "l40-2",
+      "gpus": [
+        {
+          "gpu_type": "L40",
+          "count": 2,
+          "vram_gb": 48
+        }
+      ]
+    },
+    {
+      "id": "a100-1",
+      "gpus": [
+        {
+          "gpu_type": "A100",
+          "count": 2,
+          "vram_gb": 80
+        }
+      ]
+    },
+    {
+      "id": "mixed-1",
+      "gpus": [
+        {
+          "gpu_type": "L40",
+          "count": 1,
+          "vram_gb": 48
+        },
+        {
+          "gpu_type": "A100",
+          "count": 2,
+          "vram_gb": 80
+        }
+      ]
+    }
+  ],
+  "joiners": [
+    {
+      "id": "a100-2",
+      "gpus": [
+        {
+          "gpu_type": "A100",
+          "count": 2,
+          "vram_gb": 80
+        }
+      ]
+    }
+  ],
+  "addresses": {
+    "coordinator": "http://coordinator:8000",
+    "l40-1": "http://l40-1:8000",
+    "l40-2": "http://l40-2:8000",
+    "a100-1": "http://a100-1:8000",
+    "mixed-1": "http://mixed-1:8000",
+    "a100-2": "http://a100-2:8000"
+  },
+  "published": {
+    "coordinator": "http://127.0.0.1:8100",
+    "l40-1": "http://127.0.0.1:8101",
+    "l40-2": "http://127.0.0.1:8102",
+    "a100-1": "http://127.0.0.1:8103",
+    "mixed-1": "http://127.0.0.1:8104",
+    "a100-2": "http://127.0.0.1:8105"
+  },
+  "beehive": {
+    "topology": "cells",
+    "probe_count": 2,
+    "probe_timeout": 1.0,
+    "route_wait": 0.005,
+    "max_hops": 20,
+    "retry_interval": 0.25,
+    "cells": 2,
+    "contacts": 2
+  }
+}

@@ -75,6 +75,7 @@ class RingForwarding:
         visited: Sequence[NodeId],
         neighbors: frozenset[NodeId],
         live: frozenset[NodeId],
+        links: frozenset[NodeId] = frozenset(),
     ) -> NodeId | None:
         here = visited[-1]
         if self._successor is not None:

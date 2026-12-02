@@ -413,8 +413,7 @@ class Scheduler:
             job = self._jobs[assignment.job_id].job
             free[assignment.node_id][assignment.group] -= job.gpu_count
         assigned = {assignment.job_id for assignment in plan}
-        neighbors = self.ctx.neighbors()
-        live = self.ctx.live()
+        neighbors, live, links = self.ctx.neighbors(), self.ctx.live(), self.ctx.links()
 
         actions: list[Action] = []
         wake: float | None = None
@@ -425,7 +424,7 @@ class Scheduler:
             if tracked.hold_until > now:
                 wake = min(wake, tracked.hold_until) if wake is not None else tracked.hold_until
                 continue
-            hop = self.forwarding.next_hop(job, tracked.visited, neighbors, live)
+            hop = self.forwarding.next_hop(job, tracked.visited, neighbors, live, links)
             if hop is None:
                 continue  # lap over; wait for the retry timer
             # Keep the job until the hop acknowledges it, in case this is lost.
@@ -718,10 +717,10 @@ class Scheduler:
         actions: list[Action] = []
         if self.forwarding is None:
             return actions
-        neighbors, live = self.ctx.neighbors(), self.ctx.live()
+        neighbors, live, links = self.ctx.neighbors(), self.ctx.live(), self.ctx.links()
         for tracked in self._pending():
             visited = (self.ctx.node_id,)
-            hop = self.forwarding.next_hop(tracked.job, visited, neighbors, live)
+            hop = self.forwarding.next_hop(tracked.job, visited, neighbors, live, links)
             if hop is None or hop == self.ctx.node_id:
                 continue
             tracked.phase = _Phase.FORWARDING

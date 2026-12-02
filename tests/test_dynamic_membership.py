@@ -178,3 +178,9 @@ def test_config_rejects_bad_membership(change, message):
     config = {**CONFIG, "gossip": {**CONFIG["gossip"], **change}}
     with pytest.raises(ValueError, match=message):
         clusters.from_config(config, include_joiners=True)
+
+
+def test_single_neighborhood_memberships_have_no_links():
+    from torchsched.membership.static import StaticMembership
+
+    assert StaticMembership({"a", "b"}).links() == frozenset()

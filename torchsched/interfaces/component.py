@@ -69,7 +69,21 @@ class MembershipRole(Component, Protocol):
         """
         ...
 
-    def neighbors(self) -> frozenset[NodeId]: ...
+    def neighbors(self) -> frozenset[NodeId]:
+        """
+        The nodes this one shares state with: its neighborhood. Failure
+        detection, status dissemination and sampling work over these.
+        """
+        ...
+
+    def links(self) -> frozenset[NodeId]:
+        """
+        Contacts outside the neighborhood, for forwarding jobs to other
+        neighborhoods. Dissemination never uses them. They are not members:
+        membership does not track their state. Empty when the cluster is a
+        single neighborhood.
+        """
+        ...
 
 
 class DisseminationRole(Component, Protocol):

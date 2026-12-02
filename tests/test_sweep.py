@@ -17,6 +17,8 @@ from experiments.charts import (
 )
 from experiments.compare_with_legacy import run_new
 from experiments.runner import (
+    ALL_DESIGNS,
+    CELL_DESIGNS,
     DESIGNS,
     Setup,
     expand_cases,
@@ -264,3 +266,130 @@ def test_sweep_parser_accepts_scaling_parameters():
     assert parse_sweep("jobs=100,200") == ("jobs", [100, 200])
     with pytest.raises(argparse.ArgumentTypeError):
         parse_sweep("nodes=24.5")
+
+
+def test_runs_report_how_many_records_each_node_holds():
+    setup = Setup(jobs=8, l40_nodes=3, a100_nodes=3)
+    rows = {
+        design: simulate(expand_cases(setup, [design], ["backfill"])[0], 0)
+        for design in ("centralized", "gossip", "sampling")
+    }
+    for row in rows.values():
+        assert 0 < row["mean_node_state"] <= row["max_node_state"]
+    # The coordinator keeps every worker's status, so it holds the most.
+    assert rows["centralized"]["max_node_state"] > rows["centralized"]["mean_node_state"]
+    # Sampling keeps no standing view, so it holds only its member list.
+    assert rows["sampling"]["max_node_state"] == 6
+    # Static ring gossip holds the member list plus its neighbors' statuses.
+    assert rows["gossip"]["max_node_state"] > rows["sampling"]["max_node_state"]
+
+
+def test_state_columns_reach_the_summaries_and_csv_fields():
+    from experiments.sweep import ROW_FIELDS, SUMMARY_FIELDS
+
+    cases = expand_cases(tiny_setup(), ["gossip"], ["backfill"])
+    summary = summarize(run_cases(cases, first_seed=0, seed_count=2))[0]
+    for name in ("mean_mean_node_state", "mean_node_state_ci95", "mean_max_node_state", "max_node_state_ci95"):
+        assert name in summary and name in SUMMARY_FIELDS
+    assert {"mean_node_state", "max_node_state"} <= set(ROW_FIELDS)
+
+
+# ==================================================
+# Cell designs
+# ==================================================
+
+
+def cell_setup(nodes, **changes):
+    return Setup(
+        jobs=40, arrival_rate=5.0 * nodes / 12, l40_nodes=nodes // 2, a100_nodes=nodes // 2,
+        forward_hold=0.1, **changes,
+    )
+
+
+def test_cell_designs_are_opt_in_and_sized_by_cell_size():
+    assert not set(CELL_DESIGNS) & set(DESIGNS)
+    assert set(CELL_DESIGNS) <= set(ALL_DESIGNS)
+    assert cell_setup(96).cells == 12
+    assert cell_setup(96, cell_size=96).cells == 1
+    assert cell_setup(4).cells == 1  # never fewer than one
+    with pytest.raises(ValueError, match="cell_size"):
+        replace(tiny_setup(), cell_size=0).validate()
+    with pytest.raises(ValueError, match="contacts"):
+        replace(tiny_setup(), contacts=0).validate()
+
+
+def test_cell_sweeps_apply_only_to_cell_designs_and_beehive_has_one_placement():
+    cases = expand_cases(
+        tiny_setup(),
+        designs=["gossip", "cells-gossip", "cells-beehive"],
+        placements=["strict", "backfill"],
+        sweeps={"cell_size": [2], "contacts": [3], "radius": [2]},
+    )
+    varied = {(c.design, c.sweep) for c in cases if c.sweep != "baseline"}
+    assert ("gossip", "cell_size") not in varied and ("gossip", "contacts") not in varied
+    assert {("cells-gossip", "cell_size"), ("cells-beehive", "contacts")} <= varied
+    assert ("cells-gossip", "radius") in varied
+    assert {c.placement for c in cases if c.design == "cells-beehive"} == {"beehive"}
+    assert parse_sweep("cell-size=4,8") == ("cell_size", [4, 8])
+    assert parse_sweep("contacts=3,5") == ("contacts", [3, 5])
+    with pytest.raises(ValueError, match="unknown design"):
+        expand_cases(tiny_setup(), designs=["cells-centralized"])
+
+
+@pytest.mark.parametrize("membership", ["static", "dynamic"])
+@pytest.mark.parametrize("design", CELL_DESIGNS)
+def test_cell_designs_complete_every_job(design, membership):
+    setup = Setup(jobs=20, l40_nodes=4, a100_nodes=4, cell_size=2)
+    case = expand_cases(setup, [design], ["backfill"], memberships=[membership])[0]
+    row = simulate(case, 0)
+    assert row["completed"] == 20 and row["lost"] == 0
+
+
+def test_cell_designs_keep_state_flat_as_the_cluster_grows():
+    def state(design, nodes):
+        case = expand_cases(cell_setup(nodes), [design], ["backfill"])[0]
+        return simulate(case, 0)["mean_node_state"]
+
+    small_ring, big_ring = state("gossip", 24), state("gossip", 96)
+    small_cells, big_cells = state("cells-gossip", 24), state("cells-gossip", 96)
+    assert big_ring > 3 * small_ring  # every node keeps the whole member list
+    assert big_cells < 1.5 * small_cells  # a fixed-size cell and a few contacts
+    assert big_cells < 0.5 * big_ring
+
+
+def test_cell_hops_defaults_per_design_and_is_validated():
+    setup = tiny_setup()
+    assert [setup.hops_in_cell(d) for d in CELL_DESIGNS] == [0, 0, 2, 2]
+    assert replace(setup, cell_hops=5).hops_in_cell("cells-gossip") == 5
+    with pytest.raises(ValueError, match="cell_hops"):
+        replace(setup, cell_hops=-1).validate()
+    assert parse_sweep("cell-hops=0,2") == ("cell_hops", [0, 2])
+
+
+def test_cell_hops_sweep_skips_each_designs_own_default_and_skips_other_designs():
+    cases = expand_cases(
+        tiny_setup(),
+        designs=["gossip", "cells-gossip", "cells-sampling"],
+        placements=["backfill"],
+        sweeps={"cell_hops": [0, 2, 4]},
+    )
+    varied = {(c.design, c.value) for c in cases if c.sweep != "baseline"}
+    assert varied == {("cells-gossip", 2), ("cells-gossip", 4),
+                      ("cells-sampling", 0), ("cells-sampling", 4)}
+
+
+def test_rows_record_the_hops_a_design_used_and_the_split_state():
+    setup = Setup(jobs=8, l40_nodes=3, a100_nodes=3, cell_size=3)
+    rows = {
+        design: simulate(expand_cases(setup, [design], ["backfill"])[0], 0)
+        for design in ("gossip", "cells-gossip", "cells-sampling")
+    }
+    assert rows["gossip"]["cell_hops"] is None
+    assert rows["cells-gossip"]["cell_hops"] == 0 and rows["cells-sampling"]["cell_hops"] == 2
+    for row in rows.values():
+        parts = row["mean_node_members"] + row["mean_node_links"] + row["mean_node_statuses"]
+        assert parts == pytest.approx(row["mean_node_state"])
+    # Sampling keeps no worker status: its records are the node list it samples from.
+    assert rows["cells-sampling"]["mean_node_statuses"] == 0
+    assert rows["cells-sampling"]["mean_node_members"] > 0
+    assert rows["cells-gossip"]["mean_node_statuses"] > 0
