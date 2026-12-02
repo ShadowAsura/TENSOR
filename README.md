@@ -3,7 +3,7 @@
 TORCH studies decentralized scheduling of GPU jobs on heterogeneous
 clusters, and what different amounts of consistency cost. Every scheduling
 design is written once, as message-driven state machines in the
-`torchsched` package. The same nodes run in a deterministic simulator for
+`torchsched` Rust crate. The same nodes run in a deterministic simulator for
 experiments and as one HTTP process per node for deployments.
 
 All compute is simulated: jobs run for their given runtime, so nothing
@@ -150,7 +150,7 @@ With SWIM, cells also handle churn:
 
 `radius` is the cell graph's ring. The SWIM options `directory_size`,
 `redirect_size`, `link_probe_every`, `link_misses`, `contact_retry` and
-`contact_retry_max` tune the above; see `torchsched.clusters.from_config`.
+`contact_retry_max` tune the above; see `torchsched/src/clusters/config.rs`.
 [deploy/cluster-cells.json](deploy/cluster-cells.json) is a working example.
 
 **What it holds and what it costs.** The experiment runner reports each
@@ -200,27 +200,27 @@ mean scheduling delay by 4% to 9%. See
 
 | Path | Contents |
 | --- | --- |
-| `torchsched/types/` | Models (`NodeSpec`, `GpuGroup`, `Job`, `Status`), messages, events, actions, metrics |
-| `torchsched/interfaces/` | Component roles and policy protocols |
-| `torchsched/node.py` | `Node`: routes events to its worker, membership, dissemination and scheduler components |
-| `torchsched/worker.py`, `scheduler.py` | Two-phase reserve and start at workers; queued placement rounds at schedulers |
-| `torchsched/dissemination/` | `centralized`, `gossip`, `periodic`, `sampling` |
-| `torchsched/placement/`, `forwarding/`, `topology.py` | First fit, ring and cell forwarding, neighborhood layouts and policies, the cell graph |
-| `torchsched/membership/` | Static, SWIM (with cells and `contacts.py`), and the centralized registry |
-| `torchsched/clusters.py` | Builds every node of a design, in code or from a JSON config |
-| `torchsched/runtime/` | `sim.py` (deterministic simulator) and `http.py` (FastAPI + httpx) |
-| `experiments/` | Paired comparisons with recorded legacy results, and performance history |
-| `rust/` | A Rust port of everything above: simulator, `torch-sweep`, and `torch-node`, the HTTP node the Docker image runs (see [rust/README.md](rust/README.md)) |
-| `deploy/` | Docker image, one cluster config and Compose file for every design, and an end-to-end demo |
+| `torchsched/` | The Rust crate: every design as message-driven nodes, the deterministic simulator, and the HTTP node. See [torchsched/README.md](torchsched/README.md) for the module map |
+| `torchsched/src/bin/` | `torch-sweep` (run seeded experiments) and `torch-node` (one node as an HTTP service, what the Docker image runs) |
+| `experiments/` | Python reporting on top of `torch-sweep`: summaries, charts and the HTML report |
+| `deploy/` | Docker image, one cluster config and Compose file for every design, an end-to-end demo, and Terraform for AWS |
 
-The core has no I/O. A node takes one event at a time (`Node.handle(event,
+The core has no I/O. A node takes one event at a time (`Node::handle(event,
 now)`) and returns actions (send, set timer, execute, observe) for a
-runtime to carry out. A test enforces that only runtimes import I/O
-libraries.
+runtime to carry out. A test enforces that only the runtimes touch I/O,
+clocks or global randomness.
 
 ## Setup
 
-Python 3.11 or newer:
+Rust (stable) builds and tests everything that runs simulations or nodes:
+
+```sh
+cargo build --release --manifest-path torchsched/Cargo.toml
+cargo test --release --manifest-path torchsched/Cargo.toml
+```
+
+The reporting and deployment scripts are Python 3.11 or newer, with the
+standard library plus `httpx` (and `pytest` for their tests):
 
 ```sh
 python -m venv .venv
@@ -230,43 +230,30 @@ python -m venv .venv
 
 ## Simulate
 
-```python
-from torchsched import clusters, topology
-from torchsched.forwarding.ring import RingForwarding
-from torchsched.placement.first_fit import FirstFit
-from torchsched.runtime.sim import Simulator
-from torchsched.types.metrics import JobCompleted
-from torchsched.types.models import GpuGroup, NodeSpec
-from torchsched.workloads import poisson_workload
+`torchsched/examples/simulate.rs` builds a six-node gossip cluster and runs a
+seeded workload (`cargo run --release --manifest-path torchsched/Cargo.toml
+--example simulate`):
 
-specs = [NodeSpec(f"l40-{i}", [GpuGroup("L40", 2, 48)]) for i in range(1, 4)] + [
-    NodeSpec(f"a100-{i}", [GpuGroup("A100", 2, 80)]) for i in range(1, 4)
-]
-ids = [spec.node_id for spec in specs]
-nodes = clusters.gossip(
-    specs,
-    neighborhoods=topology.ring_with_shortcuts(ids, radius=1, seed=0),
-    placement=FirstFit(backfill=True),
-    forwarding=RingForwarding(ids),
-    interval=0.5,
-    max_staleness=3.0,
-    retry_interval=0.25,
-)
-sim = Simulator(nodes, latency=0.02)
-for i, submission in enumerate(poisson_workload(seed=0, count=50, arrival_rate=3.0)):
-    sim.submit(submission.job, at=submission.at, node_id=ids[i % len(ids)])
-result = sim.run(until=10_000, until_jobs_done=True)
-
-done = sum(isinstance(o.metric, JobCompleted) for o in result.observations)
-print(f"{done} jobs done by t={result.end_time:.1f} s, {sum(result.messages.values())} messages")
+```rust
+let nodes = clusters::gossip(&specs, layout, &options, 0.5, 3.0)?;
+let mut sim = Simulator::new(nodes, 0.02, 0, None);
+for (i, submission) in poisson_workload(0, 50, 3.0).into_iter().enumerate() {
+    sim.submit(submission.job, submission.at, ids[i % ids.len()]);
+}
+let result = sim.run(Some(10_000.0), true);
 ```
 
 `result` also holds every observed metric with its time and node, every
 execution (worker, GPUs, start and end), and message counts and encoded
 bytes by message type. Runs are deterministic for a given seed.
 
+For experiments, `torch-sweep` runs every design on paired seeded workloads
+and writes `rows.json` and `rows.csv`; `python -m experiments.sweep` wraps it
+and adds the summary, charts and HTML report. See
+[experiments/README.md](experiments/README.md).
+
 `Simulator` can also inject faults, described by a scenario
-(`torchsched.scenarios`, usually loaded from a JSON file):
+(`torch::scenarios`, usually loaded from a JSON file):
 
 ```json
 {
@@ -279,48 +266,24 @@ bytes by message type. Runs are deterministic for a given seed.
 
 - A crash takes a whole node down, optionally restarting it with empty
   state.
-- Random crashes are picked per seed (`scenario.resolve(seed, ...)`).
+- Random crashes are picked per seed (`Scenario::resolve`).
 - A partition cuts nodes off from the rest (they still reach each other),
   optionally healing later.
 - A loss drops messages by time window, type, sender or receiver,
   optionally at random.
 - A join (`{"node", "at", "gpus"}`) starts a new node, and a leave
   (`{"node", "at"}`) asks a node to leave gracefully. Both need dynamic
-  membership, and `sim.apply(scenario, build=...)` needs a builder for
-  joining nodes (for example `clusters.peer_node(...)`).
+  membership, and `Simulator::apply` needs a builder for joining nodes (for
+  example from `clusters::peer_node`).
 
-`sim.apply(scenario)` injects a resolved scenario; `sim.crash(...)`,
-`sim.add_node(...)`, `sim.leave(...)` and
-`Simulator(losses=..., partitions=...)` do the same piece by piece. Times
-are workload seconds, so the Docker demo runs the same files (examples in
-`deploy/scenarios/`).
+`sim.apply(&scenario, build, grace)` injects a resolved scenario;
+`sim.crash(..)`, `sim.add_node(..)`, `sim.leave(..)` and the `losses` and
+`partitions` fields do the same piece by piece. Times are workload seconds,
+so the Docker demo runs the same files (examples in `deploy/scenarios/`).
 
-To compare a design with the legacy simulator's results on the same 100
-workloads, or to measure what faults cost it, see
-[experiments/README.md](experiments/README.md):
-
-```sh
-python -m experiments.compare_with_legacy --design periodic --seeds 100
-python -m experiments.faults --design gossip --scenario experiments/scenarios/two-crashes-5s.json
-python -m experiments.faults --design gossip --membership swim \
-    --scenario experiments/scenarios/two-crashes-permanent.json
-```
-
-In code, pass a membership factory instead of fixed neighborhoods:
-
-```python
-from torchsched.topology import StableRing
-
-nodes = clusters.gossip(
-    specs,
-    membership=clusters.swim(topology=StableRing(radius=1, seed=0), introducers=ids[:3], seeds=ids),
-    placement=FirstFit(backfill=True),
-    forwarding=RingForwarding(seed=0),
-    interval=0.5,
-    max_staleness=3.0,
-    retry_interval=0.25,
-)
-```
+For dynamic membership, pass `Layout::Dynamic(clusters::swim(SwimSetup::new(..))?)`
+instead of fixed neighborhoods; `torchsched/tests/cluster_membership.rs` has
+worked examples.
 
 ## Deploy
 
@@ -392,12 +355,12 @@ Each node serves `GET /health`, `POST /messages` (node-to-node),
 Docker:
 
 ```sh
-python -m torchsched.runtime.http --cluster deploy/cluster.json --design gossip --node l40-1 --port 8000
+cargo run --release --manifest-path torchsched/Cargo.toml --bin torch-node -- \
+    --cluster deploy/cluster.json --design gossip --node l40-1 --port 8000
 ```
 
-The Docker image runs the Rust implementation instead: `torch-node` takes the
-same flags and serves the same API (build and run it as described in
-[rust/README.md](rust/README.md)).
+This is also what the Docker image runs (see
+[torchsched/README.md](torchsched/README.md)).
 
 To run the peer-to-peer designs in [cells](#cells), point `TORCH_CLUSTER` at
 [deploy/cluster-cells.json](deploy/cluster-cells.json) (and pass the same
@@ -409,11 +372,11 @@ file works. A node's HTTP address map only has to list the nodes it talks to
 
 See [ROADMAP.md](ROADMAP.md) for what is done and what is next.
 
-The earlier SimPy simulator (`simulator.py`, `distributed.py`,
-`experiment.py`) and HTTP prototype (`torch_net/`) were replaced by
-`torchsched` and removed after commit `0abb0e6`. Their results are recorded
-in `experiments/data/` and `tests/data/`, and new code is checked against
-them.
+The earlier SimPy simulator and HTTP prototype were replaced by a Python
+`torchsched` package (removed after commit `0abb0e6`), which was in turn
+replaced by the Rust implementation. The Python version is in the git
+history; the Rust one was checked against it on seeded workloads, with
+matching statistics over many seeds for every design.
 
 ## Beehive
 
