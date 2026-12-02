@@ -290,6 +290,12 @@ impl MembershipRole for CoordinatorMembership {
     fn links(&self) -> &NodeSet {
         &self.links
     }
+    fn members(&self) -> Vec<&Member> {
+        self.members.values().collect()
+    }
+    fn address_hints(&self) -> Vec<NodeId> {
+        vec![self.coordinator]
+    }
 }
 
 #[cfg(test)]

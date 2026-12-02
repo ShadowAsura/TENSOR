@@ -86,6 +86,12 @@ impl MembershipRole for StaticMembership {
     fn links(&self) -> &NodeSet {
         &self.links
     }
+    fn members(&self) -> Vec<&Member> {
+        self.view.values().collect()
+    }
+    fn address_hints(&self) -> Vec<NodeId> {
+        self.view.keys().copied().collect()
+    }
 }
 
 #[cfg(test)]

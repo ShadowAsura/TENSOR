@@ -6,6 +6,7 @@ pub mod beehive;
 pub mod clusters;
 pub mod codec;
 pub mod component;
+pub mod config;
 pub mod dissemination;
 pub mod events;
 pub mod forwarding;

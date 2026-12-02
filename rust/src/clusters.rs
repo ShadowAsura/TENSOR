@@ -37,6 +37,9 @@ use crate::worker::{Worker, WorkerConfig};
 
 pub type NodeSet = crate::component::NodeSet;
 
+/// Node id to the base URL membership advertises for it (HTTP runtime).
+pub type Addresses = Rc<crate::util::FxMap<NodeId, String>>;
+
 /// Makes a node's membership from its identity.
 pub type MembershipFactory = Rc<dyn Fn(&NodeInfo) -> Result<Box<dyn MembershipRole>, String>>;
 /// Makes one node (incarnation 1, restartable) from its spec.
@@ -155,8 +158,8 @@ fn build_incarnation(make: MakeNode, incarnation: u64) -> Result<Node, String> {
     Ok(node)
 }
 
-fn info(spec: &NodeSpec, incarnation: u64, seed: u64) -> NodeInfo {
-    NodeInfo { spec: spec.clone(), incarnation, seed, address: None }
+fn info(spec: &NodeSpec, incarnation: u64, seed: u64, addresses: &Addresses) -> NodeInfo {
+    NodeInfo { spec: spec.clone(), incarnation, seed, address: addresses.get(&spec.node_id).cloned() }
 }
 
 // ---- centralized --------------------------------------------------------
@@ -179,6 +182,8 @@ pub struct CentralizedOptions {
     pub member_lease: f64,
     pub renew_every: f64,
     pub member_dead_ttl: f64,
+    /// The address each node advertises through membership.
+    pub addresses: Addresses,
 }
 
 impl Default for CentralizedOptions {
@@ -191,6 +196,7 @@ impl Default for CentralizedOptions {
             member_lease: 3.0,
             renew_every: 1.0,
             member_dead_ttl: 300.0,
+            addresses: Addresses::default(),
         }
     }
 }
@@ -245,10 +251,10 @@ pub fn centralized(
     let member = centralized_membership(opts, Rc::new(everyone));
 
     let coordinator_spec = NodeSpec::new(opts.coordinator, vec![]);
-    let (seed, coordinator) = (opts.seed, opts.coordinator);
+    let (seed, coordinator, addresses) = (opts.seed, opts.coordinator, opts.addresses.clone());
     let coordinator_member = member.clone();
     let coordinator_node: MakeNode = Rc::new(move |incarnation| {
-        let info = info(&coordinator_spec, incarnation, seed);
+        let info = info(&coordinator_spec, incarnation, seed, &addresses);
         let scheduler = Scheduler::new(
             &info,
             placement.make(),
@@ -288,12 +294,14 @@ fn centralized_worker_try(
     membership: MembershipFactory,
     heartbeats: bool,
 ) -> Rc<dyn Fn(&NodeSpec) -> Result<Node, String>> {
-    let (coordinator, seed, lease_seconds) = (opts.coordinator, opts.seed, opts.lease_seconds);
+    let (coordinator, seed, lease_seconds, addresses) =
+        (opts.coordinator, opts.seed, opts.lease_seconds, opts.addresses.clone());
     Rc::new(move |spec| {
         let spec = spec.clone();
         let membership = membership.clone();
+        let addresses = addresses.clone();
         restartable(Rc::new(move |incarnation| {
-            let info = info(&spec, incarnation, seed);
+            let info = info(&spec, incarnation, seed, &addresses);
             let worker = Worker::new(
                 &info,
                 WorkerConfig {
@@ -325,6 +333,8 @@ pub struct PeerSpec {
     pub retry_interval: f64,
     pub seed: u64,
     pub lease_seconds: f64,
+    /// The address each node advertises through membership.
+    pub addresses: Addresses,
     /// Static membership knows no failures, so job heartbeats detect them.
     pub heartbeats: bool,
     /// Use a Beehive scheduler instead of the plain one.
@@ -381,7 +391,7 @@ fn peer_factory(spec: PeerSpec) -> Rc<dyn Fn(&NodeSpec) -> Result<Node, String>>
         let node_spec = node_spec.clone();
         let spec = spec.clone();
         restartable(Rc::new(move |incarnation| {
-            let info = info(&node_spec, incarnation, spec.seed);
+            let info = info(&node_spec, incarnation, spec.seed, &spec.addresses);
             let worker = Worker::new(
                 &info,
                 WorkerConfig {
@@ -433,11 +443,12 @@ pub struct PeerOptions {
     pub retry_interval: f64,
     pub seed: u64,
     pub lease_seconds: f64,
+    pub addresses: Addresses,
 }
 
 impl PeerOptions {
     pub fn new(placement: PlacementKind, forwarding: Option<ForwardingSpec>, retry_interval: f64, seed: u64) -> Self {
-        PeerOptions { placement, forwarding, retry_interval, seed, lease_seconds: 30.0 }
+        PeerOptions { placement, forwarding, retry_interval, seed, lease_seconds: 30.0, addresses: Addresses::default() }
     }
 }
 
@@ -488,6 +499,7 @@ pub fn peer_to_peer(
         retry_interval: options.retry_interval,
         seed: options.seed,
         lease_seconds: options.lease_seconds,
+        addresses: options.addresses.clone(),
         heartbeats,
         beehive,
     });
