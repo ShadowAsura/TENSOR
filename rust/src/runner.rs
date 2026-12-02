@@ -26,7 +26,10 @@ use crate::workloads::{heterogeneous_workload, poisson_workload, PROFILES};
 pub const DESIGNS: [&str; 6] = ["centralized", "global-gossip", "gossip", "periodic", "sampling", "beehive"];
 /// Each runs its base design (the name after "cells-") inside linked cells.
 pub const CELL_DESIGNS: [&str; 4] = ["cells-gossip", "cells-periodic", "cells-sampling", "cells-beehive"];
-pub const ALL_DESIGNS: [&str; 10] = [
+pub const GLOBAL_PERIODIC: &str = "global-periodic";
+/// Designs whose neighborhood is every other node.
+pub const FULL_MESH_DESIGNS: [&str; 2] = ["global-gossip", GLOBAL_PERIODIC];
+pub const ALL_DESIGNS: [&str; 11] = [
     "centralized",
     "global-gossip",
     "gossip",
@@ -37,6 +40,7 @@ pub const ALL_DESIGNS: [&str; 10] = [
     "cells-periodic",
     "cells-sampling",
     "cells-beehive",
+    GLOBAL_PERIODIC,
 ];
 pub const PLACEMENTS: [&str; 3] = ["strict", "backfill", "sia"];
 pub const DEFAULT_PLACEMENTS: [&str; 2] = ["strict", "backfill"];
@@ -84,9 +88,10 @@ fn is_cell_design(d: &str) -> bool {
 
 /// Whether a sweep parameter means anything for a design.
 pub fn parameter_applies(parameter: &str, design: &str) -> bool {
-    let gossipy = ["global-gossip", "gossip", "periodic", "cells-gossip", "cells-periodic"];
+    let gossipy = ["global-gossip", GLOBAL_PERIODIC, "gossip", "periodic", "cells-gossip", "cells-periodic"];
     let forwarding = [
         "global-gossip",
+        GLOBAL_PERIODIC,
         "gossip",
         "periodic",
         "sampling",
@@ -375,7 +380,7 @@ pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
         let links = topology::cell_contacts(&ids, cells, setup.radius, setup.contacts, seed)?;
         (Layout::Static { neighborhoods, members: Some(groups), links: Some(links) }, cell_fwd)
     } else if case.membership == "swim" {
-        let topo = if case.design == "global-gossip" {
+        let topo = if FULL_MESH_DESIGNS.contains(&case.design.as_str()) {
             TopologyKind::FullMesh
         } else {
             TopologyKind::StableRing { radius: setup.radius, seed }
@@ -386,7 +391,7 @@ pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
             ForwardingSpec::Ring { order: None, seed, hold, jitter },
         )
     } else if case.membership == "static" {
-        let neighborhoods = if case.design == "global-gossip" {
+        let neighborhoods = if FULL_MESH_DESIGNS.contains(&case.design.as_str()) {
             topology::full_mesh(&ids)
         } else {
             topology::ring_with_shortcuts(&ids, setup.radius, seed)?
@@ -420,7 +425,7 @@ pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
         "global-gossip" | "gossip" => {
             clusters::DisseminationSpec::Gossip { interval: setup.interval, max_staleness: setup.max_staleness }
         }
-        "periodic" => {
+        "periodic" | GLOBAL_PERIODIC => {
             clusters::DisseminationSpec::Periodic { interval: setup.interval, max_staleness: setup.max_staleness }
         }
         _ => return Err(format!("unknown design {:?}", case.design)),
@@ -502,13 +507,15 @@ pub struct Row {
     pub mean_node_members: f64,
     pub mean_node_links: f64,
     pub mean_node_statuses: f64,
+    pub mean_node_directory: f64,
+    pub max_node_directory: usize,
     pub message_counts: BTreeMap<String, u64>,
     pub message_bytes: BTreeMap<String, u64>,
     pub case_index: usize,
 }
 
 /// The columns of `rows.csv` (experiments/sweep.py `ROW_FIELDS`).
-pub const ROW_FIELDS: [&str; 42] = [
+pub const ROW_FIELDS: [&str; 46] = [
     "case_index",
     "design",
     "placement",
@@ -533,6 +540,8 @@ pub const ROW_FIELDS: [&str; 42] = [
     "time_limit",
     "workload",
     "completed",
+    "lost",
+    "interrupted",
     "delay",
     "p95_delay",
     "completion_time",
@@ -551,6 +560,8 @@ pub const ROW_FIELDS: [&str; 42] = [
     "mean_node_members",
     "mean_node_links",
     "mean_node_statuses",
+    "mean_node_directory",
+    "max_node_directory",
 ];
 
 impl Row {
@@ -742,6 +753,8 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         mean_node_members: sizes.iter().map(|s| s.members).sum::<usize>() as f64 / n,
         mean_node_links: sizes.iter().map(|s| s.links).sum::<usize>() as f64 / n,
         mean_node_statuses: sizes.iter().map(|s| s.statuses).sum::<usize>() as f64 / n,
+        mean_node_directory: sizes.iter().map(|s| s.directory).sum::<usize>() as f64 / n,
+        max_node_directory: sizes.iter().map(|s| s.directory).max().unwrap_or(0),
         message_counts: counts(&result.messages),
         message_bytes: counts(&result.message_bytes),
         case_index: 0,
@@ -929,8 +942,10 @@ pub struct Summary {
     pub means: BTreeMap<&'static str, f64>,
 }
 
-pub const SUMMARY_METRICS: [&str; 18] = [
+pub const SUMMARY_METRICS: [&str; 23] = [
     "completed",
+    "lost",
+    "interrupted",
     "delay",
     "p95_delay",
     "completion_time",
@@ -947,7 +962,10 @@ pub const SUMMARY_METRICS: [&str; 18] = [
     "mean_node_state",
     "max_node_state",
     "mean_node_members",
+    "mean_node_links",
     "mean_node_statuses",
+    "mean_node_directory",
+    "max_node_directory",
 ];
 
 /// Aggregate rows over seeds within each case.

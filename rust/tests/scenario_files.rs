@@ -21,7 +21,7 @@ fn examples() -> Vec<PathBuf> {
         }
     }
     v.sort();
-    assert!(v.len() >= 13);
+    assert!(v.len() >= 15);
     v
 }
 

@@ -15,11 +15,13 @@ pub struct StateSize {
     pub members: usize,
     pub links: usize,
     pub statuses: usize,
+    /// Join-directory records (nodes of other cells SWIM keeps for joiners).
+    pub directory: usize,
 }
 
 impl StateSize {
     pub fn total(&self) -> usize {
-        self.members + self.links + self.statuses
+        self.members + self.links + self.statuses + self.directory
     }
 }
 
@@ -122,6 +124,7 @@ impl Node {
             members: self.membership.view_len(),
             links: self.membership.links().len(),
             statuses: self.dissemination.view_len(),
+            directory: self.membership.directory_len(),
         }
     }
 
@@ -182,5 +185,17 @@ impl Node {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod state_size_tests {
+    use super::StateSize;
+
+    #[test]
+    fn total_counts_the_join_directory() {
+        let size = StateSize { members: 2, links: 3, statuses: 4, directory: 7 };
+        assert_eq!(size.total(), 16);
+        assert_eq!(StateSize::default().directory, 0);
     }
 }

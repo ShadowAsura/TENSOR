@@ -43,6 +43,10 @@ pub trait MembershipRole: Component {
     /// Contacts outside the neighborhood, used only for forwarding jobs.
     /// Empty when the cluster is a single neighborhood.
     fn links(&self) -> &NodeSet;
+    /// Records in the join directory (nodes of other cells), if any.
+    fn directory_len(&self) -> usize {
+        0
+    }
 }
 
 /// Keeps a view of peers' state and answers `LookupRequest`.

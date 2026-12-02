@@ -601,4 +601,98 @@ mod tests {
         let m = cell_members(&a, 8, 0).unwrap();
         assert!(m[&a[0]].contains(&a[0]));
     }
+
+    #[test]
+    fn stable_ring_is_symmetric_for_many_sizes_radii_and_seeds() {
+        for count in [2usize, 3, 4, 5, 9, 17, 30] {
+            for radius in 1..=3usize {
+                for seed in 0..4u64 {
+                    let a = ids(count);
+                    let live = set(&a);
+                    let links = layout(&StableRing::new(radius, seed).unwrap(), &live);
+                    for (n, peers) in &links {
+                        assert!(!peers.contains(n));
+                        assert!(!peers.is_empty());
+                        for q in peers {
+                            assert!(links[q].contains(n), "count={count} radius={radius} seed={seed}");
+                        }
+                    }
+                    let mut seen = set(&[a[0]]);
+                    let mut stack = vec![a[0]];
+                    while let Some(n) = stack.pop() {
+                        for &q in &links[&n] {
+                            if seen.insert(q) {
+                                stack.push(q);
+                            }
+                        }
+                    }
+                    assert_eq!(seen.len(), count);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stable_ring_ignores_whether_the_node_is_in_live() {
+        let a = ids(10);
+        let p = StableRing::new(1, 2).unwrap();
+        let live = set(&a);
+        let without_me: NodeSet = live.iter().copied().filter(|&n| n != a[3]).collect();
+        assert!(eq(&p.neighbors(a[3], &live), &p.neighbors(a[3], &without_me)));
+    }
+
+    #[test]
+    fn a_join_changes_few_links() {
+        let a = ids(13);
+        for seed in 0..5u64 {
+            let p = StableRing::new(1, seed).unwrap();
+            let before = layout(&p, &set(&a[..12]));
+            let after = layout(&p, &set(&a));
+            let changed = before
+                .keys()
+                .filter(|n| {
+                    let want: NodeSet = after[*n].iter().copied().filter(|&x| x != a[12]).collect();
+                    !eq(&before[*n], &want)
+                })
+                .count();
+            assert!(changed <= 6, "seed {seed}: {changed}");
+        }
+    }
+
+    #[test]
+    fn cell_sizes_are_balanced_and_contacts_respect_the_limit() {
+        let a = ids(120);
+        let groups = cell_groups(a.iter().copied(), 6, 1).unwrap();
+        assert_eq!(groups.len(), 6);
+        assert!(groups.values().all(|g| g.len() > 8 && g.len() < 40));
+        for contacts in 1..=3 {
+            let out = cell_contacts(&a, 6, 1, contacts, 1).unwrap();
+            for (n, links) in &out {
+                let mine = cell_of(*n, 6, 1).unwrap();
+                assert!(!links.contains(n));
+                for o in cell_links(mine, 6, 1, 1).unwrap() {
+                    let k = links.iter().filter(|&&m| cell_of(m, 6, 1).unwrap() == o).count();
+                    assert!(k >= 1 && k <= contacts);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cell_links_are_symmetric_for_many_sizes() {
+        for cells in 1..40usize {
+            for radius in 1..=3usize {
+                for seed in 0..3u64 {
+                    let g = graph(cells, radius, seed);
+                    for (c, peers) in g.iter().enumerate() {
+                        assert!(!peers.contains(&c));
+                        assert!(peers.windows(2).all(|w| w[0] < w[1]));
+                        for p in peers {
+                            assert!(g[*p].contains(&c));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

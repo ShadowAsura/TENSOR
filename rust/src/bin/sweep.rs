@@ -11,7 +11,8 @@ use torch::sweep_args::parse_sweep;
 
 const USAGE: &str = "usage: torch-sweep --out DIR [options]
   --designs D...        designs (default: centralized global-gossip gossip periodic sampling beehive;
-                        also cells-gossip cells-periodic cells-sampling cells-beehive)
+                        also cells-gossip cells-periodic cells-sampling cells-beehive
+                        and global-periodic, periodic on a full mesh)
   --placement P         strict | backfill | sia | both (default) | all
   --membership M        static | dynamic | both (default)
   --seeds N             number of seeds (default 30, at least 2)
@@ -152,19 +153,20 @@ fn main() {
         out.display()
     );
     println!(
-        "{:44}{:>8}{:>12}{:>13}{:>10}{:>10}{:>8}",
-        "case", "delay", "completion", "utilization", "rejected", "messages", "KB"
+        "{:44}{:>8}{:>12}{:>13}{:>10}{:>10}{:>8}{:>6}",
+        "case", "delay", "completion", "utilization", "rejected", "messages", "KB", "lost"
     );
     for s in summaries.iter().filter(|s| s.sweep == "baseline") {
         println!(
-            "{:44}{:8.3}{:12.3}{:12.1}%{:10.1}{:10.0}{:8.0}",
+            "{:44}{:8.3}{:12.3}{:12.1}%{:10.1}{:10.0}{:8.0}{:6.1}",
             format!("{} / {} / {}", s.design, s.placement, s.membership),
             s.means["delay"],
             s.means["completion_time"],
             s.means["utilization"] * 100.0,
             s.means["rejected"],
             s.means["messages"],
-            s.means["traffic_bytes"] / 1000.0
+            s.means["traffic_bytes"] / 1000.0,
+            s.means["lost"]
         );
     }
 }

@@ -994,7 +994,17 @@ impl Component for SwimMembership {
     }
 }
 
+impl SwimMembership {
+    /// Nodes of other cells held in the join directory.
+    pub fn directory_count(&self) -> usize {
+        self.directory.values().map(|b| b.len()).sum()
+    }
+}
+
 impl MembershipRole for SwimMembership {
+    fn directory_len(&self) -> usize {
+        self.directory_count()
+    }
     fn view_len(&self) -> usize {
         self.members.len()
     }
