@@ -441,6 +441,11 @@ impl Core {
         self.addresses.get(&self.inner.node_id).cloned().or_else(|| self.node.info.address.clone())
     }
 
+    /// The addresses learned from senders, oldest first.
+    pub fn learned(&self) -> Vec<(NodeId, String)> {
+        self.learned.iter().map(|(id, url)| (*id, url.clone())).collect()
+    }
+
     /// Remember the address a sender gave, to answer it with. A node in
     /// another cell that forwards a job to us, or probes us as a contact, is
     /// not one of our members, so membership cannot say where it is. Senders
