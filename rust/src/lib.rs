@@ -4,6 +4,7 @@
 
 pub mod beehive;
 pub mod clusters;
+pub mod codec;
 pub mod component;
 pub mod dissemination;
 pub mod events;

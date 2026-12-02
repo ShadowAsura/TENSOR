@@ -6,21 +6,25 @@
 //! `wire_size` approximates the Python byte counts. `Job` and `Status`
 //! travel as `Arc`s: cloning a message never deep-copies them.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::ids::{GroupIndex, HandoffId, JobId, NodeId, RequestId, ReservationId};
 use crate::types::{Job, Member, Status};
 
+/// An optional failure reason. (An alias, so serde does not try to borrow it from the input.)
+pub type ReasonField = Option<&'static str>;
+
 macro_rules! messages {
     ($( $(#[$doc:meta])* $name:ident { $( $(#[$fdoc:meta])* $f:ident : $t:ty ),* $(,)? } ),* $(,)?) => {
         $(
             $(#[$doc])*
-            #[derive(Clone, Debug, Serialize)]
+            #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+            #[serde(deny_unknown_fields)]
             pub struct $name { $( $(#[$fdoc])* pub $f : $t ),* }
         )*
 
-        #[derive(Clone, Debug, Serialize)]
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
         #[serde(tag = "type", content = "body")]
         pub enum Message { $( $name($name) ),* }
 
@@ -51,33 +55,45 @@ messages! {
         request_id: RequestId,
         job: Arc<Job>,
         /// The GPU group the policy chose; None lets the worker pick.
+        #[serde(deserialize_with = "crate::codec::required")]
         group: Option<GroupIndex>,
     },
     ReserveReply {
         request_id: RequestId,
         job_id: JobId,
         granted: bool,
+        #[serde(deserialize_with = "crate::codec::required")]
         reservation_id: Option<ReservationId>,
         /// The group actually reserved, when granted.
+        #[serde(deserialize_with = "crate::codec::required")]
         group: Option<GroupIndex>,
         /// Set when not granted.
-        reason: Option<&'static str>,
+        #[serde(deserialize_with = "crate::codec::reason")]
+        reason: ReasonField,
         /// The worker's `Status::order_key()` right after the grant.
+        #[serde(deserialize_with = "crate::codec::required")]
         order_key: Option<(u64, u64)>,
+        #[serde(deserialize_with = "crate::codec::required")]
         status: Option<Arc<Status>>,
     },
     /// Release an unstarted reservation owned by the sender.
     ReleaseRequest { reservation_id: ReservationId },
     ReleaseReply { reservation_id: ReservationId },
     StartRequest { reservation_id: ReservationId },
-    StartReply { reservation_id: ReservationId, started: bool, reason: Option<&'static str> },
+    StartReply {
+        reservation_id: ReservationId,
+        started: bool,
+        #[serde(deserialize_with = "crate::codec::reason")]
+        reason: ReasonField,
+    },
     /// Worker -> the scheduler that started the job.
     JobFinished {
         job_id: JobId,
         reservation_id: ReservationId,
         succeeded: bool,
         order_key: (u64, u64),
-        reason: Option<&'static str>,
+        #[serde(deserialize_with = "crate::codec::reason")]
+        reason: ReasonField,
     },
     /// Worker -> scheduler: these reservations are still running.
     Heartbeat { reservation_ids: Vec<ReservationId> },

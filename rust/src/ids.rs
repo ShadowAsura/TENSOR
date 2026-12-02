@@ -8,7 +8,8 @@
 //! handoffs, probes) are [`Tag`]s: `(creating node, counter)`. No string
 //! formatting on hot paths.
 
-use serde::{Serialize, Serializer};
+use serde::de::{Error as _, Unexpected};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::sync::RwLock;
 
@@ -118,6 +119,13 @@ macro_rules! sym {
         impl Serialize for $name {
             fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { s.serialize_str(self.name()) }
         }
+        /// Interns the string (a trusted cluster's ids live for the whole program).
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+                Ok($name::new(&s))
+            }
+        }
     };
 }
 
@@ -152,7 +160,28 @@ impl Serialize for Tag {
         // Components fold the incarnation into the counter's high bits
         // (`(incarnation << 40) | counter`); print them apart, like the
         // Python ids (`node:incarnation:kind-n`), so wire sizes stay realistic.
-        s.collect_str(&format_args!("{}:{}:{}", self.node, self.n >> 40, self.n & ((1u64 << 40) - 1)))
+        s.collect_str(&format_args!("{}:{}:{}", self.node, self.n >> 40, self.n & Tag::COUNTER_MASK))
+    }
+}
+
+impl Tag {
+    /// Largest counter that fits below the incarnation bits.
+    const COUNTER_MASK: u64 = (1u64 << 40) - 1;
+}
+
+impl<'de> Deserialize<'de> for Tag {
+    /// Inverse of `Serialize`: `"{node}:{incarnation}:{counter}"`.
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Tag, D::Error> {
+        let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+        let bad = || D::Error::invalid_value(Unexpected::Str(&s), &"a tag like \"node:1:7\"");
+        let mut parts = s.rsplitn(3, ':');
+        let counter: u64 = parts.next().and_then(|p| p.parse().ok()).ok_or_else(bad)?;
+        let incarnation: u64 = parts.next().and_then(|p| p.parse().ok()).ok_or_else(bad)?;
+        let node = parts.next().filter(|n| !n.is_empty()).ok_or_else(bad)?;
+        if counter > Tag::COUNTER_MASK || incarnation >= (1 << 24) {
+            return Err(bad());
+        }
+        Ok(Tag::new(NodeId::new(node), (incarnation << 40) | counter))
     }
 }
 

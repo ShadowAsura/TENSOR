@@ -1,12 +1,13 @@
 //! Plain data shared by every component (mirrors `torchsched/types/models.py`).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::ids::{GpuType, GroupIndex, JobId, NodeId};
 
 /// Identical GPUs on one node that a single job may span.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GpuGroup {
     pub gpu_type: GpuType,
     pub count: u32,
@@ -14,7 +15,8 @@ pub struct GpuGroup {
 }
 
 /// Static description of one node's hardware. Cheap to clone.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeSpec {
     pub node_id: NodeId,
     pub gpus: Arc<[GpuGroup]>,
@@ -32,11 +34,14 @@ impl NodeSpec {
 /// A request for whole, homogeneous GPUs on one node, inside one group.
 /// `runtime_by_gpu` keys are exactly the compatible GPU types (a tiny
 /// vector: linear scan beats a map).
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Job {
     pub job_id: JobId,
     pub gpu_count: u32,
     pub min_vram_gb: f64,
+    /// On the wire an object `{"A100": 1.5}`, like Python's mapping.
+    #[serde(with = "runtimes")]
     pub runtime_by_gpu: Vec<(GpuType, f64)>,
 }
 
@@ -55,7 +60,8 @@ impl Job {
 
 /// One worker's resource state at a point in time. Records from the same
 /// node are ordered by `(incarnation, version)`.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Status {
     pub spec: NodeSpec,
     /// `free_gpus[i]` is the number of free GPUs in `spec.gpus[i]`.
@@ -92,7 +98,7 @@ pub struct Assignment {
     pub group: GroupIndex,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MemberState {
     Alive,
@@ -114,12 +120,14 @@ impl MemberState {
 }
 
 /// One node's membership record, ordered by `key()`.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Member {
     pub node_id: NodeId,
     pub boot: u64,
     pub refute: u64,
     pub state: MemberState,
+    #[serde(deserialize_with = "crate::codec::required")]
     pub address: Option<Arc<str>>,
 }
 
@@ -132,5 +140,44 @@ impl Member {
     }
     pub fn live(&self) -> bool {
         matches!(self.state, MemberState::Alive | MemberState::Suspect)
+    }
+}
+
+/// `runtime_by_gpu` as a JSON object, keeping the order of the pairs.
+mod runtimes {
+    use serde::de::{MapAccess, Visitor};
+    use serde::ser::SerializeMap;
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    use crate::ids::GpuType;
+
+    pub fn serialize<S: Serializer>(pairs: &[(GpuType, f64)], s: S) -> Result<S::Ok, S::Error> {
+        let mut map = s.serialize_map(Some(pairs.len()))?;
+        for (gpu, runtime) in pairs {
+            map.serialize_entry(gpu, runtime)?;
+        }
+        map.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(GpuType, f64)>, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Vec<(GpuType, f64)>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object of GPU type to runtime")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut pairs: Vec<(GpuType, f64)> = Vec::new();
+                while let Some((gpu, runtime)) = map.next_entry::<GpuType, f64>()? {
+                    match pairs.iter_mut().find(|(g, _)| *g == gpu) {
+                        Some(entry) => entry.1 = runtime, // the last one wins, as in a dict
+                        None => pairs.push((gpu, runtime)),
+                    }
+                }
+                Ok(pairs)
+            }
+        }
+        d.deserialize_map(V)
     }
 }
