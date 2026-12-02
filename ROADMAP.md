@@ -16,11 +16,14 @@
   between status updates. Rejections carry the worker's current status.
 - **Designs.** Centralized, gossip (on a ring or a full mesh), periodic,
   sampling, and the core Beehive adaptation.
-- **Checked against the legacy code.** The centralized baseline matches
-  legacy job by job. The workload generator and ring layouts match exactly.
-  For every peer-to-peer design, backfill placement matches legacy
-  scheduling delay over 100 paired seeds. See
-  [experiments/README.md](experiments/README.md).
+- **Rust implementation.** The nodes, the simulator and the HTTP runtime are
+  one Rust crate (`torchsched/`), about two orders of magnitude faster than
+  the Python version it replaced. It was checked against that version on
+  seeded workloads: over 200 seeds for every design, with static and
+  dynamic membership, and under crashes at 48 and 96 nodes, the metrics
+  agree within sampling noise. Runs use their own random streams, so
+  individual seeds differ from the old Python runs. The Docker demo and a
+  small AWS cluster run the Rust node.
 - **Deployment.** A Docker image, one cluster config and Compose file for
   every design, and an end-to-end demo that checks completions, released
   GPUs and failed messages.
@@ -31,11 +34,11 @@
   between nodes; worker heartbeats and incarnation checks to rerun jobs
   from crashed workers; restartable nodes (boot-time incarnations over
   HTTP); message loss and crash injection in the simulator; the three
-  legacy demonstration scenarios (`tests/test_scenarios.py`); and
-  `experiments/faults.py` to measure what faults cost. Faults are described
+  demonstration scenarios (`torchsched/tests/scenarios/`); and `torch-sweep
+  --scenario` to measure what faults cost. Faults are described
   by scenario files (crashes, random crashes, partitions, message loss) that
   run both in the simulator and in the Docker demo.
-- **Experiment runner and parameter sweeps.** `experiments/sweep.py` runs
+- **Experiment runner and parameter sweeps.** `torch-sweep` (wrapped by `experiments/sweep.py`) runs
   every design on the same seeded workloads, sweeps staleness, interval,
   sample size and radius one factor at a time, and writes raw rows,
   seed-level confidence intervals, an HTML report and SVG charts for delay,
@@ -52,7 +55,7 @@
   which replaces job heartbeats. Scenarios, the simulator and the Docker
   demo support joins and leaves. A consensus-based membership can be added
   as another `MembershipRole`. Once dynamic membership is trusted, remove
-  the legacy static ring (`ring_with_shortcuts` and fixed-order
+  the static ring (`ring_with_shortcuts` and fixed-order
   `RingForwarding`) and its comparisons.
 
 - **Cells: no node holds the whole cluster.** The cluster is split into

@@ -1,0 +1,314 @@
+//! Experiment runner: case expansion, setup validation, rows and metrics.
+
+use torch::experiments::runner::*;
+
+fn tiny() -> Setup {
+    Setup { jobs: 8, l40_nodes: 1, a100_nodes: 1, ..Setup::default() }
+}
+
+fn sweeps(items: &[(&str, &[f64])]) -> Vec<(String, Vec<f64>)> {
+    items.iter().map(|(n, v)| (n.to_string(), v.to_vec())).collect()
+}
+
+fn one(setup: &Setup, design: &str, membership: &str) -> Case {
+    expand_cases(setup, &[design], &["backfill"], &[], &[membership]).unwrap().remove(0)
+}
+
+#[test]
+fn sweep_expansion_is_one_factor_at_a_time_and_design_specific() {
+    let cases = expand_cases(
+        &tiny(),
+        &DESIGNS,
+        &["backfill"],
+        &sweeps(&[("interval", &[1.0]), ("max_staleness", &[1.0]), ("sample_size", &[3.0]), ("radius", &[2.0])]),
+        &["static"],
+    )
+    .unwrap();
+    assert_eq!(cases.len(), DESIGNS.len() + 3 + 3 + 1 + 4);
+    let varied: Vec<(String, String, f64)> = cases
+        .iter()
+        .filter(|c| c.sweep != "baseline")
+        .map(|c| (c.design.clone(), c.sweep.clone(), c.value.unwrap().as_f64()))
+        .collect();
+    let has = |d: &str, s: &str, v: f64| varied.iter().any(|(a, b, c)| a == d && b == s && *c == v);
+    assert!(!has("centralized", "interval", 1.0));
+    assert!(!has("global-gossip", "sample_size", 3.0));
+    assert!(has("sampling", "sample_size", 3.0));
+    assert!(has("sampling", "radius", 2.0));
+}
+
+#[test]
+fn dynamic_membership_is_swim_for_peers_and_the_registry_for_centralized() {
+    let cases = expand_cases(
+        &tiny(),
+        &["centralized", "gossip"],
+        &["backfill"],
+        &sweeps(&[("radius", &[2.0])]),
+        &["static", "dynamic"],
+    )
+    .unwrap();
+    let got: Vec<(&str, &str, &str)> =
+        cases.iter().map(|c| (c.design.as_str(), c.membership.as_str(), c.sweep.as_str())).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("centralized", "static", "baseline"),
+            ("centralized", "registry", "baseline"),
+            ("gossip", "static", "baseline"),
+            ("gossip", "static", "radius"),
+            ("gossip", "swim", "baseline"),
+            ("gossip", "swim", "radius"),
+        ]
+    );
+    assert!(expand_cases(&tiny(), &DESIGNS, &["strict"], &[], &["raft"]).unwrap_err().contains("unknown membership"));
+}
+
+#[test]
+fn dynamic_membership_runs_complete_without_job_heartbeats() {
+    for design in DESIGNS {
+        let row = simulate(&one(&tiny(), design, "dynamic"), 1, None).unwrap();
+        assert_eq!(row.completed, 8, "{design}");
+        assert_eq!(row.membership, if design == "centralized" { "registry" } else { "swim" });
+        assert_eq!(row.message_counts.get("Heartbeat").copied().unwrap_or(0), 0, "{design}");
+        let probe = if design == "centralized" { "Alive" } else { "Ping" };
+        assert!(row.message_counts.get(probe).copied().unwrap_or(0) > 0, "{design}");
+    }
+}
+
+#[test]
+fn sweep_parameter_names() {
+    assert_eq!(sweep_parameter("max-staleness"), Some("max_staleness"));
+    assert_eq!(sweep_parameter("staleness"), Some("max_staleness"));
+    assert!(is_integer_parameter("sample_size") && !is_integer_parameter("interval"));
+    assert_eq!(sweep_parameter("cell-hops"), Some("cell_hops"));
+    assert_eq!(sweep_parameter("bogus"), None);
+}
+
+#[test]
+fn setup_validation() {
+    let bad = Setup { arrival_rate: f64::INFINITY, ..Setup::default() };
+    assert!(bad.validate().unwrap_err().contains("finite"));
+    let err = Setup { a100_nodes: 0, ..Setup::default() }.validate().unwrap_err();
+    assert!(err.contains("cannot run every workload profile"));
+    Setup { l40_nodes: 0, ..Setup::default() }.validate().unwrap();
+    assert!(Setup { cell_size: 0, ..tiny() }.validate().unwrap_err().contains("cell_size"));
+    assert!(Setup { contacts: 0, ..tiny() }.validate().unwrap_err().contains("contacts"));
+}
+
+#[test]
+fn zero_staleness_is_a_valid_isolated_gossip_baseline() {
+    let setup = Setup { max_staleness: 0.0, ..tiny() };
+    let row = simulate(&one(&setup, "global-gossip", "static"), 2, None).unwrap();
+    assert_eq!(row.completed, 8);
+}
+
+#[test]
+fn simulation_metrics_are_deterministic_and_internally_consistent() {
+    let case = one(&tiny(), "sampling", "static");
+    let first = simulate(&case, 3, None).unwrap();
+    let second = simulate(&case, 3, None).unwrap();
+    assert_eq!(first.to_json(), second.to_json());
+    assert_eq!(first.completed, 8);
+    assert!(0.0 <= first.delay && first.delay <= first.completion_time);
+    assert!(0.0 <= first.p95_delay && first.p95_delay <= first.p95_completion_time);
+    assert!(0.0 < first.utilization && first.utilization <= 1.0);
+    assert!((first.throughput - first.completed as f64 / first.makespan).abs() < 1e-9);
+    assert_eq!(first.messages, first.message_counts.values().sum::<u64>());
+    assert_eq!(first.traffic_bytes, first.message_bytes.values().sum::<u64>());
+}
+
+#[test]
+fn run_cases_preserves_case_order_and_summarizes_seed_means() {
+    let cases = expand_cases(&tiny(), &["centralized"], &["strict", "backfill"], &[], &["static"]).unwrap();
+    let rows = run_cases(&cases, 0, 2, 1, None).unwrap();
+    assert_eq!(rows.iter().map(|r| r.case_index).collect::<Vec<_>>(), vec![0, 0, 1, 1]);
+    let parallel = run_cases(&cases, 0, 2, 4, None).unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+        parallel.iter().map(|r| r.to_json()).collect::<Vec<_>>()
+    );
+    let summaries = summarize(&rows);
+    assert_eq!(summaries.len(), 2);
+    for (index, s) in summaries.iter().enumerate() {
+        let case_rows: Vec<_> = rows.iter().filter(|r| r.case_index == index).collect();
+        assert_eq!(s.seeds, 2);
+        let mean = case_rows.iter().map(|r| r.delay).sum::<f64>() / 2.0;
+        assert!((s.means["delay"] - mean).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn beehive_has_one_distinct_placement_case() {
+    let cases = expand_cases(&tiny(), &["beehive"], &["strict", "backfill"], &[], &["static"]).unwrap();
+    assert_eq!(cases.len(), 1);
+    assert_eq!(cases[0].placement, "beehive");
+}
+
+#[test]
+fn node_sweep_resizes_the_cluster_and_can_scale_the_load() {
+    let setup = Setup::default();
+    let bigger = vary(&setup, "nodes", 48.0);
+    assert_eq!((bigger.l40_nodes, bigger.a100_nodes), (24, 24));
+    assert_eq!((bigger.jobs, bigger.arrival_rate), (100, 5.0));
+    let scaled = vary(&Setup { scale_load: true, ..setup.clone() }, "nodes", 48.0);
+    assert_eq!((scaled.jobs, scaled.arrival_rate), (400, 20.0));
+    assert_eq!(vary(&setup, "latency", 0.1).latency, 0.1);
+}
+
+#[test]
+fn node_sweep_applies_to_every_design_and_skips_the_baseline_size() {
+    let setup = Setup { jobs: 8, l40_nodes: 2, a100_nodes: 2, ..Setup::default() };
+    let cases = expand_cases(&setup, &DESIGNS, &["backfill"], &sweeps(&[("nodes", &[4.0, 8.0])]), &["static"]).unwrap();
+    let swept: Vec<_> = cases.iter().filter(|c| c.sweep == "nodes").collect();
+    let mut designs: Vec<&str> = swept.iter().map(|c| c.design.as_str()).collect();
+    designs.sort();
+    let mut all = DESIGNS.to_vec();
+    all.sort();
+    assert_eq!(designs, all);
+    assert!(swept.iter().all(|c| c.value.unwrap().as_f64() == 8.0 && c.setup.nodes() == 8));
+}
+
+#[test]
+fn runs_report_how_many_records_each_node_holds() {
+    let setup = Setup { jobs: 8, l40_nodes: 3, a100_nodes: 3, ..Setup::default() };
+    let row = |d: &str| simulate(&one(&setup, d, "static"), 0, None).unwrap();
+    let (central, gossip, sampling) = (row("centralized"), row("gossip"), row("sampling"));
+    for r in [&central, &gossip, &sampling] {
+        assert!(0.0 < r.mean_node_state && r.mean_node_state <= r.max_node_state as f64);
+    }
+    assert!(central.max_node_state as f64 > central.mean_node_state);
+    assert_eq!(sampling.max_node_state, 6);
+    assert!(gossip.max_node_state > sampling.max_node_state);
+}
+
+fn cell_setup(nodes: usize) -> Setup {
+    Setup {
+        jobs: 40,
+        arrival_rate: 5.0 * nodes as f64 / 12.0,
+        l40_nodes: nodes / 2,
+        a100_nodes: nodes / 2,
+        forward_hold: 0.1,
+        ..Setup::default()
+    }
+}
+
+#[test]
+fn cell_designs_are_opt_in_and_sized_by_cell_size() {
+    assert!(CELL_DESIGNS.iter().all(|d| !DESIGNS.contains(d) && ALL_DESIGNS.contains(d)));
+    assert_eq!(cell_setup(96).cells(), 12);
+    assert_eq!(Setup { cell_size: 96, ..cell_setup(96) }.cells(), 1);
+    assert_eq!(cell_setup(4).cells(), 1);
+}
+
+#[test]
+fn cell_sweeps_apply_only_to_cell_designs_and_beehive_has_one_placement() {
+    let cases = expand_cases(
+        &tiny(),
+        &["gossip", "cells-gossip", "cells-beehive"],
+        &["strict", "backfill"],
+        &sweeps(&[("cell_size", &[2.0]), ("contacts", &[3.0]), ("radius", &[2.0])]),
+        &["static"],
+    )
+    .unwrap();
+    let varied: Vec<(&str, &str)> =
+        cases.iter().filter(|c| c.sweep != "baseline").map(|c| (c.design.as_str(), c.sweep.as_str())).collect();
+    assert!(!varied.contains(&("gossip", "cell_size")) && !varied.contains(&("gossip", "contacts")));
+    assert!(varied.contains(&("cells-gossip", "cell_size")) && varied.contains(&("cells-beehive", "contacts")));
+    assert!(varied.contains(&("cells-gossip", "radius")));
+    assert!(cases.iter().filter(|c| c.design == "cells-beehive").all(|c| c.placement == "beehive"));
+    assert!(expand_cases(&tiny(), &["cells-centralized"], &["strict"], &[], &["static"])
+        .unwrap_err()
+        .contains("unknown design"));
+}
+
+#[test]
+fn cell_designs_complete_every_job() {
+    for membership in ["static", "dynamic"] {
+        for design in CELL_DESIGNS {
+            let setup = Setup { jobs: 20, l40_nodes: 4, a100_nodes: 4, cell_size: 2, ..Setup::default() };
+            let row = simulate(&one(&setup, design, membership), 0, None).unwrap();
+            assert_eq!((row.completed, row.lost), (20, 0), "{design} {membership}");
+        }
+    }
+}
+
+#[test]
+fn cell_designs_keep_state_flat_as_the_cluster_grows() {
+    let state = |d: &str, n: usize| simulate(&one(&cell_setup(n), d, "static"), 0, None).unwrap().mean_node_state;
+    let (small_ring, big_ring) = (state("gossip", 24), state("gossip", 96));
+    let (small_cells, big_cells) = (state("cells-gossip", 24), state("cells-gossip", 96));
+    assert!(big_ring > 3.0 * small_ring);
+    assert!(big_cells < 1.5 * small_cells);
+    assert!(big_cells < 0.5 * big_ring);
+}
+
+#[test]
+fn cell_hops_defaults_per_design_and_sweep_skips_own_default() {
+    let setup = tiny();
+    let hops: Vec<usize> = CELL_DESIGNS.iter().map(|d| setup.hops_in_cell(d)).collect();
+    assert_eq!(hops, vec![0, 0, 2, 2]);
+    assert_eq!(Setup { cell_hops: Some(5), ..setup.clone() }.hops_in_cell("cells-gossip"), 5);
+    let cases = expand_cases(
+        &setup,
+        &["gossip", "cells-gossip", "cells-sampling"],
+        &["backfill"],
+        &sweeps(&[("cell_hops", &[0.0, 2.0, 4.0])]),
+        &["static"],
+    )
+    .unwrap();
+    let mut varied: Vec<(String, i64)> = cases
+        .iter()
+        .filter(|c| c.sweep != "baseline")
+        .map(|c| (c.design.clone(), c.value.unwrap().as_f64() as i64))
+        .collect();
+    varied.sort();
+    assert_eq!(
+        varied,
+        vec![
+            ("cells-gossip".to_string(), 2),
+            ("cells-gossip".to_string(), 4),
+            ("cells-sampling".to_string(), 0),
+            ("cells-sampling".to_string(), 4)
+        ]
+    );
+}
+
+#[test]
+fn rows_record_the_hops_a_design_used_and_the_split_state() {
+    let setup = Setup { jobs: 8, l40_nodes: 3, a100_nodes: 3, cell_size: 3, ..Setup::default() };
+    let row = |d: &str| simulate(&one(&setup, d, "static"), 0, None).unwrap();
+    let (gossip, cg, cs) = (row("gossip"), row("cells-gossip"), row("cells-sampling"));
+    assert_eq!(gossip.cell_hops, None);
+    assert_eq!((cg.cell_hops, cs.cell_hops), (Some(0), Some(2)));
+    for r in [&gossip, &cg, &cs] {
+        let parts = r.mean_node_members + r.mean_node_links + r.mean_node_statuses + r.mean_node_directory;
+        assert!((parts - r.mean_node_state).abs() < 1e-9);
+    }
+    assert_eq!(cs.mean_node_statuses, 0.0);
+    assert!(cs.mean_node_members > 0.0);
+    assert!(cg.mean_node_statuses > 0.0);
+}
+
+#[test]
+fn csv_has_the_report_columns_and_json_the_row_names() {
+    let row = simulate(&one(&tiny(), "centralized", "static"), 0, None).unwrap();
+    let csv = rows_to_csv(&[row.clone()]);
+    let header = csv.lines().next().unwrap();
+    assert!(header.starts_with("case_index,design,placement,membership,sweep,value,seed,jobs,"));
+    assert!(header.ends_with("mean_node_statuses,mean_node_directory,max_node_directory"));
+    assert_eq!(csv.lines().nth(1).unwrap().split(',').count(), ROW_FIELDS.len());
+    let json = row.to_json();
+    for key in ["message_counts", "message_bytes", "lost", "interrupted", "p95_completion_time", "scale_load"] {
+        assert!(json.get(key).is_some(), "{key}");
+    }
+}
+
+#[test]
+fn global_periodic_pushes_to_everyone_and_costs_more_than_the_ring() {
+    let setup = Setup { jobs: 8, l40_nodes: 3, a100_nodes: 3, ..Setup::default() };
+    let row = |d: &str| simulate(&one(&setup, d, "static"), 0, None).unwrap();
+    let (ring, full) = (row("periodic"), row("global-periodic"));
+    assert_eq!(full.mean_node_statuses, 5.0);
+    assert!(ring.mean_node_statuses < 5.0);
+    assert!(full.messages > ring.messages);
+}

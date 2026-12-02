@@ -13,6 +13,8 @@ stops the node containers, so one set of VMs can run every design:
     python -m deploy.cloud --config deploy/aws/out/cluster.json stop
 
 `deploy.demo --backend ssh` uses `SshControl` to crash and restart nodes.
+This module needs only the standard library; the image it starts holds the
+Rust `torch-node` binary (see torchsched/README.md).
 """
 
 from __future__ import annotations

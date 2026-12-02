@@ -11,6 +11,9 @@
 #
 #   export TORCH_DESIGN=centralized COMPOSE_PROFILES=centralized
 #
+# The demo needs httpx and the `torch-tools` binary, built once with
+#   cargo build --release --manifest-path torchsched/Cargo.toml
+#
 # TORCH_EXECUTION_SCALE (default 0.1) multiplies job runtimes.
 #
 # TORCH_MEMBERSHIP (default static) picks membership: `swim` for the
@@ -46,9 +49,7 @@ x-node: &node
   pull_policy: never
   init: true
   entrypoint:
-    - python
-    - -m
-    - torchsched.runtime.http
+    - torch-node
     - --host=0.0.0.0
     - --port=8000
     - --cluster=${TORCH_CLUSTER:-deploy/cluster.json}
@@ -59,7 +60,7 @@ x-node: &node
     # 127.0.0.1 only, but drop this flag for anything beyond a local demo.
     - --allow-fault-injection
   healthcheck:
-    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+    test: ["CMD", "torch-node", "--healthcheck", "--port=8000"]
     interval: 2s
     timeout: 3s
     start_period: 10s
