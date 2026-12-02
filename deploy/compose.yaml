@@ -11,6 +11,9 @@
 #
 #   export TORCH_DESIGN=centralized COMPOSE_PROFILES=centralized
 #
+# The demo needs httpx and the `torch-tools` binary, built once with
+#   cargo build --release --manifest-path torchsched/Cargo.toml
+#
 # TORCH_EXECUTION_SCALE (default 0.1) multiplies job runtimes.
 #
 # TORCH_MEMBERSHIP (default static) picks membership: `swim` for the

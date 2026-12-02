@@ -21,7 +21,6 @@ COPY deploy/cluster*.json ./deploy/
 RUN useradd --create-home torch
 USER torch
 EXPOSE 8000
-# Same flags as `python -m torchsched.runtime.http`: --cluster, --node,
-# --design, --membership, --execution-scale, --leave-grace,
-# --allow-fault-injection.
+# Flags of `torch-node`: --cluster, --node, --design, --membership,
+# --execution-scale, --leave-grace, --allow-fault-injection.
 ENTRYPOINT ["torch-node", "--host", "0.0.0.0", "--port", "8000"]
