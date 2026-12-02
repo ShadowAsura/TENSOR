@@ -543,31 +543,17 @@ pub fn load_scenario(path: impl AsRef<Path>) -> Result<Scenario> {
     from_json(&text)
 }
 
-/// `Simulator::apply`, as a trait: `sim.rs` already has a private inherent
-/// `apply` (event actions), which an inherent method here would clash with.
-/// Import this trait (`use torch::scenarios::ApplyScenario`) to call
-/// `sim.apply(&scenario, build, grace)`.
-pub trait ApplyScenario {
+impl Simulator {
     /// Inject `scenario`'s faults: schedule its crashes, joins and leaves,
     /// and add its partitions and losses. Resolve random crashes first
     /// ([`Scenario::resolve`]). Joins need `build`, which makes a node from
     /// its spec. Validation errors are returned before anything is scheduled.
-    fn apply(
+    pub fn apply(
         &mut self,
         scenario: &Scenario,
         build: Option<&dyn Fn(&NodeSpec) -> Node>,
         grace: f64,
-    ) -> Result<()>;
-}
-
-impl ApplyScenario for Simulator {
-    fn apply(
-        &mut self,
-        scenario: &Scenario,
-        build: Option<&dyn Fn(&NodeSpec) -> Node>,
-        grace: f64,
-    ) -> Result<()> {
-        if scenario.random_crashes.is_some() {
+    ) -> Result<()> {        if scenario.random_crashes.is_some() {
             return err("resolve the scenario's random crashes first");
         }
         let joined = scenario.joined();

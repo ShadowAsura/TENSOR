@@ -296,7 +296,7 @@ impl Simulator {
                     *self.result.busy_seconds.entry(node).or_insert(0.0) += cost;
                 }
             }
-            self.apply(node, &mut buf);
+            self.apply_actions(node, &mut buf);
             self.buf = buf;
         }
         self.result.end_time = self.now;
@@ -362,7 +362,7 @@ impl Simulator {
         self.pq.push(Queued { time, seq, node, item, timer_token });
     }
 
-    fn apply(&mut self, node_id: NodeId, actions: &mut Vec<Action>) {
+    fn apply_actions(&mut self, node_id: NodeId, actions: &mut Vec<Action>) {
         for action in actions.drain(..) {
             match action {
                 Action::Send { to, msg } => {
