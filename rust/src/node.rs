@@ -32,6 +32,24 @@ pub struct NodeInfo {
     pub address: Option<String>,
 }
 
+impl NodeInfo {
+    /// Build the read-only context handed to a component.
+    pub fn ctx<'a>(
+        &'a self,
+        membership: Option<&'a dyn MembershipRole>,
+        worker: Option<&'a dyn WorkerRole>,
+    ) -> Ctx<'a> {
+        Ctx {
+            spec: &self.spec,
+            incarnation: self.incarnation,
+            seed: self.seed,
+            address: self.address.as_deref(),
+            membership,
+            worker,
+        }
+    }
+}
+
 /// Every node has membership and dissemination. A node without GPU groups
 /// has no worker; a node that never receives jobs has no scheduler.
 ///
@@ -134,14 +152,7 @@ impl Node {
     fn dispatch(&mut self, comp: Comp, event: &Event, now: f64, out: &mut Vec<Action>) {
         let start = out.len();
         let info = &self.info;
-        let ctx = |membership, worker| Ctx {
-            spec: &info.spec,
-            incarnation: info.incarnation,
-            seed: info.seed,
-            address: info.address.as_deref(),
-            membership,
-            worker,
-        };
+        let ctx = |membership, worker| info.ctx(membership, worker);
         match comp {
             Comp::Worker => {
                 if let Some(w) = self.worker.as_mut() {
