@@ -108,7 +108,7 @@ pub fn parameter_applies(parameter: &str, design: &str) -> bool {
 }
 
 pub fn known_parameter(parameter: &str) -> bool {
-    parameter_applies(parameter, "cells-gossip") || parameter_applies(parameter, "centralized")
+    ALL_DESIGNS.iter().any(|d| parameter_applies(parameter, d))
 }
 
 /// Workload, cluster, network, and protocol settings shared by cases.
