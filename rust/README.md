@@ -2,7 +2,7 @@
 
 A Rust port of the `torchsched` package: the same message-driven nodes, a
 deterministic simulator, a sweep tool, and an HTTP runtime that runs one node
-per process. `PORTING.md` has the rules the port follows.
+per process.
 
 ## Build
 
