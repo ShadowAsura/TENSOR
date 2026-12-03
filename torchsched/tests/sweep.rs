@@ -88,16 +88,6 @@ fn sia_is_selectable_by_the_both_and_all_placement_sets() {
 }
 
 #[test]
-fn global_periodic_pushes_to_everyone_and_costs_more_than_the_ring() {
-    let setup = tiny();
-    let run = |d: &str| simulate(&case(&setup, d, "backfill", "static"), 0, None).unwrap();
-    let (ring, all) = (run("periodic"), run("global-periodic"));
-    assert_eq!(all.mean_node_statuses, 5.0);
-    assert!(ring.mean_node_statuses < 5.0);
-    assert!(all.messages > ring.messages);
-}
-
-#[test]
 fn every_job_is_completed_or_lost_under_each_fault_scenario() {
     let scenarios = [
         ("crash", r#"{"random_crashes": {"count": 2}}"#),

@@ -1,21 +1,24 @@
 //! Periodic dissemination: every node pushes its own status to all neighbors.
 
-use super::gossip::{GossipDissemination, PushMode};
+use super::gossip::{GossipDissemination, Spread};
 use crate::interfaces::{Component, Ctx, DisseminationRole};
 use crate::types::events::{Action, Event, EventKind};
 use crate::node::NodeInfo;
 
 /// Navigator-style bounded staleness: every `interval` seconds, send this
-/// node's own status, and nothing else, to every neighbor. Records are never
-/// relayed. Storing, lookups and capacity notices work as in
-/// [`GossipDissemination`], which this wraps.
+/// node's own status, and nothing else, to every neighbor: on a full mesh,
+/// the whole cluster or cell. Records are never relayed. The view, lookups
+/// and capacity notices are those of [`GossipDissemination`], which this wraps.
 pub struct PeriodicDissemination(GossipDissemination);
 
 impl PeriodicDissemination {
     /// `interval` > 0 seconds between pushes; records older than
     /// `max_staleness` (>= 0) are ignored. Panics on invalid arguments.
     pub fn new(info: &NodeInfo, interval: f64, max_staleness: f64) -> Self {
-        PeriodicDissemination(GossipDissemination::with_mode(info, interval, max_staleness, PushMode::Periodic))
+        assert!(interval > 0.0, "interval must be positive");
+        assert!(max_staleness >= 0.0, "max_staleness must be nonnegative");
+        let spread = Spread::Periodic { interval, max_staleness };
+        PeriodicDissemination(GossipDissemination::with_spread(info, spread))
     }
 }
 
@@ -125,7 +128,9 @@ mod tests {
         r.send(Event::Boot, 0.0, true);
         r.recv("b", StatusPush { statuses: vec![record("b", 1, 2, 1.0, 1)] }, 1.0);
         r.recv("c", StatusPush { statuses: vec![record("c", 1, 2, 0.5, 1)] }, 1.0);
-        assert_eq!(lookup(&mut r, 2.0), ["a", "b", "c"]);
+        let mut all = lookup(&mut r, 2.0);
+        all.sort();
+        assert_eq!(all, ["a", "b", "c"]);
         assert_eq!(lookup(&mut r, 3.75), ["a", "b"]);
     }
 

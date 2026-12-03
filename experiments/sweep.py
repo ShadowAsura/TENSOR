@@ -108,7 +108,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add = parser.add_argument
     add("--designs", nargs="+", help="designs to compare (default: every design but "
         "the cell designs cells-gossip, cells-periodic, cells-sampling and "
-        "cells-beehive, and global-periodic, periodic on a full mesh)")
+        "cells-beehive)")
     add("--placement", choices=("strict", "backfill", "sia", "fastest", "random", "both", "all"), default="fastest",
         help="placement policy; both runs strict and backfill (default: fastest)")
     add("--membership", choices=("static", "dynamic", "both"), default="both",
@@ -152,6 +152,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--forward-jitter", type=float,
         help="fraction (0-1) by which each hold varies, uniformly")
     add("--time-limit", type=float)
+    add("--allow-unfinished", action="store_true", default=None,
+        help="report overloaded runs instead of failing (use with --time-limit)")
+    add("--flat-topology", choices=("full", "ring"),
+        help="whom flat gossip, periodic and sampling nodes send to (default full)")
+    add("--fanout", type=int, help="gossip: peers each batch of news goes to (default 3)")
+    add("--rumor-delay", type=float, help="gossip: seconds news is gathered (default 0.01)")
+    add("--sync-interval", type=float,
+        help="gossip: seconds between sends of the whole view (default 30)")
+    add("--beehive-k", type=int, help="flat beehive: neighbors before rewiring (default 20)")
+    add("--rewire", type=float, help="flat beehive: rewiring probability (default 0.1)")
     add("--scenario", type=Path, metavar="FILE",
         help="inject this fault scenario (crashes, partitions, leaves; not joins) "
         "into every run")
@@ -176,8 +186,10 @@ def binary_arguments(args: argparse.Namespace) -> list[str]:
     handled = {"designs", "placement", "membership", "seeds", "first_seed",
                "sweep", "compare_to", "out"}
     for name, value in vars(args).items():
-        if name not in handled and value is not None:
-            out += ["--" + name.replace("_", "-"), str(value)]
+        if name in handled or value is None:
+            continue
+        flag = "--" + name.replace("_", "-")
+        out += [flag] if value is True else [flag, str(value)]
     for sweep in args.sweep:
         out += ["--sweep", sweep]
     return out

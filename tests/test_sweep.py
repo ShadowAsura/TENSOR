@@ -155,14 +155,14 @@ def test_driver_runs_the_real_binary_on_a_tiny_sweep(tmp_path):
     result = subprocess.run(
         [
             sys.executable, "-m", "experiments.sweep", "--out", str(out),
-            "--designs", "centralized", "gossip", "--placement", "backfill",
+            "--designs", "centralized", "periodic", "--placement", "backfill",
             "--membership", "dynamic", "--seeds", "2", "--trace", str(trace),
             "--load", "0.5", "--duration", "5", "--nodes", "6", "--sweep", "interval=1",
         ],
         cwd=ROOT, capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stderr
-    assert "gossip / backfill / swim" in result.stdout
+    assert "periodic / backfill / swim" in result.stdout
     data = json.loads((out / "results.json").read_text())
     assert data["config"]["sweeps"] == {"interval": [1.0]}
     assert data["config"]["memberships"] == ["dynamic"]

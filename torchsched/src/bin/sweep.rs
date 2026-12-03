@@ -10,9 +10,8 @@ use torch::scenarios::load_scenario;
 use torch::experiments::sweep_args::parse_sweep;
 
 const USAGE: &str = "usage: torch-sweep --out DIR [options]
-  --designs D...        designs (default: centralized global-gossip gossip periodic sampling beehive;
-                        also cells-gossip cells-periodic cells-sampling cells-beehive
-                        and global-periodic, periodic on a full mesh)
+  --designs D...        designs (default: centralized gossip periodic sampling beehive;
+                        also cells-gossip cells-periodic cells-sampling cells-beehive)
   --placement P         strict | backfill | sia | fastest (default) | random | both (strict, backfill) | all
   --membership M        static | dynamic | both (default)
   --seeds N             number of seeds (default 30, at least 2)
@@ -35,6 +34,10 @@ const USAGE: &str = "usage: torch-sweep --out DIR [options]
          --max-staleness --retry-interval --radius --sample-size --cell-size --contacts
          --cell-hops --cell-topology full|ring --inner-radius
          --forward-hold --forward-jitter --service-event --service-status --time-limit
+  --flat-topology full|ring (default full): whom flat gossip, periodic and sampling
+  send to; ring uses --radius. --fanout --rumor-delay --sync-interval set gossip,
+  --beehive-k --rewire set flat Beehive's small world
+  --allow-unfinished reports overloaded runs instead of failing (use with --time-limit)
   --forward-hold defaults to 0.1 s; 0 forwards at once
   --service-event defaults to 0.0003 s and --service-status to 0.000005 s (measured on
   a t3.micro); 0 turns either off";
@@ -75,6 +78,10 @@ fn main() {
             }
             continue;
         }
+        if flag == "--allow-unfinished" {
+            setup.allow_unfinished = true;
+            continue;
+        }
         let Some(value) = args.next() else { fail(format!("{flag} needs a value")) };
         let v = value.as_str();
         gave_duration |= flag == "--duration";
@@ -102,6 +109,12 @@ fn main() {
             "--cell-topology" => setup.cell_topology = value.clone(),
             "--inner-radius" => setup.inner_radius = parse(&flag, v),
             "--forward-hold" => setup.forward_hold = parse(&flag, v),
+            "--flat-topology" => setup.flat_topology = value.clone(),
+            "--fanout" => setup.fanout = parse(&flag, v),
+            "--rumor-delay" => setup.rumor_delay = parse(&flag, v),
+            "--sync-interval" => setup.sync_interval = parse(&flag, v),
+            "--beehive-k" => setup.beehive_k = parse(&flag, v),
+            "--rewire" => setup.rewire = parse(&flag, v),
             "--forward-jitter" => setup.forward_jitter = parse(&flag, v),
             "--service-event" => setup.service_event = parse(&flag, v),
             "--service-status" => setup.service_status = parse(&flag, v),

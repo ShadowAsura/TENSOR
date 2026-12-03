@@ -40,10 +40,20 @@ python -m experiments.sweep --out results/sweeps --trace trace.tsv --load 0.9 --
     --sweep sample-size=2,3,4 --sweep radius=1,2,3
 ```
 
-The default compares centralized, global gossip, ring gossip, periodic,
-sampling and Beehive. The first five use `fastest` placement (backfill, taking
-the group with room that runs the job fastest); Beehive uses its own
-local-first scheduling strategy. Each runs on static and dynamic membership. Every case uses the
+The default compares centralized, gossip, periodic, sampling and Beehive. The
+first four use `fastest` placement (backfill, taking the group with room that
+runs the job fastest); Beehive uses its own local-first scheduling strategy.
+Each runs on static and dynamic membership.
+
+**Who sees whom.** Flat designs use a full mesh: gossip and periodic keep every
+node's status, and sampling probes any node. `--flat-topology ring` (with
+`--radius`) limits whom they send to instead, which for periodic and sampling
+also limits what they see. Flat Beehive uses a small world: a ring of
+`--beehive-k` neighbors (default 20) with a share `--rewire` (default 0.1) of
+the edges moved to random nodes. `--fanout` (3), `--rumor-delay` (0.01 s) and
+`--sync-interval` (30 s) set gossip.
+
+Every case uses the
 same workload for a given seed: centralized jobs enter through the
 coordinator, while peer-to-peer jobs enter round-robin over the workers in a
 seeded random order (the Docker demo uses the same order).
@@ -133,8 +143,10 @@ one line per design and membership.
 
 Each `--sweep` is one factor at a time: only that parameter changes while
 the rest stay at their baseline values. Parameters apply only where they
-mean something: interval and staleness to gossip/periodic designs, sample
-size to sampling, and radius to ring-topology designs. Repeat `--sweep` for
+mean something: interval and staleness to periodic designs, fanout,
+rumor-delay and sync-interval to gossip ones, sample size to sampling,
+beehive-k and rewire to flat Beehive, and radius to designs with a ring (flat
+ones with `--flat-topology ring`, and between cells). Repeat `--sweep` for
 several parameters. Values equal to the baseline are not rerun.
 
 ### Target load and warm-up
@@ -156,6 +168,18 @@ python -m experiments.sweep --out results/load --trace trace.tsv \
     --designs centralized gossip cells-gossip --placement backfill \
     --load 0.9 --warmup 30 --sweep nodes=24,96,384
 ```
+
+### Overloaded runs
+
+By default a run in which some job never finishes is an error.
+`--allow-unfinished` reports it instead, usually with `--time-limit`.
+`completed` and `never_started` count the jobs, and `delay_early`,
+`delay_middle` and `delay_late` are the mean delay of the jobs arriving in
+each third of the measured window (a job that never started counts as having
+waited until the end of the run). A design that cannot keep up shows delay
+growing from the first third to the last; `max_node_busy` shows whether a
+node is the bottleneck. When jobs are unfinished, completion times cover only
+the finished ones.
 
 ### Percentiles and request length
 

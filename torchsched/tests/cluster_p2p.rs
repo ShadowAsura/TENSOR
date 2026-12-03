@@ -55,9 +55,7 @@ fn run_gossip(neighborhoods: torch::util::OrdMap<NodeId, torch::interfaces::Node
     let nodes = clusters::gossip(
         &specs,
         static_layout(neighborhoods),
-        &options(PlacementKind::Strict, None, seed),
-        0.5,
-        3.0,
+        &options(PlacementKind::Strict, None, seed), Default::default(),
     )
     .unwrap();
     let mut sim = Simulator::new(nodes, 0.02, 0, None);
@@ -122,7 +120,7 @@ fn run_design(design: &str, seed: u64) -> (torch::util::OrdMap<NodeId, torch::in
     let nodes = match design {
         "periodic" => clusters::periodic(&specs, layout, &opts, 0.5, 3.0),
         "sampling" => clusters::sampling(&specs, layout, &opts, 2, 1.0),
-        "gossip" => clusters::gossip(&specs, layout, &opts, 0.5, 3.0),
+        "gossip" => clusters::gossip(&specs, layout, &opts, Default::default()),
         other => panic!("{other}"),
     }
     .unwrap();
@@ -267,11 +265,10 @@ fn run_forwarding(jobs: &[(Arc<Job>, f64)], forwarding: bool) -> SimResult {
     let ids = node_ids(&specs);
     let seed = 5;
     let fwd = forwarding.then(|| ForwardingSpec::Ring { order: Some(ids.clone()), seed: 0, hold: 0.0, jitter: 0.0 });
-    let nodes = clusters::gossip(
+    let nodes = clusters::periodic(
         &specs,
         static_layout(topology::ring_with_shortcuts(&ids, 1, seed).unwrap()),
-        &options(PlacementKind::Strict, fwd, seed),
-        0.5,
+        &options(PlacementKind::Strict, fwd, seed), 0.5,
         3.0,
     )
     .unwrap();
@@ -323,9 +320,7 @@ fn forward_hold_still_completes_everything() {
             PlacementKind::Backfill,
             Some(ForwardingSpec::Ring { order: Some(ids.clone()), seed: 5, hold: 0.2, jitter: 0.5 }),
             5,
-        ),
-        0.5,
-        3.0,
+        ), Default::default(),
     )
     .unwrap();
     let mut sim = Simulator::new(nodes, 0.02, 0, None);

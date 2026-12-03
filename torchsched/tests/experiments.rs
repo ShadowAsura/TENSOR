@@ -34,7 +34,8 @@ fn sweep_expansion_is_one_factor_at_a_time_and_design_specific() {
         &["static"],
     )
     .unwrap();
-    assert_eq!(cases.len(), DESIGNS.len() + 3 + 3 + 1 + 4);
+    // interval and staleness: periodic; sample size: sampling; radius: three.
+    assert_eq!(cases.len(), DESIGNS.len() + 1 + 1 + 1 + 3);
     let varied: Vec<(String, String, f64)> = cases
         .iter()
         .filter(|c| c.sweep != "baseline")
@@ -42,7 +43,8 @@ fn sweep_expansion_is_one_factor_at_a_time_and_design_specific() {
         .collect();
     let has = |d: &str, s: &str, v: f64| varied.iter().any(|(a, b, c)| a == d && b == s && *c == v);
     assert!(!has("centralized", "interval", 1.0));
-    assert!(!has("global-gossip", "sample_size", 3.0));
+    assert!(!has("gossip", "sample_size", 3.0));
+    assert!(!has("gossip", "interval", 1.0));
     assert!(has("sampling", "sample_size", 3.0));
     assert!(has("sampling", "radius", 2.0));
 }
@@ -119,9 +121,9 @@ fn setup_validation() {
 }
 
 #[test]
-fn zero_staleness_is_a_valid_isolated_gossip_baseline() {
+fn zero_staleness_is_a_valid_isolated_periodic_baseline() {
     let setup = Setup { max_staleness: 0.0, ..tiny() };
-    let row = simulate(&one(&setup, "global-gossip", "static"), 2, None).unwrap();
+    let row = simulate(&one(&setup, "periodic", "static"), 2, None).unwrap();
     assert_eq!(row.completed, row.jobs);
 }
 
@@ -328,13 +330,26 @@ fn csv_has_the_report_columns_and_json_the_row_names() {
 }
 
 #[test]
-fn global_periodic_pushes_to_everyone_and_costs_more_than_the_ring() {
-    let setup = Setup { nodes: 6, ..base() };
-    let row = |d: &str| simulate(&one(&setup, d, "static"), 0, None).unwrap();
-    let (ring, full) = (row("periodic"), row("global-periodic"));
-    assert_eq!(full.mean_node_statuses, 5.0);
-    assert!(ring.mean_node_statuses < 5.0);
-    assert!(full.messages > ring.messages);
+fn flat_designs_see_everyone_unless_given_a_ring() {
+    let setup = Setup { nodes: 12, ..base() };
+    let row = |setup: &Setup, d: &str| simulate(&one(setup, d, "static"), 0, None).unwrap();
+    let ring = Setup { flat_topology: "ring".into(), ..setup.clone() };
+    // Periodic only hears from its neighbors; gossip's news is passed on.
+    assert_eq!(row(&setup, "periodic").mean_node_statuses, 11.0);
+    assert!(row(&ring, "periodic").mean_node_statuses < 11.0);
+    assert_eq!(row(&setup, "gossip").mean_node_statuses, 11.0);
+    assert_eq!(row(&ring, "gossip").mean_node_statuses, 11.0);
+}
+
+#[test]
+fn overloaded_runs_are_reported_when_asked_for() {
+    // Each message takes a second, so nothing keeps up.
+    let slow = Setup { service_event: 1.0, time_limit: 20.0, ..tiny() };
+    assert!(simulate(&one(&slow, "centralized", "static"), 0, None).is_err());
+    let row = simulate(&one(&Setup { allow_unfinished: true, ..slow }, "centralized", "static"), 0, None).unwrap();
+    assert!(row.lost > 0 && row.never_started > 0);
+    let (early, late) = (row.delay_early.unwrap(), row.delay_late.unwrap());
+    assert!(early > 1.0 && late > 0.0);
 }
 
 #[test]

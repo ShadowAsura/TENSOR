@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::clusters::{
+    RumorOptions,
     self, BeehiveOptions, CellTopology, CentralizedMembership, CentralizedOptions, ForwardingSpec, Layout,
     NodeBuilder, PeerOptions, PlacementKind, SwimSetup, TopologyKind,
 };
@@ -21,15 +22,11 @@ use crate::types::{GpuGroup, NodeSpec};
 use crate::util::{FxMap, FxSet};
 use crate::workloads::{ingress_order, load_trace, Arrivals, Replay, Submission, FLEET, FLEET_NODE_GPUS};
 
-pub const DESIGNS: [&str; 6] = ["centralized", "global-gossip", "gossip", "periodic", "sampling", "beehive"];
+pub const DESIGNS: [&str; 5] = ["centralized", "gossip", "periodic", "sampling", "beehive"];
 /// Each runs its base design (the name after "cells-") inside linked cells.
 pub const CELL_DESIGNS: [&str; 4] = ["cells-gossip", "cells-periodic", "cells-sampling", "cells-beehive"];
-pub const GLOBAL_PERIODIC: &str = "global-periodic";
-/// Designs whose neighborhood is every other node.
-pub const FULL_MESH_DESIGNS: [&str; 2] = ["global-gossip", GLOBAL_PERIODIC];
-pub const ALL_DESIGNS: [&str; 11] = [
+pub const ALL_DESIGNS: [&str; 9] = [
     "centralized",
-    "global-gossip",
     "gossip",
     "periodic",
     "sampling",
@@ -38,7 +35,6 @@ pub const ALL_DESIGNS: [&str; 11] = [
     "cells-periodic",
     "cells-sampling",
     "cells-beehive",
-    GLOBAL_PERIODIC,
 ];
 pub const PLACEMENTS: [&str; 5] = ["strict", "backfill", "sia", "fastest", "random"];
 /// What `--placement` runs when not given.
@@ -64,6 +60,11 @@ pub fn sweep_parameter(name: &str) -> Option<&'static str> {
         "max-staleness" | "staleness" => "max_staleness",
         "sample-size" => "sample_size",
         "radius" => "radius",
+        "fanout" => "fanout",
+        "rumor-delay" => "rumor_delay",
+        "sync-interval" => "sync_interval",
+        "beehive-k" => "beehive_k",
+        "rewire" => "rewire",
         "forward-hold" => "forward_hold",
         "forward-jitter" => "forward_jitter",
         "nodes" => "nodes",
@@ -80,7 +81,7 @@ pub fn sweep_parameter(name: &str) -> Option<&'static str> {
 }
 
 pub fn is_integer_parameter(parameter: &str) -> bool {
-    matches!(parameter, "radius" | "sample_size" | "nodes" | "cell_size" | "contacts" | "cell_hops" | "inner_radius")
+    matches!(parameter, "radius" | "fanout" | "beehive_k" | "sample_size" | "nodes" | "cell_size" | "contacts" | "cell_hops" | "inner_radius")
 }
 
 fn is_cell_design(d: &str) -> bool {
@@ -89,25 +90,17 @@ fn is_cell_design(d: &str) -> bool {
 
 /// Whether a sweep parameter means anything for a design.
 pub fn parameter_applies(parameter: &str, design: &str) -> bool {
-    let gossipy = ["global-gossip", GLOBAL_PERIODIC, "gossip", "periodic", "cells-gossip", "cells-periodic"];
-    let forwarding = [
-        "global-gossip",
-        GLOBAL_PERIODIC,
-        "gossip",
-        "periodic",
-        "sampling",
-        "cells-gossip",
-        "cells-periodic",
-        "cells-sampling",
-    ];
+    let base = design.strip_prefix("cells-").unwrap_or(design);
+    let peer = design != "centralized";
     match parameter {
-        "interval" | "max_staleness" => gossipy.contains(&design),
-        "sample_size" => matches!(design, "sampling" | "cells-sampling"),
-        "radius" => matches!(design, "gossip" | "periodic" | "sampling" | "beehive") || is_cell_design(design),
-        "forward_hold" | "forward_jitter" => forwarding.contains(&design),
-        "nodes" | "load" | "latency" | "service_event" | "service_status" => {
-            ALL_DESIGNS.contains(&design)
-        }
+        "interval" | "max_staleness" => base == "periodic",
+        "fanout" | "rumor_delay" | "sync_interval" => base == "gossip",
+        "sample_size" => base == "sampling",
+        "beehive_k" | "rewire" => design == "beehive",
+        // The ring of cells, or the ring of a flat design with ring peers.
+        "radius" => peer && design != "beehive" || design == "cells-beehive",
+        "forward_hold" | "forward_jitter" => peer && base != "beehive",
+        "nodes" | "load" | "latency" | "service_event" | "service_status" => ALL_DESIGNS.contains(&design),
         "cell_size" | "contacts" | "cell_hops" | "inner_radius" => is_cell_design(design),
         _ => false,
     }
@@ -156,6 +149,21 @@ pub struct Setup {
     pub service_event: f64,
     pub service_status: f64,
     pub time_limit: f64,
+    /// Whom a flat gossip, periodic or sampling node sends to: "full" (every
+    /// member) or "ring" (`radius` on each side, with shortcuts).
+    pub flat_topology: String,
+    /// Gossip: neighbors each batch of news goes to, seconds news is gathered
+    /// first, and seconds between sends of the whole view.
+    pub fanout: usize,
+    pub rumor_delay: f64,
+    pub sync_interval: f64,
+    /// Beehive's small world: K neighbors (even) before rewiring, and the
+    /// probability that an edge is rewired.
+    pub beehive_k: usize,
+    pub rewire: f64,
+    /// Report a run whose jobs did not all complete (an overloaded design)
+    /// instead of failing.
+    pub allow_unfinished: bool,
 }
 
 impl Default for Setup {
@@ -185,6 +193,13 @@ impl Default for Setup {
             service_event: 0.0003,
             service_status: 0.000005,
             time_limit: 10_000.0,
+            flat_topology: "full".into(),
+            fanout: RumorOptions::default().fanout,
+            rumor_delay: RumorOptions::default().delay,
+            sync_interval: RumorOptions::default().sync_interval,
+            beehive_k: 20,
+            rewire: 0.1,
+            allow_unfinished: false,
         }
     }
 }
@@ -260,6 +275,18 @@ impl Setup {
             return Err("inner_radius must be at least 1".into());
         }
         CellTopology::parse(&self.cell_topology, self.inner_radius)?;
+        if !matches!(self.flat_topology.as_str(), "full" | "ring") {
+            return Err("flat_topology must be full or ring".into());
+        }
+        if self.fanout < 1 || !(self.rumor_delay >= 0.0 && self.rumor_delay.is_finite()) {
+            return Err("fanout must be positive and rumor_delay finite and nonnegative".into());
+        }
+        if !(self.sync_interval > 0.0 && self.sync_interval.is_finite()) {
+            return Err("sync_interval must be positive and finite".into());
+        }
+        if self.beehive_k < 2 || self.beehive_k % 2 != 0 || !(0.0..=1.0).contains(&self.rewire) {
+            return Err("beehive_k must be even and at least 2, and rewire between 0 and 1".into());
+        }
         Ok(())
     }
 
@@ -423,7 +450,9 @@ pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
         let links = topology::cell_contacts(&ids, cells, setup.radius, setup.contacts, seed)?;
         (Layout::Static { neighborhoods, members: Some(groups), links: Some(links) }, cell_fwd)
     } else if case.membership == "swim" {
-        let topo = if FULL_MESH_DESIGNS.contains(&case.design.as_str()) {
+        let topo = if base == "beehive" {
+            TopologyKind::SmallWorld { reach: setup.beehive_k / 2, rewire: setup.rewire, seed }
+        } else if setup.flat_topology == "full" {
             TopologyKind::FullMesh
         } else {
             TopologyKind::StableRing { radius: setup.radius, seed }
@@ -438,7 +467,11 @@ pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
         // Hashed, as with SWIM: the configured order groups nodes by GPU type,
         // which would make a job walk past every node of the wrong type.
         let order = topology::ring_order(ids.iter().copied(), seed);
-        let neighborhoods = if FULL_MESH_DESIGNS.contains(&case.design.as_str()) {
+        let neighborhoods = if base == "beehive" {
+            let world = topology::SmallWorld::new(setup.beehive_k / 2, setup.rewire, seed)?;
+            let graph = world.graph(ids.iter().copied());
+            ids.iter().map(|id| (*id, graph[id].iter().copied().collect())).collect()
+        } else if setup.flat_topology == "full" {
             topology::full_mesh(&ids)
         } else {
             topology::ring_with_shortcuts(&order, setup.radius, seed)?
@@ -469,10 +502,12 @@ pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
             return Ok(Built { nodes, joiner: dynamic.then(|| expecting(build)) });
         }
         "sampling" => clusters::DisseminationSpec::Sampling { sample_size: setup.sample_size, probe_timeout: 1.0 },
-        "global-gossip" | "gossip" => {
-            clusters::DisseminationSpec::Gossip { interval: setup.interval, max_staleness: setup.max_staleness }
-        }
-        "periodic" | GLOBAL_PERIODIC => {
+        "gossip" => clusters::DisseminationSpec::Gossip(RumorOptions {
+            fanout: setup.fanout,
+            delay: setup.rumor_delay,
+            sync_interval: setup.sync_interval,
+        }),
+        "periodic" => {
             clusters::DisseminationSpec::Periodic { interval: setup.interval, max_staleness: setup.max_staleness }
         }
         _ => return Err(format!("unknown design {:?}", case.design)),
@@ -542,6 +577,12 @@ pub struct Row {
     pub time_limit: f64,
     pub trace_arrivals: String,
     pub parallel_speedup: f64,
+    pub flat_topology: String,
+    pub fanout: usize,
+    pub rumor_delay: f64,
+    pub sync_interval: f64,
+    pub beehive_k: usize,
+    pub rewire: f64,
     pub completed: usize,
     /// Completed jobs the delay and completion times cover.
     pub measured: usize,
@@ -576,6 +617,15 @@ pub struct Row {
     pub retries: usize,
     pub lost: usize,
     pub interrupted: usize,
+    /// Measured arrivals that never began to run, and the mean wait to first
+    /// start by when jobs arrived (thirds of the measured window). A job that
+    /// never started counts as waiting until the run ended, so these are lower
+    /// bounds that grow when a design cannot keep up. Jobs lost with a crashed
+    /// node are left out.
+    pub never_started: usize,
+    pub delay_early: Option<f64>,
+    pub delay_middle: Option<f64>,
+    pub delay_late: Option<f64>,
     pub messages: u64,
     pub traffic_bytes: u64,
     pub max_node_busy: f64,
@@ -593,7 +643,7 @@ pub struct Row {
 }
 
 /// The columns of `rows.csv` (experiments/stats.py `ROW_FIELDS`).
-pub const ROW_FIELDS: [&str; 73] = [
+pub const ROW_FIELDS: [&str; 83] = [
     "case_index",
     "design",
     "placement",
@@ -625,10 +675,20 @@ pub const ROW_FIELDS: [&str; 73] = [
     "time_limit",
     "trace_arrivals",
     "parallel_speedup",
+    "flat_topology",
+    "fanout",
+    "rumor_delay",
+    "sync_interval",
+    "beehive_k",
+    "rewire",
     "completed",
     "measured",
     "lost",
     "interrupted",
+    "never_started",
+    "delay_early",
+    "delay_middle",
+    "delay_late",
     "delay",
     "min_delay",
     "p25_delay",
@@ -790,7 +850,7 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
     }
     let missing: Vec<JobId> = order.iter().copied().filter(|j| !completed.contains_key(j)).collect();
     let kept: Vec<JobId> = if !missing.is_empty() {
-        if scenario.is_none() {
+        if scenario.is_none() && !setup.allow_unfinished {
             return Err(format!(
                 "{}/{} seed {seed}: {} jobs did not complete, first {:?}",
                 case.design,
@@ -803,18 +863,39 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
     } else {
         order.clone()
     };
-    if kept.is_empty() {
+    if kept.is_empty() && !setup.allow_unfinished {
         return Err("no job completed".into());
     }
     // The cluster starts empty, so jobs arriving during the warm-up see
     // unrealistically free GPUs and are left out.
     let measured: Vec<JobId> = kept.iter().copied().filter(|j| arrivals[j] >= setup.warmup).collect();
-    if measured.is_empty() {
+    if measured.is_empty() && !setup.allow_unfinished {
         return Err(format!("no completed job arrived after the {} s warm-up", setup.warmup));
     }
     // To when the job first ran, not when its scheduler heard that it had.
-    let delays: Vec<f64> = measured.iter().map(|j| result.first_starts[j] - arrivals[j]).collect();
-    let completion_times: Vec<f64> = measured.iter().map(|j| completed[j] - arrivals[j]).collect();
+    let mut delays: Vec<f64> = measured.iter().map(|j| result.first_starts[j] - arrivals[j]).collect();
+    let mut completion_times: Vec<f64> = measured.iter().map(|j| completed[j] - arrivals[j]).collect();
+    // Nothing completed (only with `allow_unfinished`): no value, not a panic.
+    if measured.is_empty() {
+        delays.push(f64::NAN);
+        completion_times.push(f64::NAN);
+    }
+    // Over every measured arrival, completed or not.
+    let offered: Vec<JobId> = order
+        .iter()
+        .copied()
+        .filter(|j| arrivals[j] >= setup.warmup && !result.lost_jobs.contains(j))
+        .collect();
+    let never_started = offered.iter().filter(|j| !result.first_starts.contains_key(j)).count();
+    let third = (last_arrival - setup.warmup).max(0.0) / 3.0;
+    let [delay_early, delay_middle, delay_late] = std::array::from_fn(|part| {
+        let waits: Vec<f64> = offered
+            .iter()
+            .filter(|j| (((arrivals[j] - setup.warmup) / third) as usize).min(2) == part)
+            .map(|j| result.first_starts.get(j).copied().unwrap_or(result.end_time) - arrivals[j])
+            .collect();
+        (!waits.is_empty()).then(|| mean(&waits))
+    });
     let groups = length_groups(&workload);
     let by_length = |values: &[f64]| -> [Option<f64>; 3] {
         std::array::from_fn(|group| {
@@ -824,7 +905,7 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
     };
     let [delay_short, delay_medium, delay_long] = by_length(&delays);
     let [completion_time_short, completion_time_medium, completion_time_long] = by_length(&completion_times);
-    let first_arrival = kept.iter().map(|j| arrivals[j]).fold(f64::INFINITY, f64::min);
+    let first_arrival = order.iter().map(|j| arrivals[j]).fold(f64::INFINITY, f64::min);
     let makespan = result.end_time - first_arrival;
     let busy_gpu_seconds: f64 = result.executions.iter().map(|e| e.gpu_count as f64 * (e.end - e.start)).sum();
     let gpu_capacity: u32 = setup.specs().iter().map(|s| s.gpu_count()).sum();
@@ -887,6 +968,12 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         time_limit: setup.time_limit,
         trace_arrivals: setup.trace_arrivals.clone(),
         parallel_speedup: setup.parallel_speedup,
+        flat_topology: setup.flat_topology.clone(),
+        fanout: setup.fanout,
+        rumor_delay: setup.rumor_delay,
+        sync_interval: setup.sync_interval,
+        beehive_k: setup.beehive_k,
+        rewire: setup.rewire,
         completed: completed.len(),
         measured: measured.len(),
         delay: mean(&delays),
@@ -918,6 +1005,10 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         retries,
         lost: missing.len(),
         interrupted,
+        never_started,
+        delay_early,
+        delay_middle,
+        delay_late,
         messages: result.messages.total(),
         traffic_bytes: result.message_bytes.total(),
         max_node_busy,
@@ -946,6 +1037,11 @@ pub fn current_value(setup: &Setup, parameter: &str, design: &str) -> f64 {
         "max_staleness" => setup.max_staleness,
         "sample_size" => setup.sample_size as f64,
         "radius" => setup.radius as f64,
+        "fanout" => setup.fanout as f64,
+        "rumor_delay" => setup.rumor_delay,
+        "sync_interval" => setup.sync_interval,
+        "beehive_k" => setup.beehive_k as f64,
+        "rewire" => setup.rewire,
         "forward_hold" => setup.forward_hold,
         "forward_jitter" => setup.forward_jitter,
         "load" => setup.load,
@@ -968,6 +1064,11 @@ pub fn vary(setup: &Setup, parameter: &str, value: f64) -> Setup {
         "max_staleness" => s.max_staleness = value,
         "sample_size" => s.sample_size = value as usize,
         "radius" => s.radius = value as usize,
+        "fanout" => s.fanout = value as usize,
+        "rumor_delay" => s.rumor_delay = value,
+        "sync_interval" => s.sync_interval = value,
+        "beehive_k" => s.beehive_k = value as usize,
+        "rewire" => s.rewire = value,
         "forward_hold" => s.forward_hold = value,
         "forward_jitter" => s.forward_jitter = value,
         "load" => s.load = value,
@@ -1103,10 +1204,14 @@ pub struct Summary {
     pub means: BTreeMap<&'static str, f64>,
 }
 
-pub const SUMMARY_METRICS: [&str; 41] = [
+pub const SUMMARY_METRICS: [&str; 45] = [
     "completed",
     "lost",
     "interrupted",
+    "never_started",
+    "delay_early",
+    "delay_middle",
+    "delay_late",
     "delay",
     "min_delay",
     "p25_delay",
