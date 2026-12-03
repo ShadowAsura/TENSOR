@@ -13,7 +13,7 @@ const USAGE: &str = "usage: torch-sweep --out DIR [options]
   --designs D...        designs (default: centralized global-gossip gossip periodic sampling beehive;
                         also cells-gossip cells-periodic cells-sampling cells-beehive
                         and global-periodic, periodic on a full mesh)
-  --placement P         strict | backfill | sia | fastest (default) | both (strict, backfill) | all
+  --placement P         strict | backfill | sia | fastest (default) | random | both (strict, backfill) | all
   --membership M        static | dynamic | both (default)
   --seeds N             number of seeds (default 30, at least 2)
   --first-seed N

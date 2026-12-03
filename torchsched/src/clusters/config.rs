@@ -6,7 +6,7 @@
 //! {
 //!   "design": "centralized" | "gossip" | "periodic" | "sampling" | "beehive",
 //!   "seed": 0, "lease_seconds": 30,
-//!   "placement": {"kind": "first-fit" | "sia" | "fastest", "backfill": false},
+//!   "placement": {"kind": "first-fit" | "sia" | "fastest" | "random", "backfill": false},
 //!   "workers": [{"id": "w1", "gpus": [{"gpu_type": "A100", "count": 2, "vram_gb": 80}]}],
 //!   "joiners": [same form as workers],        // dynamic membership only
 //!   "addresses": {"w1": "http://w1:8000"},
@@ -131,6 +131,7 @@ pub fn from_config(config: &Value, include_joiners: bool) -> Result<Vec<Node>> {
         },
         "sia" => PlacementKind::Sia,
         "fastest" => PlacementKind::Fastest,
+        "random" => PlacementKind::Random,
         other => return Err(format!("unknown placement kind {other:?}")),
     };
     let mut workers = specs(config.get("workers"))?;
@@ -662,7 +663,7 @@ mod tests {
         };
         assert!(err(&|c| c["design"] = json!("nope")).contains("unknown design"));
         assert!(err(&|c| c["workers"] = json!([])).contains("at least one worker"));
-        assert!(err(&|c| c["placement"] = json!({"kind": "random"})).contains("unknown placement"));
+        assert!(err(&|c| c["placement"] = json!({"kind": "nonsense"})).contains("unknown placement"));
         assert!(err(&|c| c["gossip"]["topology"] = json!("torus")).contains("unknown topology"));
         assert!(err(&|c| c["gossip"]["topology"] = json!("cells")).contains("cells"));
         assert!(err(&|c| c["gossip"]["forwarding"] = json!("random")).contains("forwarding"));

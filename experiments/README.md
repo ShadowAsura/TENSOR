@@ -54,8 +54,8 @@ records; values much larger than the interval mostly measure the baseline.
 Independent runs
 use every core by default; limit that with `--processes`.
 
-`--placement` selects `strict`, `backfill`, `sia`, `fastest` (default), `both`
-(strict and backfill) or `all`. Beehive always uses its own policy. Sia's
+`--placement` selects `strict`, `backfill`, `sia`, `fastest` (default), `random`
+(adapted from OpenTela's routing), `both` (strict and backfill) or `all`. Beehive always uses its own policy. Sia's
 solver has no search limit and is slow on large clusters. For example:
 
 ```sh

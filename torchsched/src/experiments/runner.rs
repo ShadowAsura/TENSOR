@@ -40,7 +40,7 @@ pub const ALL_DESIGNS: [&str; 11] = [
     "cells-beehive",
     GLOBAL_PERIODIC,
 ];
-pub const PLACEMENTS: [&str; 4] = ["strict", "backfill", "sia", "fastest"];
+pub const PLACEMENTS: [&str; 5] = ["strict", "backfill", "sia", "fastest", "random"];
 /// What `--placement` runs when not given.
 pub const DEFAULT_PLACEMENT: &str = "fastest";
 /// What `--placement both` runs.
@@ -373,6 +373,7 @@ fn placement_kind(name: &str) -> PlacementKind {
     match name {
         "sia" => PlacementKind::Sia,
         "fastest" => PlacementKind::Fastest,
+        "random" => PlacementKind::Random,
         "backfill" => PlacementKind::Backfill,
         _ => PlacementKind::Strict,
     }

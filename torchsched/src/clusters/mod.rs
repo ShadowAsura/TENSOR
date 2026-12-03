@@ -28,6 +28,7 @@ use crate::membership::static_::StaticMembership;
 use crate::membership::swim::{CellsConfig, SwimConfig, SwimMembership};
 use crate::node::{Node, NodeInfo};
 use crate::placement::fastest_fit::FastestFit;
+use crate::placement::random::RandomFit;
 use crate::placement::first_fit::FirstFit;
 use crate::placement::sia::SiaPlacement;
 use crate::scheduler::{Scheduler, SchedulerConfig};
@@ -35,7 +36,7 @@ use crate::topology::{
     cell_groups, cell_links, cell_of, node_contacts, ring_order, ring_with_shortcuts, FullMesh, StableRing,
 };
 use crate::types::NodeSpec;
-use crate::util::{ord_set, FxSet, OrdMap};
+use crate::util::{ord_set, FxSet, OrdMap, Rng};
 use crate::worker::{Worker, WorkerConfig};
 
 pub type NodeSet = crate::interfaces::NodeSet;
@@ -129,15 +130,22 @@ pub enum PlacementKind {
     Sia,
     /// Backfill, taking the group that runs the job fastest.
     Fastest,
+    /// Backfill, on a node picked at random among those with room.
+    Random,
 }
 
 impl PlacementKind {
-    pub fn make(self) -> Box<dyn PlacementPolicy> {
+    /// The policy for the scheduler on `info`'s node.
+    pub fn make(self, info: &NodeInfo) -> Box<dyn PlacementPolicy> {
         match self {
             PlacementKind::Strict => Box::new(FirstFit::new(false)),
             PlacementKind::Backfill => Box::new(FirstFit::new(true)),
             PlacementKind::Sia => Box::new(SiaPlacement::new()),
             PlacementKind::Fastest => Box::new(FastestFit),
+            PlacementKind::Random => {
+                let parts = [info.spec.node_id.hash(), info.incarnation];
+                Box::new(RandomFit::new(Rng::seeded(info.seed, &parts, "random-placement")))
+            }
         }
     }
 }
@@ -328,7 +336,7 @@ pub fn centralized(
         let info = info(&coordinator_spec, incarnation, seed, &addresses);
         let scheduler = Scheduler::new(
             &info,
-            placement.make(),
+            placement.make(&info),
             None,
             SchedulerConfig { heartbeat_timeout: if registry { None } else { Some(3.0) }, ..SchedulerConfig::default() },
         );
@@ -425,7 +433,7 @@ fn make_scheduler(
     };
     Ok(Box::new(Scheduler::new(
         info,
-        spec.placement.make(),
+        spec.placement.make(info),
         forwarding,
         SchedulerConfig {
             retry_interval: Some(spec.retry_interval),

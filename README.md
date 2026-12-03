@@ -48,6 +48,10 @@ config's default remains first fit;
 `{"backfill": true}` continues to select first-fit backfill.
 `{"kind": "fastest"}` backfills too, but gives each job the GPU group in view
 that runs it fastest, without waiting for a faster one to free up.
+`{"kind": "random"}` is adapted from OpenTela's default request routing: it
+backfills too, and picks a node uniformly at random among those in view with
+room for the job, ignoring GPU speed and how much is free. OpenTela itself picks
+among the nodes serving the requested model and queues requests there.
 
 Every design tolerates lost messages and crashed nodes:
 

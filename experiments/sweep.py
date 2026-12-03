@@ -55,7 +55,7 @@ from experiments.stats import (
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_HINT = "cargo build --release --manifest-path torchsched/Cargo.toml"
 BOTH_PLACEMENTS = ("strict", "backfill")
-ALL_PLACEMENTS = ("strict", "backfill", "sia", "fastest")
+ALL_PLACEMENTS = ("strict", "backfill", "sia", "fastest", "random")
 MEMBERSHIPS = ("static", "dynamic")
 
 
@@ -109,7 +109,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--designs", nargs="+", help="designs to compare (default: every design but "
         "the cell designs cells-gossip, cells-periodic, cells-sampling and "
         "cells-beehive, and global-periodic, periodic on a full mesh)")
-    add("--placement", choices=("strict", "backfill", "sia", "fastest", "both", "all"), default="fastest",
+    add("--placement", choices=("strict", "backfill", "sia", "fastest", "random", "both", "all"), default="fastest",
         help="placement policy; both runs strict and backfill (default: fastest)")
     add("--membership", choices=("static", "dynamic", "both"), default="both",
         help="static membership, dynamic (SWIM for peer-to-peer designs, the "
