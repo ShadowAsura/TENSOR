@@ -22,18 +22,45 @@ performance.
 | Resource | Purpose |
 | --- | --- |
 | VPC, one subnet in one AZ | the cluster network; nodes talk over fixed private IPs |
-| security group | SSH and the node API (port 8000) from `operator_cidr` and from the cluster only |
+| security group | SSH from `operator_cidr`; the HTTPS API (8443) from `operator_cidr` and `api_cidrs`; certificate validation (80) from anywhere; plain HTTP (8000) between nodes only |
 | ECR repository | the node image |
 | IAM role | lets VMs pull from ECR |
 | one VM per worker in `workers.json`, plus 1 | the workers, plus a coordinator that only the centralized design runs |
 | `out/cluster.json` | the config for the tools below, with each node's SSH and public addresses |
 
-The node API uses a shared bearer token from `TORCH_AUTH_TOKEN`; generate
-one before launching (quote it if it contains `$` or other shell-special characters)
-and keep `operator_cidr` to your own address
-(Terraform refuses `0.0.0.0/0`). The token authenticates requests but plain
-HTTP does not encrypt them, so keep the deployment private and destroy the
-cluster when done.
+## Security
+
+* **HTTPS from outside.** Each VM runs [Caddy](https://caddyserver.com), which
+  serves the node's API on port 8443 with a Let's Encrypt certificate for the
+  VM's public IP, so clients need no extra CA file. These certificates last
+  about six days; Caddy renews them, which needs port 80 to stay open.
+* **Plain HTTP inside.** Nodes talk to each other on port 8000 over private
+  addresses, unencrypted. Anything inside the VPC is trusted.
+* **Two tokens.** Every request except `/health` needs one.
+  `TORCH_AUTH_TOKEN` is for users: submit jobs and read status and metrics.
+  `TORCH_ADMIN_TOKEN` also allows `/leave`, `/faults` and `/messages` (which
+  nodes use with each other). Generate both before launching, and give users
+  only the first. Without an admin token, the user token allows everything. To
+  revoke a token, launch again with a new one.
+* **Public access is opt-in.** `-var public_api=true` opens 8443 to everyone,
+  and `launch` then requires the admin token. There is no rate limit, so use it
+  for short demonstrations only. Apply it after launching with both tokens.
+* **Addresses are public.** Certificates are recorded in public transparency
+  logs, so expect the nodes' IPs to be discovered. Keep `operator_cidr` and
+  `api_cidrs` narrow.
+
+Someone who only uses the API needs their address in `api_cidrs` (unless the API
+is public), the user token and
+a node's `published` URL from `out/cluster.json`, but no SSH key:
+
+```sh
+curl -H "Authorization: Bearer $TORCH_AUTH_TOKEN" https://<public IP>:8443/metrics
+```
+
+A VM's public IP changes if you stop and start the instance, and its
+certificate and `out/cluster.json` no longer match; replace the VM with
+`terraform apply -replace='aws_instance.node["<id>"]'`. Destroy the cluster
+when done.
 
 The workers are those `torch-sweep` simulates for 12 nodes (3 T4, 3 A10G,
 2 L40S, 2 A100, 1 H100, 1 B200). For another size, regenerate the list and
@@ -70,8 +97,30 @@ Centralized is the same either way.
 
 ## Run
 
+From the repository root:
+
+```sh
+deploy/aws/up.sh      # Terraform, image push and launch (--design gossip)
+deploy/aws/down.sh    # destroy everything
+```
+
+`up.sh` creates the SSH key (`~/.ssh/torch_aws`) and both tokens (in
+`deploy/aws/out/`) if they are missing, and allows SSH from this machine's
+public IP. It passes its arguments to `deploy.cloud launch`, for example
+`up.sh --design centralized`. Put Terraform settings in
+`deploy/aws/out/run.tfvars`, so that both scripts use them:
+
+```
+public_api = true
+region     = "us-east-1"
+```
+
+Do not change `region` while a cluster exists. To run the steps by hand
+instead:
+
 ```sh
 export TORCH_AUTH_TOKEN=$(openssl rand -hex 32)
+export TORCH_ADMIN_TOKEN=$(openssl rand -hex 32)
 cd deploy/aws
 terraform init
 terraform apply -var operator_cidr="$(curl -s https://checkip.amazonaws.com)/32" \
@@ -90,7 +139,9 @@ python -m deploy.demo --backend ssh --ssh-key $KEY --cluster $CFG --design gossi
     --results results/aws/gossip-s1.json
 ```
 
-`launch` waits for every VM to finish its setup first. Use
+`launch` pulls the latest pushed image, so after changing the code run
+`./push-image.sh` and then `launch` again. It waits for every VM to finish its setup first, including its
+certificate (if it times out, see `sudo docker logs torch-proxy` on the VM). Use
 `--execution-scale 1` for anything you compare with the simulator: times are
 wall-clock seconds, so a scaled run is not comparable. Add
 `--membership swim` to both commands for dynamic membership.

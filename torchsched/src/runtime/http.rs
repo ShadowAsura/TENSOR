@@ -13,6 +13,7 @@
 //! `/metrics`, `/health`, and, when fault injection is on, `PUT /faults`
 //! (also `POST`). Every endpoint except `/health` requires the configured
 //! bearer token; `/health` stays public so orchestration can check liveness.
+//! With an admin token as well, `/messages`, `/leave` and `/faults` require it.
 //!
 //! A node leaves gracefully on `POST /leave`, or when the process is asked
 //! to stop (SIGTERM, as from `docker compose stop`): it handles `Leave`,
@@ -69,6 +70,10 @@ pub struct Options {
     /// Shared bearer token required on every endpoint except `/health`.
     /// Nodes also present it on node-to-node `/messages` requests.
     pub auth_token: Option<String>,
+    /// If set, `/messages`, `/leave` and `/faults` require this token instead,
+    /// and nodes present it to each other. It works everywhere `auth_token`
+    /// does.
+    pub admin_token: Option<String>,
 }
 
 impl std::fmt::Debug for Options {
@@ -80,6 +85,7 @@ impl std::fmt::Debug for Options {
             .field("leave_grace", &self.leave_grace)
             .field("learned_limit", &self.learned_limit)
             .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .field("admin_token", &self.admin_token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -93,6 +99,7 @@ impl Default for Options {
             leave_grace: 2.0,
             learned_limit: 256,
             auth_token: None,
+            admin_token: None,
         }
     }
 }
@@ -191,6 +198,14 @@ impl Runtime {
         }
         if let Some(token) = &options.auth_token {
             validate_token(token)?;
+        }
+        if let Some(admin) = &options.admin_token {
+            validate_token(admin)?;
+            match &options.auth_token {
+                None => return Err("admin_token needs an auth_token".into()),
+                Some(token) if token == admin => return Err("admin_token must differ from auth_token".into()),
+                Some(_) => {}
+            }
         }
         let client = reqwest::Client::builder()
             .timeout(options.timeout)
@@ -515,21 +530,45 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
+/// Let in a request that carries the user or the admin token.
 fn require_auth(rt: &Runtime, headers: &HeaderMap) -> Result<(), Response> {
-    let Some(expected) = &rt.0.options.auth_token else {
-        return Ok(());
-    };
-    let authenticated = bearer_token(headers).is_some_and(|token| constant_time_eq(expected, token));
-    if authenticated {
+    let options = &rt.0.options;
+    if options.auth_token.is_none() || carries(headers, &options.auth_token) || carries(headers, &options.admin_token) {
         Ok(())
     } else {
-        Err((
-            StatusCode::UNAUTHORIZED,
-            [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
-            Json(json!({"detail": "missing or invalid bearer token"})),
-        )
-            .into_response())
+        Err(unauthorized())
     }
+}
+
+/// Let in a request that may control the cluster: the admin token if one is
+/// configured, and otherwise whatever `require_auth` accepts.
+fn require_admin(rt: &Runtime, headers: &HeaderMap) -> Result<(), Response> {
+    let options = &rt.0.options;
+    if options.admin_token.is_none() {
+        require_auth(rt, headers)
+    } else if carries(headers, &options.admin_token) {
+        Ok(())
+    } else if carries(headers, &options.auth_token) {
+        Err(error(StatusCode::FORBIDDEN, "this needs the admin token"))
+    } else {
+        Err(unauthorized())
+    }
+}
+
+fn carries(headers: &HeaderMap, expected: &Option<String>) -> bool {
+    match (bearer_token(headers), expected) {
+        (Some(token), Some(expected)) => constant_time_eq(expected, token),
+        _ => false,
+    }
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
+        Json(json!({"detail": "missing or invalid bearer token"})),
+    )
+        .into_response()
 }
 
 fn count(stats: &Mutex<Stats>, pick: impl FnOnce(&mut Stats) -> &mut Counter, kind: &'static str, by: u64) {
@@ -569,7 +608,7 @@ async fn send_message(inner: Arc<Inner>, to: NodeId, msg: Message, url: Option<S
         .post(format!("{url}/messages"))
         .header("content-type", "application/json")
         .header(SENDER_HEADER, me.name());
-    if let Some(token) = &inner.options.auth_token {
+    if let Some(token) = inner.options.admin_token.as_ref().or(inner.options.auth_token.as_ref()) {
         request = request.header(AUTHORIZATION_HEADER, format!("Bearer {token}"));
     }
     if let Some(own) = own {
@@ -611,7 +650,7 @@ async fn health(State(rt): State<Runtime>) -> Json<Value> {
 }
 
 async fn receive(State(rt): State<Runtime>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err(response) = require_auth(&rt, &headers) {
+    if let Err(response) = require_admin(&rt, &headers) {
         return response;
     }
     if rt.left() {
@@ -657,7 +696,7 @@ async fn submit(State(rt): State<Runtime>, headers: HeaderMap, body: Bytes) -> R
 /// Leave the cluster gracefully. The node stops handling events
 /// `leave_grace` seconds later; the process keeps serving reads.
 async fn leave(State(rt): State<Runtime>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_auth(&rt, &headers) {
+    if let Err(response) = require_admin(&rt, &headers) {
         return response;
     }
     if !rt.left() {
@@ -747,7 +786,7 @@ fn parse_faults(body: &[u8]) -> Result<(Vec<MessageLoss>, Option<u64>), String> 
 /// each loss as in a scenario file, with times on this node's wall clock.
 /// Only when the node runs with fault injection enabled.
 async fn faults(State(rt): State<Runtime>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err(response) = require_auth(&rt, &headers) {
+    if let Err(response) = require_admin(&rt, &headers) {
         return response;
     }
     if !rt.fault_injection() {

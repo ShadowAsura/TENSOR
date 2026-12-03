@@ -1,6 +1,6 @@
 #!/bin/bash
-# First-boot setup for a TORCH node VM: Docker, the cluster config and the
-# node image. Starting the node is left to `python -m deploy.cloud launch`,
+# First-boot setup for a TORCH node VM: Docker, the cluster config, the HTTPS
+# proxy and the node image. Starting the node is left to `python -m deploy.cloud launch`,
 # so one set of VMs can run every design.
 set -euxo pipefail
 exec > >(tee /var/log/torch-setup.log) 2>&1
@@ -12,6 +12,33 @@ systemctl enable --now docker
 mkdir -p /etc/torch
 echo '${cluster_gz_b64}' | base64 -d | gunzip > /etc/torch/cluster.json
 
+# Caddy serves the node's API over HTTPS on 8443, with a Let's Encrypt
+# certificate for this VM's public IP that it renews itself. Those last about
+# six days and need the "shortlived" profile.
+imds=$(curl -sf -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
+public_ip=$(curl -sf -H "X-aws-ec2-metadata-token: $imds" http://169.254.169.254/latest/meta-data/public-ipv4)
+cat > /etc/torch/Caddyfile <<CADDY
+{
+	admin off
+	auto_https disable_redirects
+	# clients that connect to an IP address send no server name
+	default_sni $public_ip
+}
+https://$public_ip:8443 {
+	tls {
+		issuer acme {
+			dir ${acme_directory}
+			profile shortlived
+			disable_tlsalpn_challenge
+		}
+	}
+	reverse_proxy 127.0.0.1:8000
+}
+CADDY
+docker run -d --name torch-proxy --restart unless-stopped --network host \
+  -v /etc/torch/Caddyfile:/etc/caddy/Caddyfile:ro -v torch-proxy-data:/data \
+  public.ecr.aws/docker/library/caddy:2.11
+
 login() {
   aws ecr get-login-password --region ${region} | docker login --username AWS --password-stdin ${registry}
 }
@@ -20,5 +47,11 @@ login() {
 until login && docker pull ${image}; do
   echo "image not available yet; retrying"
   sleep 15
+done
+
+# Ready means HTTPS works too, so wait for the certificate.
+until docker exec torch-proxy sh -c 'ls /data/caddy/certificates/*/*/*.crt'; do
+  echo "no certificate yet; see: docker logs torch-proxy"
+  sleep 5
 done
 touch /etc/torch/ready

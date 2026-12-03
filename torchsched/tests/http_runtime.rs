@@ -213,7 +213,7 @@ async fn sleep(seconds: f64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bearer_token_protects_the_http_api_and_node_messages() {
     let mut setup = Setup::default();
-    setup.options.auth_token = Some("$2a$10$abcdefghijklmnopqrstuu9Qn1fMwDYWC/M4/MaPAj6qJUkJ/BCW".into());
+    setup.options.auth_token = Some("test-only$not$a$secret".into());
     let cluster = Cluster::start(centralized(), setup).await;
     let unauthenticated = reqwest::Client::new();
 
@@ -237,6 +237,38 @@ async fn bearer_token_protects_the_http_api_and_node_messages() {
     // The cluster test client carries the configured bearer token, and the
     // runtime adds the same token to node-to-node /messages requests.
     assert_eq!(cluster.submit("coordinator", &simple_job("j0")).await, 202);
+    cluster.wait_for_completions(1).await;
+    cluster.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_admin_token_guards_cluster_control() {
+    let (user, admin) = ("test-only-user-token", "test-only-admin-token");
+    let mut setup = Setup::default();
+    setup.options.fault_injection = true;
+    setup.options.auth_token = Some(user.into());
+    setup.options.admin_token = Some(admin.into());
+    let cluster = Cluster::start(centralized(), setup).await;
+    let client = reqwest::Client::new();
+    let url = cluster.url("coordinator");
+
+    for path in ["/messages", "/leave", "/faults"] {
+        let refused = client.post(format!("{url}{path}")).bearer_auth(user).send().await.unwrap();
+        assert_eq!(refused.status(), 403, "{path} with the user token");
+        let anonymous = client.post(format!("{url}{path}")).send().await.unwrap();
+        assert_eq!(anonymous.status(), 401, "{path} without a token");
+    }
+    let faults = client.put(format!("{url}/faults")).bearer_auth(admin).body(r#"{"losses": []}"#).send().await.unwrap();
+    assert_eq!(faults.status(), 200);
+    for token in [user, admin] {
+        let metrics = client.get(format!("{url}/metrics")).bearer_auth(token).send().await.unwrap();
+        assert_eq!(metrics.status(), 200);
+    }
+
+    // A user can submit, and the nodes reach each other with the admin token.
+    let submitted = client.post(format!("{url}/jobs")).bearer_auth(user).json(&simple_job("j0")).send().await.unwrap();
+    assert_eq!(submitted.status(), 202);
+    // The cluster test client sends the user token, which may read metrics.
     cluster.wait_for_completions(1).await;
     cluster.stop();
 }

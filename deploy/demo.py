@@ -281,7 +281,9 @@ def new_client() -> httpx.Client:
     reuses one just as it closes fails with "Server disconnected".
     """
     headers = {}
-    if token := os.environ.get("TORCH_AUTH_TOKEN"):
+    # The demo injects faults and makes nodes leave, which takes the admin
+    # token on clusters that have one.
+    if token := os.environ.get("TORCH_ADMIN_TOKEN") or os.environ.get("TORCH_AUTH_TOKEN"):
         headers["Authorization"] = f"Bearer {token}"
     return httpx.Client(timeout=5, limits=httpx.Limits(max_keepalive_connections=0), headers=headers)
 
@@ -321,12 +323,16 @@ def counters(client: httpx.Client, url: str) -> dict[str, Counter]:
     One node's messages sent, bytes sent, send failures and injected drops,
     by kind.
     """
-    metrics = client.get(f"{url}/metrics").json()
+    response = client.get(f"{url}/metrics")
+    response.raise_for_status()
+    metrics = response.json()
     return {key: Counter(metrics[key]) for key in COUNTERS}
 
 
 def node_observations(client: httpx.Client, url: str) -> list[dict]:
-    return client.get(f"{url}/observations").json()["observations"]
+    response = client.get(f"{url}/observations")
+    response.raise_for_status()
+    return response.json()["observations"]
 
 
 class ScenarioRunner:

@@ -7,15 +7,50 @@ variable "region" {
 variable "operator_cidr" {
   description = <<-EOT
     Your public IP as a CIDR, for example "203.0.113.7/32". Only this address can
-    reach SSH (22) and the nodes' HTTP API (8000) from outside the cluster. The
-    nodes use bearer-token authentication, but plain HTTP is unencrypted, so never use 0.0.0.0/0.
+    reach SSH (22) from outside the cluster, and it can reach the nodes' HTTPS API
+    (8443).
   EOT
   type        = string
 
   validation {
     condition     = var.operator_cidr != "0.0.0.0/0"
-    error_message = "The node API uses plain HTTP bearer tokens; restrict it to your own address."
+    error_message = "SSH and the node API must be restricted to your own address."
   }
+}
+
+variable "api_cidrs" {
+  description = <<-EOT
+    More addresses that may use the nodes' HTTPS API (8443) but not SSH, for
+    people who submit jobs without operating the cluster.
+  EOT
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = !contains(var.api_cidrs, "0.0.0.0/0")
+    error_message = "To open the API to everyone, set public_api = true instead."
+  }
+}
+
+variable "public_api" {
+  description = <<-EOT
+    Open the HTTPS API (8443) to the whole internet. The tokens are then its only
+    protection, and `deploy.cloud launch` requires TORCH_ADMIN_TOKEN. SSH stays
+    restricted to `operator_cidr`.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "acme_directory" {
+  description = <<-EOT
+    Where the nodes get their TLS certificates. For repeated test deployments,
+    Let's Encrypt's staging directory
+    (https://acme-staging-v02.api.letsencrypt.org/directory) has looser rate
+    limits, but clients do not trust its certificates.
+  EOT
+  type        = string
+  default     = "https://acme-v02.api.letsencrypt.org/directory"
 }
 
 variable "ssh_public_key_path" {
