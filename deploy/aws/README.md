@@ -28,8 +28,11 @@ performance.
 | one VM per worker in `workers.json`, plus 1 | the workers, plus a coordinator that only the centralized design runs |
 | `out/cluster.json` | the config for the tools below, with each node's SSH and public addresses |
 
-The node API has **no authentication**. Keep `operator_cidr` to your own
-address (Terraform refuses `0.0.0.0/0`), and destroy the cluster when done.
+The node API uses a shared bearer token from `TORCH_AUTH_TOKEN`; generate
+one before launching and keep `operator_cidr` to your own address
+(Terraform refuses `0.0.0.0/0`). The token authenticates requests but plain
+HTTP does not encrypt them, so keep the deployment private and destroy the
+cluster when done.
 
 The workers are those `torch-sweep` simulates for 12 nodes (3 T4, 3 A10G,
 2 L40S, 2 A100, 1 H100, 1 B200). For another size, regenerate the list and
@@ -67,6 +70,7 @@ Centralized is the same either way.
 ## Run
 
 ```sh
+export TORCH_AUTH_TOKEN=$(openssl rand -hex 32)
 cd deploy/aws
 terraform init
 terraform apply -var operator_cidr="$(curl -s https://checkip.amazonaws.com)/32" \

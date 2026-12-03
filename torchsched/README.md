@@ -44,12 +44,15 @@ sweeps, fault scenarios).
 ## `torch-node`: one node as an HTTP service
 
 ```sh
+export TORCH_AUTH_TOKEN=$(openssl rand -hex 32)
 torch-node --cluster deploy/cluster.json --design gossip --node t4-1 --port 8101
 ```
 
 Flags: `--cluster`,
 `--node`, `--design`, `--membership static|swim|registry`, `--host`,
-`--port`, `--execution-scale`, `--leave-grace`, `--allow-fault-injection`.
+`--port`, `--execution-scale`, `--leave-grace`, `--allow-fault-injection`,
+`--auth-token` (prefer the `TORCH_AUTH_TOKEN` environment variable) and
+`--allow-insecure-no-auth` (explicit local-testing escape hatch).
 `--healthcheck [--port N]` asks a node on this host whether it is up (exit
 code 0 or 1; used by the Compose health check). SIGTERM leaves gracefully
 and then exits.
@@ -61,7 +64,9 @@ HTTP API is: `GET /health`, `POST /messages` (sender in
 `X-Torch-Sender`, its address in `X-Torch-Sender-Address`), `POST /jobs`
 (also `/submit`), `GET /jobs`, `GET /status`, `GET /observations?since=`,
 `GET /metrics`, `POST /leave`, and `PUT` or `POST /faults` with
-`--allow-fault-injection`. `deploy/demo.py` and `deploy/cloud.py` drive it. To try it by hand, copy a cluster file, set `"addresses"` to
+`--allow-fault-injection`. Every endpoint except `/health` requires the bearer
+token; nodes use the same credential for `/messages`. `deploy/demo.py` and
+`deploy/cloud.py` read `TORCH_AUTH_TOKEN` and drive it. To try it by hand, copy a cluster file, set `"addresses"` to
 `127.0.0.1` ports, and start one `torch-node` per node.
 
 Messages travel as JSON, `{"type": ..., "body": ...}` (`src/codec.rs`).
