@@ -132,6 +132,9 @@ removes that, so what a node holds stays the same size as the cluster grows.
   many cells, but in a single cell a job could then never move past the
   neighbors of the node holding it.
 
+Unless a config names them, a flat cluster's introducers are its first three
+workers, and with cells each cell uses its own first three.
+
 With SWIM, cells also handle churn:
 
 - **Joining.** A joiner joins through its own cell's nodes if the config has

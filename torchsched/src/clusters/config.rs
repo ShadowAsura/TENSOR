@@ -423,7 +423,7 @@ fn peer_layout(
         Some(other) => return Err(format!("introducers must be a list, got {other}")),
     };
     let introducers = match (introducers, cells) {
-        (None, None) => Some(ids.iter().take(3).copied().collect()),
+        (None, None) => Some(ids.iter().take(clusters::DEFAULT_INTRODUCERS).copied().collect()),
         (given, _) => given,
     };
     let unknown: Vec<&String> = membership_options.keys().filter(|k| !SWIM_OPTIONS.contains(&k.as_str())).collect();

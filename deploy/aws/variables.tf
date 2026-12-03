@@ -24,6 +24,17 @@ variable "ssh_public_key_path" {
   default     = "~/.ssh/id_ed25519.pub"
 }
 
+variable "cluster_file" {
+  description = <<-EOT
+    Cluster config that supplies the design options, relative to this folder.
+    The default runs the peer-to-peer designs in cells; use "../cluster.json"
+    for the flat ring. Its workers and addresses are replaced by this
+    deployment's.
+  EOT
+  type        = string
+  default     = "../cluster-cells.json"
+}
+
 variable "workers_file" {
   description = <<-EOT
     The workers, one VM each, as written by `torch-tools cluster --nodes N`

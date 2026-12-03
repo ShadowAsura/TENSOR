@@ -660,6 +660,9 @@ impl TopologyKind {
     }
 }
 
+/// Introducers a cluster (or each cell) gets when none are named.
+pub const DEFAULT_INTRODUCERS: usize = 3;
+
 /// How to wire [`swim`]. `cells` splits the cluster into cells, each running
 /// SWIM on its own.
 #[derive(Clone)]
@@ -721,7 +724,7 @@ pub fn swim(setup: SwimSetup) -> Result<MembershipFactory, String> {
     }
     let initial: FxSet<NodeId> = seeds.iter().copied().collect();
     let entry_points: Vec<NodeId> = match &introducers {
-        None => seeds.iter().take(3).copied().collect(),
+        None => seeds.iter().take(DEFAULT_INTRODUCERS).copied().collect(),
         Some(i) => i.clone(),
     };
     let cell_fn: Rc<dyn Fn(NodeId) -> u32> =
@@ -736,7 +739,7 @@ pub fn swim(setup: SwimSetup) -> Result<MembershipFactory, String> {
         };
         let local: Vec<NodeId> = groups.get(&mine).cloned().unwrap_or_default();
         let mut entry: Vec<NodeId> = match &introducers {
-            None => local.iter().take(3).copied().collect(),
+            None => local.iter().take(DEFAULT_INTRODUCERS).copied().collect(),
             Some(list) => list.iter().copied().filter(|i| same_cell(*i)).collect(),
         };
         if !initial.contains(&me) {

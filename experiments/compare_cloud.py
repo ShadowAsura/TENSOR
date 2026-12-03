@@ -45,6 +45,17 @@ METRICS = (
 )
 
 
+def cell_arguments(design: str, nodes: int, cells: int, contacts: int) -> list[str]:
+    """
+    `torch-sweep` arguments for a run in cells. The sweep takes a cell size
+    and splits the cluster into `round(nodes / size)` cells.
+    """
+    for size in range(1, 2 * nodes + 1):
+        if max(1, round(nodes / size)) == cells:
+            return ["--designs", f"cells-{design}", "--cell-size", str(size), "--contacts", str(contacts)]
+    sys.exit(f"torch-sweep cannot split {nodes} nodes into {cells} cells")
+
+
 def simulate_runs(runs: list[dict], args: argparse.Namespace) -> dict[int, dict]:
     """
     Simulated rows for `runs`, by index, from `torch-sweep` (same seed and cluster).
@@ -54,19 +65,23 @@ def simulate_runs(runs: list[dict], args: argparse.Namespace) -> dict[int, dict]
     for index, run in enumerate(runs):
         membership = "static" if run.get("membership", "static") == "static" else "dynamic"
         case = (run["design"], membership, run["nodes"], run["load"], run["duration"], run["parallel_speedup"])
-        groups[case].append(index)
+        groups[(*case, run.get("cells"), run.get("contacts"))].append(index)
     simulated: dict[int, dict] = {}
-    for (design, membership, nodes, load, duration, speedup), indexes in groups.items():
+    for (design, membership, nodes, load, duration, speedup, cells, contacts), indexes in groups.items():
         seeds = [runs[i]["seed"] for i in indexes]
         first, last = min(seeds), max(seeds)
         command = [
-            str(binary), "--designs", design, "--placement", "backfill",
+            str(binary), "--placement", "backfill",
             "--membership", membership, "--trace", str(args.trace),
             "--nodes", str(nodes), "--load", str(load), "--duration", str(duration),
             "--parallel-speedup", str(speedup),
             "--first-seed", str(first), "--seeds", str(max(2, last - first + 1)),
             "--latency", str(args.latency), "--forward-hold", str(args.forward_hold),
         ]
+        if cells is None:
+            command += ["--designs", design]
+        else:
+            command += cell_arguments(design, nodes, cells, contacts)
         if args.scenario is not None:
             command += ["--scenario", str(args.scenario)]
         with tempfile.TemporaryDirectory() as work:

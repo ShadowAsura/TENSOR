@@ -427,7 +427,8 @@ pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
         } else {
             TopologyKind::StableRing { radius: setup.radius, seed }
         };
-        let s = SwimSetup::new(topo, Some(ids[..1.min(ids.len())].to_vec()), ids.clone());
+        let introducers = ids.iter().take(clusters::DEFAULT_INTRODUCERS).copied().collect();
+        let s = SwimSetup::new(topo, Some(introducers), ids.clone());
         (
             Layout::Dynamic(clusters::swim(s)?),
             ForwardingSpec::Ring { order: None, seed, hold, jitter },

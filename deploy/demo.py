@@ -845,6 +845,7 @@ def main() -> None:
                 "execution_scale": args.execution_scale,
                 "backend": args.backend,
                 "nodes": len(config["workers"]),
+                **cell_meta(config),
                 "load": args.load,
                 "duration": args.duration,
                 "parallel_speedup": args.parallel_speedup,
@@ -853,6 +854,16 @@ def main() -> None:
                 ),
             },
         )
+
+
+def cell_meta(config: dict) -> dict:
+    """
+    The cell layout of `config`'s design, for result files; empty if flat.
+    """
+    options = config.get(config["design"], {})
+    if options.get("topology") != "cells":
+        return {}
+    return {"cells": options["cells"], "contacts": options.get("contacts", 5)}
 
 
 def metrics_row(

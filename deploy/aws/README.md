@@ -39,6 +39,16 @@ check the quota below:
 torchsched/target/release/torch-tools cluster --nodes 24 > deploy/aws/workers.json
 ```
 
+## Cells or flat
+
+Design options come from [deploy/cluster-cells.json](../cluster-cells.json),
+so the peer-to-peer designs run in [cells](../../README.md#cells): 2 cells,
+with 2 contacts into each linked cell. For the flat ring, apply with
+`-var cluster_file=../cluster.json`. The number of cells is the file's
+`cells` and does not grow with `workers.json`, so for a larger cluster edit it
+(or point `cluster_file` at a copy). Changing the file replaces every VM.
+Centralized is the same either way.
+
 ## Prerequisites
 
 * An AWS account and credentials in your environment (`aws sts get-caller-identity` works).
@@ -113,7 +123,8 @@ containers). Finish with `python -m deploy.cloud ... stop` and then
 `throughput`, `utilization`, `rejected`, `retries`, `messages` and
 `traffic_bytes` (plus `lost`, the jobs a crashed node took with it).
 `compare_cloud` reruns each result file's design, seed and workload in the
-simulator, using the measured one-way time for `--latency`:
+simulator (a run in cells against the matching `cells-*` design), using the
+measured one-way time for `--latency`:
 
 ```sh
 python -m experiments.compare_cloud results/aws --trace trace.tsv --latency 0.0002
@@ -122,7 +133,9 @@ python -m experiments.compare_cloud results/aws --trace trace.tsv --latency 0.00
 Measure the real round trip with `ping` between two VMs. Differences to
 expect: HTTP and JSON handling cost, uneven clocks (AL2023 syncs with the
 Amazon Time Sync Service, which is far tighter than job delays), and the
-cluster's real startup behavior.
+cluster's real startup behavior. With cells, which node lands in which cell
+also differs: the cluster hashes with the config's `seed`, the simulator with
+the run's seed.
 
 ## Limits
 
