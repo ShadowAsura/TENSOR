@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -69,9 +70,10 @@ class SshControl:
         identity = ["-i", self.key] if self.key else []
         return ["ssh", *SSH_OPTIONS, *identity, self.hosts[node], command]
 
-    def run(self, node: str, command: str) -> str:
+    def run(self, node: str, command: str, *, stdin: str | None = None) -> str:
         """
-        Run a shell command on `node`'s VM and return its output.
+        Run a shell command on `node`'s VM and return its output. Pass
+        secrets as `stdin`: the command shows up in process lists and errors.
         """
         done = self._run(
             self.ssh_command(node, command),
@@ -79,6 +81,7 @@ class SshControl:
             capture_output=True,
             text=True,
             timeout=self.timeout,
+            input=stdin,
         )
         return done.stdout
 
@@ -103,7 +106,7 @@ class SshControl:
         membership: str | None,
         execution_scale: float,
         fault_injection: bool = True,
-        auth_token: str | None = None,
+        auth: bool = False,
     ) -> str:
         arguments = [
             f"--cluster={CLUSTER_FILE}",
@@ -115,15 +118,25 @@ class SshControl:
             arguments.append(f"--membership={membership}")
         if fault_injection:
             arguments.append("--allow-fault-injection")
-        environment = ""
-        if auth_token:
-            environment = f"-e TORCH_AUTH_TOKEN={shlex.quote(auth_token)} "
+        # With `auth`, the environment (the token) arrives on stdin. `cat` gives
+        # Docker a pipe, since /dev/stdin cannot be opened if sshd uses a socket.
+        feed, environment = ("cat | ", "--env-file /dev/stdin ") if auth else ("", "")
+        # `docker run` would reuse the image the VM already has, so pull first.
+        # The old container keeps running if that fails.
+        pull = f"sudo docker pull -q {shlex.quote(image)} >/dev/null"
+        registry = image.split("/", 1)[0]
+        if ecr := re.fullmatch(r"\d+\.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com", registry):
+            # ECR logins expire after 12 hours; the VM's role gives a new one.
+            pull = (
+                f"aws ecr get-login-password --region {ecr[1]} | "
+                f"sudo docker login --username AWS --password-stdin {registry} >/dev/null && {pull}"
+            )
         return (
-            f"sudo docker rm -f {CONTAINER} >/dev/null 2>&1; "
-            f"sudo docker run -d --name {CONTAINER} --network host "
+            f"{pull} && {{ sudo docker rm -f {CONTAINER} >/dev/null 2>&1; "
+            f"{feed}sudo docker run -d --name {CONTAINER} --network host "
             f"{environment}"
             f"-v {CLUSTER_FILE}:{CLUSTER_FILE}:ro "
-            f"{shlex.quote(image)} {' '.join(shlex.quote(a) for a in arguments)}"
+            f"{shlex.quote(image)} {' '.join(shlex.quote(a) for a in arguments)}; }}"
         )
 
     def launch(
@@ -136,15 +149,19 @@ class SshControl:
         execution_scale: float = 1.0,
         fault_injection: bool = True,
         auth_token: str | None = None,
+        admin_token: str | None = None,
     ) -> None:
         """
-        Replace the containers on every VM: `nodes` run `design`, and every
-        other VM runs nothing.
+        Replace the containers on every VM: `nodes` pull `image` and run
+        `design`, and every other VM runs nothing.
         """
         running = set(nodes)
         unknown = running - set(self.hosts)
         if unknown:
             raise ValueError(f"no ssh host for {sorted(unknown)}")
+
+        tokens = {"TORCH_AUTH_TOKEN": auth_token, "TORCH_ADMIN_TOKEN": admin_token}
+        environment = "".join(f"{name}={value}\n" for name, value in tokens.items() if value)
 
         def start(node: str) -> None:
             if node in running:
@@ -157,8 +174,9 @@ class SshControl:
                         membership=membership,
                         execution_scale=execution_scale,
                         fault_injection=fault_injection,
-                        auth_token=auth_token,
+                        auth=bool(environment),
                     ),
+                    stdin=environment or None,
                 )
             else:
                 self.stop_node(node)
@@ -214,6 +232,8 @@ class SshControl:
                     future.result()
                 except subprocess.CalledProcessError as error:
                     raise RuntimeError(f"{node}: {error.stderr.strip() or error}") from error
+                except subprocess.TimeoutExpired as error:
+                    raise RuntimeError(f"{node}: timed out after {error.timeout}s") from error
 
 
 def nodes_to_run(config: Mapping, design: str) -> list[str]:
@@ -256,6 +276,16 @@ def main(argv: Sequence[str] | None = None) -> None:
             parser.error("set TORCH_AUTH_TOKEN to the cluster's bearer token before launch")
         if len(auth_token) < 16 or any(c.isspace() for c in auth_token):
             parser.error("TORCH_AUTH_TOKEN must be at least 16 characters and contain no whitespace")
+        admin_token = os.environ.get("TORCH_ADMIN_TOKEN")
+        if config.get("public_api") and not admin_token:
+            parser.error("this cluster's API is public: set TORCH_ADMIN_TOKEN before launch")
+        if admin_token and (
+            len(admin_token) < 16 or any(c.isspace() for c in admin_token) or admin_token == auth_token
+        ):
+            parser.error(
+                "TORCH_ADMIN_TOKEN must be at least 16 characters, contain no whitespace "
+                "and differ from TORCH_AUTH_TOKEN"
+            )
         if not args.no_wait:
             control.wait_ready()
         nodes = nodes_to_run(config, args.design)
@@ -267,6 +297,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             execution_scale=args.execution_scale,
             fault_injection=not args.no_fault_injection,
             auth_token=auth_token,
+            admin_token=admin_token,
         )
         print(f"launched {args.design} on {len(nodes)} nodes")
     elif args.command == "stop":

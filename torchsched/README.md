@@ -66,7 +66,8 @@ HTTP API is: `GET /health`, `POST /messages` (sender in
 (also `/submit`), `GET /jobs`, `GET /status`, `GET /observations?since=`,
 `GET /metrics`, `POST /leave`, and `PUT` or `POST /faults` with
 `--allow-fault-injection`. Every endpoint except `/health` requires the bearer
-token; nodes use the same credential for `/messages`. `deploy/demo.py` and
+token; nodes use the same credential for `/messages`. With
+`TORCH_ADMIN_TOKEN` set too, `/messages`, `/leave` and `/faults` require that one. `deploy/demo.py` and
 `deploy/cloud.py` read `TORCH_AUTH_TOKEN` and drive it. To try it by hand, copy a cluster file, set `"addresses"` to
 `127.0.0.1` ports, and start one `torch-node` per node.
 
