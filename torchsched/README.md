@@ -52,7 +52,8 @@ Flags: `--cluster`,
 `--node`, `--design`, `--membership static|swim|registry`, `--host`,
 `--port`, `--execution-scale`, `--leave-grace`, `--allow-fault-injection`,
 `--auth-token` (prefer the `TORCH_AUTH_TOKEN` environment variable) and
-`--allow-insecure-no-auth` (explicit local-testing escape hatch).
+`--allow-insecure-no-auth` (explicit local-testing escape hatch). Quote the environment
+value if the token contains shell-special characters such as `$`.
 `--healthcheck [--port N]` asks a node on this host whether it is up (exit
 code 0 or 1; used by the Compose health check). SIGTERM leaves gracefully
 and then exits.

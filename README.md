@@ -310,7 +310,7 @@ worked examples.
 `TORCH_DESIGN` picks the design. Every node is its own container, built
 from one image. Published ports bind to 127.0.0.1 only. The HTTP API uses a
 shared bearer token: generate one in `TORCH_AUTH_TOKEN` before starting the
-cluster; the same environment variable lets the demo authenticate.
+cluster; the same environment variable lets the demo authenticate. If the token contains shell-special characters such as `$`, quote it when exporting it.
 
 ```sh
 export TORCH_DESIGN=gossip

@@ -29,7 +29,8 @@ performance.
 | `out/cluster.json` | the config for the tools below, with each node's SSH and public addresses |
 
 The node API uses a shared bearer token from `TORCH_AUTH_TOKEN`; generate
-one before launching and keep `operator_cidr` to your own address
+one before launching (quote it if it contains `$` or other shell-special characters)
+and keep `operator_cidr` to your own address
 (Terraform refuses `0.0.0.0/0`). The token authenticates requests but plain
 HTTP does not encrypt them, so keep the deployment private and destroy the
 cluster when done.

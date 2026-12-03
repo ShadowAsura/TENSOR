@@ -213,7 +213,7 @@ async fn sleep(seconds: f64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bearer_token_protects_the_http_api_and_node_messages() {
     let mut setup = Setup::default();
-    setup.options.auth_token = Some("0123456789abcdef".into());
+    setup.options.auth_token = Some("$2a$10$abcdefghijklmnopqrstuu9Qn1fMwDYWC/M4/MaPAj6qJUkJ/BCW".into());
     let cluster = Cluster::start(centralized(), setup).await;
     let unauthenticated = reqwest::Client::new();
 
