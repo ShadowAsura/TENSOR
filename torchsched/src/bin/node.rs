@@ -53,6 +53,12 @@ struct Args {
     /// accept PUT /faults, which makes this node drop messages (chaos testing)
     #[arg(long)]
     allow_fault_injection: bool,
+    /// shared bearer token for the HTTP API (prefer TORCH_AUTH_TOKEN instead)
+    #[arg(long)]
+    auth_token: Option<String>,
+    /// explicitly run without API authentication (local testing only)
+    #[arg(long)]
+    allow_insecure_no_auth: bool,
     /// GET /health on 127.0.0.1:PORT and exit 0 if the node is up (for container health checks)
     #[arg(long)]
     healthcheck: bool,
@@ -91,10 +97,21 @@ async fn run(args: Args) -> Result<(), String> {
     if let Some(kind) = &args.membership {
         config = with_membership(&config, kind)?;
     }
+    let auth_token = args
+        .auth_token
+        .or_else(|| std::env::var("TORCH_AUTH_TOKEN").ok())
+        .filter(|token| !token.is_empty());
+    if auth_token.is_none() && !args.allow_insecure_no_auth {
+        return Err("set TORCH_AUTH_TOKEN (recommended) or pass --auth-token; use --allow-insecure-no-auth only for local testing".into());
+    }
+    if auth_token.is_some() && args.allow_insecure_no_auth {
+        return Err("--allow-insecure-no-auth conflicts with an auth token".into());
+    }
     let options = Options {
         execution_scale: args.execution_scale,
         fault_injection: args.allow_fault_injection,
         leave_grace: args.leave_grace,
+        auth_token: if args.allow_insecure_no_auth { None } else { auth_token },
         ..Options::default()
     };
     let name = node.clone();

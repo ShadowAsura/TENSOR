@@ -11,7 +11,8 @@
 //! The API: `POST /messages`, `POST /jobs` (also `POST /submit`),
 //! `POST /leave`, `GET /jobs`, `/status`, `/observations?since=`,
 //! `/metrics`, `/health`, and, when fault injection is on, `PUT /faults`
-//! (also `POST`).
+//! (also `POST`). Every endpoint except `/health` requires the configured
+//! bearer token; `/health` stays public so orchestration can check liveness.
 //!
 //! A node leaves gracefully on `POST /leave`, or when the process is asked
 //! to stop (SIGTERM, as from `docker compose stop`): it handles `Leave`,
@@ -48,9 +49,11 @@ pub const SENDER_HEADER: &str = "x-torch-sender";
 /// The sender's own base URL, so the receiver can answer a node it has no
 /// other way to find (see `Core::learn_address`).
 pub const SENDER_ADDRESS_HEADER: &str = "x-torch-sender-address";
+/// Bearer authentication protects every API endpoint except `/health`.
+pub const AUTHORIZATION_HEADER: &str = "authorization";
 
 /// How a node's runtime behaves.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Options {
     /// Multiplies every job's runtime, so demos can run simulated jobs
     /// faster than real time.
@@ -63,6 +66,22 @@ pub struct Options {
     pub leave_grace: f64,
     /// Most addresses learned from senders that are kept.
     pub learned_limit: usize,
+    /// Shared bearer token required on every endpoint except `/health`.
+    /// Nodes also present it on node-to-node `/messages` requests.
+    pub auth_token: Option<String>,
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("execution_scale", &self.execution_scale)
+            .field("timeout", &self.timeout)
+            .field("fault_injection", &self.fault_injection)
+            .field("leave_grace", &self.leave_grace)
+            .field("learned_limit", &self.learned_limit)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl Default for Options {
@@ -73,6 +92,7 @@ impl Default for Options {
             fault_injection: false,
             leave_grace: 2.0,
             learned_limit: 256,
+            auth_token: None,
         }
     }
 }
@@ -168,6 +188,9 @@ impl Runtime {
         }
         if options.learned_limit < 1 {
             return Err("learned_limit must be positive".into());
+        }
+        if let Some(token) = &options.auth_token {
+            validate_token(token)?;
         }
         let client = reqwest::Client::builder()
             .timeout(options.timeout)
@@ -468,6 +491,47 @@ impl Core {
     }
 }
 
+fn validate_token(token: &str) -> Result<(), String> {
+    if token.len() < 16 {
+        return Err("auth_token must be at least 16 characters".into());
+    }
+    if token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("auth_token must not contain whitespace or control characters".into());
+    }
+    Ok(())
+}
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter().zip(right).fold(0u8, |different, (a, b)| different | (a ^ b)) == 0
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(AUTHORIZATION_HEADER)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(char::is_whitespace)?;
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+fn require_auth(rt: &Runtime, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(expected) = &rt.0.options.auth_token else {
+        return Ok(());
+    };
+    let authenticated = bearer_token(headers).is_some_and(|token| constant_time_eq(expected, token));
+    if authenticated {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
+            Json(json!({"detail": "missing or invalid bearer token"})),
+        )
+            .into_response())
+    }
+}
+
 fn count(stats: &Mutex<Stats>, pick: impl FnOnce(&mut Stats) -> &mut Counter, kind: &'static str, by: u64) {
     *pick(&mut stats.lock().unwrap()).entry(kind).or_default() += by;
 }
@@ -505,6 +569,9 @@ async fn send_message(inner: Arc<Inner>, to: NodeId, msg: Message, url: Option<S
         .post(format!("{url}/messages"))
         .header("content-type", "application/json")
         .header(SENDER_HEADER, me.name());
+    if let Some(token) = &inner.options.auth_token {
+        request = request.header(AUTHORIZATION_HEADER, format!("Bearer {token}"));
+    }
     if let Some(own) = own {
         request = request.header(SENDER_ADDRESS_HEADER, own);
     }
@@ -544,6 +611,9 @@ async fn health(State(rt): State<Runtime>) -> Json<Value> {
 }
 
 async fn receive(State(rt): State<Runtime>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(response) = require_auth(&rt, &headers) {
+        return response;
+    }
     if rt.left() {
         return error(StatusCode::GONE, format!("{} left the cluster", rt.node_id()));
     }
@@ -565,7 +635,10 @@ async fn receive(State(rt): State<Runtime>, headers: HeaderMap, body: Bytes) -> 
 }
 
 /// Submit a job, given as the fields of `Job`.
-async fn submit(State(rt): State<Runtime>, body: Bytes) -> Response {
+async fn submit(State(rt): State<Runtime>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(response) = require_auth(&rt, &headers) {
+        return response;
+    }
     if rt.left() {
         return error(StatusCode::GONE, format!("{} left the cluster", rt.node_id()));
     }
@@ -583,7 +656,10 @@ async fn submit(State(rt): State<Runtime>, body: Bytes) -> Response {
 
 /// Leave the cluster gracefully. The node stops handling events
 /// `leave_grace` seconds later; the process keeps serving reads.
-async fn leave(State(rt): State<Runtime>) -> Response {
+async fn leave(State(rt): State<Runtime>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_auth(&rt, &headers) {
+        return response;
+    }
     if !rt.left() {
         let runtime = rt.clone();
         tokio::spawn(async move { runtime.leave().await });
@@ -593,7 +669,10 @@ async fn leave(State(rt): State<Runtime>) -> Response {
 
 /// Jobs this node's scheduler holds and has not finished (none for a node
 /// without a scheduler).
-async fn jobs(State(rt): State<Runtime>) -> Response {
+async fn jobs(State(rt): State<Runtime>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_auth(&rt, &headers) {
+        return response;
+    }
     let owned = rt
         .query(|core| {
             let mut names: Vec<&'static str> =
@@ -607,7 +686,10 @@ async fn jobs(State(rt): State<Runtime>) -> Response {
 }
 
 /// This node's own worker status, or null for a node without GPUs.
-async fn status(State(rt): State<Runtime>) -> Response {
+async fn status(State(rt): State<Runtime>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_auth(&rt, &headers) {
+        return response;
+    }
     let local = rt
         .query(|core| core.node.worker.as_ref().map(|w| serde_json::to_value(&*w.status(now())).unwrap_or(Value::Null)))
         .await
@@ -622,7 +704,10 @@ struct Since {
 }
 
 /// Metrics this node recorded, starting at index `since`.
-async fn observations(State(rt): State<Runtime>, Query(q): Query<Since>) -> Response {
+async fn observations(State(rt): State<Runtime>, headers: HeaderMap, Query(q): Query<Since>) -> Response {
+    if let Err(response) = require_auth(&rt, &headers) {
+        return response;
+    }
     let observed = rt.0.observations.lock().unwrap();
     let entries: Vec<Value> = observed
         .iter()
@@ -661,7 +746,10 @@ fn parse_faults(body: &[u8]) -> Result<(Vec<MessageLoss>, Option<u64>), String> 
 /// Replace the injected message losses: `{"losses": [...], "seed": 1}`,
 /// each loss as in a scenario file, with times on this node's wall clock.
 /// Only when the node runs with fault injection enabled.
-async fn faults(State(rt): State<Runtime>, body: Bytes) -> Response {
+async fn faults(State(rt): State<Runtime>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(response) = require_auth(&rt, &headers) {
+        return response;
+    }
     if !rt.fault_injection() {
         return error(StatusCode::FORBIDDEN, "fault injection is off");
     }
@@ -676,7 +764,10 @@ async fn faults(State(rt): State<Runtime>, body: Bytes) -> Response {
     Json(json!({"node_id": rt.node_id().name(), "losses": echoed})).into_response()
 }
 
-async fn metrics(State(rt): State<Runtime>) -> Response {
+async fn metrics(State(rt): State<Runtime>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_auth(&rt, &headers) {
+        return response;
+    }
     let runtime = rt.clone();
     match rt.query(move |core| runtime.metrics_value(core)).await {
         Some(value) => Json(value).into_response(),
