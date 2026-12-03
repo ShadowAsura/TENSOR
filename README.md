@@ -379,8 +379,9 @@ Each node serves `GET /health`, `POST /messages` (node-to-node),
 `GET /health` requires `Authorization: Bearer $TORCH_AUTH_TOKEN`; node-to-node
 `/messages` requests carry the same token. Tokens are compared in constant
 time, are read from the environment rather than cluster files, and are never
-written to metrics or observations. Plain HTTP still does not encrypt traffic,
-so use this inside a trusted/private network or behind TLS.
+written to metrics or observations. `torch-node` itself speaks plain HTTP, so
+use it inside a trusted network or behind TLS; the [AWS deployment](deploy/aws/README.md#security)
+puts HTTPS in front of every node.
 
 To run a node outside Docker:
 
