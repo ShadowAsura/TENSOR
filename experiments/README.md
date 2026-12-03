@@ -336,6 +336,12 @@ nodes. The simulated side comes from `torch-sweep`, so build it first. It
 takes AWS runs; the Docker demo's one-node-per-type cluster has no simulated
 match.
 
+`delay` differs slightly between the two sides. The simulator measures until
+the job first runs on its worker. The cluster measures until the scheduler
+hears that the run which completed had started, and counts from when the first
+node accepted the job. Without message loss or crashes the start differs by
+about one network hop; with them the gap can be much larger.
+
 ```sh
 python -m experiments.compare_cloud results/aws --trace trace.tsv --latency 0.0002
 python -m experiments.compare_cloud results/aws --trace trace.tsv \
