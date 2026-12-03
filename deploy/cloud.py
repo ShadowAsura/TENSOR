@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -102,6 +103,7 @@ class SshControl:
         membership: str | None,
         execution_scale: float,
         fault_injection: bool = True,
+        auth_token: str | None = None,
     ) -> str:
         arguments = [
             f"--cluster={CLUSTER_FILE}",
@@ -113,9 +115,13 @@ class SshControl:
             arguments.append(f"--membership={membership}")
         if fault_injection:
             arguments.append("--allow-fault-injection")
+        environment = ""
+        if auth_token:
+            environment = f"-e TORCH_AUTH_TOKEN={shlex.quote(auth_token)} "
         return (
             f"sudo docker rm -f {CONTAINER} >/dev/null 2>&1; "
             f"sudo docker run -d --name {CONTAINER} --network host "
+            f"{environment}"
             f"-v {CLUSTER_FILE}:{CLUSTER_FILE}:ro "
             f"{shlex.quote(image)} {' '.join(shlex.quote(a) for a in arguments)}"
         )
@@ -129,6 +135,7 @@ class SshControl:
         membership: str | None = None,
         execution_scale: float = 1.0,
         fault_injection: bool = True,
+        auth_token: str | None = None,
     ) -> None:
         """
         Replace the containers on every VM: `nodes` run `design`, and every
@@ -150,6 +157,7 @@ class SshControl:
                         membership=membership,
                         execution_scale=execution_scale,
                         fault_injection=fault_injection,
+                        auth_token=auth_token,
                     ),
                 )
             else:
@@ -243,6 +251,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("the config has no 'ssh' map; use the file deploy/aws writes")
     control = SshControl(config["ssh"], key=args.key)
     if args.command == "launch":
+        auth_token = os.environ.get("TORCH_AUTH_TOKEN")
+        if not auth_token:
+            parser.error("set TORCH_AUTH_TOKEN to the cluster's bearer token before launch")
+        if len(auth_token) < 16 or any(c.isspace() for c in auth_token):
+            parser.error("TORCH_AUTH_TOKEN must be at least 16 characters and contain no whitespace")
         if not args.no_wait:
             control.wait_ready()
         nodes = nodes_to_run(config, args.design)
@@ -253,6 +266,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             membership=args.membership,
             execution_scale=args.execution_scale,
             fault_injection=not args.no_fault_injection,
+            auth_token=auth_token,
         )
         print(f"launched {args.design} on {len(nodes)} nodes")
     elif args.command == "stop":

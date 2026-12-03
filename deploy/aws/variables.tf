@@ -8,13 +8,13 @@ variable "operator_cidr" {
   description = <<-EOT
     Your public IP as a CIDR, for example "203.0.113.7/32". Only this address can
     reach SSH (22) and the nodes' HTTP API (8000) from outside the cluster. The
-    nodes have no authentication, so never use 0.0.0.0/0.
+    nodes use bearer-token authentication, but plain HTTP is unencrypted, so never use 0.0.0.0/0.
   EOT
   type        = string
 
   validation {
     condition     = var.operator_cidr != "0.0.0.0/0"
-    error_message = "The node API has no authentication; restrict it to your own address."
+    error_message = "The node API uses plain HTTP bearer tokens; restrict it to your own address."
   }
 }
 
