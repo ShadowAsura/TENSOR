@@ -7,7 +7,7 @@ The data for the report, in one resumable run:
 All runs use SWIM (dynamic membership). Flat designs see the whole cluster,
 cells the whole cell. The stages, in order:
 
-1. tune and score, at 400 and then 800 nodes. Tune: every configuration on 5
+1. tune and score, at 200, 400 and then 800 nodes. Tune: every configuration on 5
    seeds. Pick: for each load and family (a design, flat or in cells), the
    configuration with the lowest mean completion time (`picks.csv`). Score:
    the picks on 30 new seeds. These are the numbers to report.
@@ -18,8 +18,8 @@ cells the whole cell. The stages, in order:
    Compare flat periodic with the cell run of the same short window.
 3. churn: the peer designs' picks again on the score's seeds, with 1%, 5% and
    10% of the nodes crashing once and returning 60 s later. Centralized is left
-   out: its coordinator would never be among them. All seeds at 400 nodes and,
-   in this pass, 10 at 800.
+   out: its coordinator would never be among them. All seeds at 200 and 400
+   nodes and, in this pass, 10 at 800.
 4. large: the other families' 800-node picks at 1600 and 3200 nodes on 10
    seeds, without tuning there.
 5. rings: gossip and cells with ring neighbors at 400 nodes, next to the picks
@@ -50,7 +50,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from statistics import mean
 
-NODES = (400, 800)  # multiples of 20 give the GPU mix exactly
+NODES = (200, 400, 800)  # multiples of 20 give the GPU mix exactly
 LARGE_NODES = (1600, 3200)
 LOADS = (0.9, 1.2, 1.4, 1.6)
 PLACEMENTS = ("fastest", "random")
@@ -63,7 +63,7 @@ CHURN_PERCENT = (1, 5, 10)
 DOWNTIME = 60
 SEEDS_PER_RUN = 5
 SCORE_FIRST_SEED = 100  # apart from the tuning seeds, 0-4
-EARLY_CHURN_SEEDS = 10  # above the smallest size, before the large sizes
+EARLY_CHURN_SEEDS = 10  # at the largest tuned size, before the large sizes
 DURATION, WARMUP = 120, 40
 # Simulated seconds between timeline lines (`timeline.csv` in every run).
 SAMPLE, OVERLOAD_SAMPLE = 2, 1
@@ -430,7 +430,7 @@ def main() -> None:
     loads = options.loads
     large_loads = options.large_loads or loads
     seeds = options.score_seeds
-    early = lambda nodes: seeds if nodes == sizes[0] else min(seeds, EARLY_CHURN_SEEDS)
+    early = lambda nodes: seeds if nodes < sizes[-1] else min(seeds, EARLY_CHURN_SEEDS)
     stage = lambda title, planned, at_once=options.parallel: run_stage(
         title, planned, binary, out, options, min(at_once, options.parallel)
     )

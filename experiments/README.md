@@ -362,7 +362,7 @@ deterministic: the same code and arguments produce the same metrics.
 
 ## `report_data.py`
 
-The data behind the report, all with SWIM. At 400 and 800 nodes it tunes every
+The data behind the report, all with SWIM. At 200, 400 and 800 nodes it tunes every
 configuration (5 seeds), picks each family's lowest mean completion time and
 scores the picks on 30 new seeds. At 1600 and 3200 nodes it runs the 800-node
 picks, and shows where `centralized` and flat `periodic` stop keeping up. It
