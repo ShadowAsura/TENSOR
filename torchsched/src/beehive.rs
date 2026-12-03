@@ -908,11 +908,24 @@ mod tests {
         vec![spec("a", "L40"), spec("b", "A100"), spec("c", "A100")]
     }
 
+    /// Jobs half a second apart: one or two GPUs, some too big for an L40.
+    fn mixed_jobs(count: usize) -> Vec<crate::workloads::Submission> {
+        (0..count)
+            .map(|i| {
+                let (gpus, vram) = [(1, 24.0), (1, 64.0), (2, 48.0)][i % 3];
+                let runtime = 2.0 + (i % 7) as f64;
+                let runtimes = vec![(GpuType::new("L40"), runtime), (GpuType::new("A100"), 0.75 * runtime)];
+                let job = Job::checked(JobId::new(&format!("job-{}", i + 1)), gpus, vram, runtimes).unwrap();
+                crate::workloads::Submission { at: 0.5 * i as f64, job: std::sync::Arc::new(job) }
+            })
+            .collect()
+    }
+
     #[test]
     fn simulation_completes_heterogeneous_workload_without_overbooking() {
         let run = || {
             let mut sim = Simulator::new(cluster(&three(), BeehiveConfig::default()), 0.02, 0, None);
-            let workload = crate::workloads::poisson_workload(7, 30, 2.0);
+            let workload = mixed_jobs(30);
             let ids = [n("a"), n("b"), n("c")];
             for (i, s) in workload.iter().enumerate() {
                 sim.submit(s.job.clone(), s.at, ids[i % 3]);

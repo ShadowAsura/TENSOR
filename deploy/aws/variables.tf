@@ -24,16 +24,13 @@ variable "ssh_public_key_path" {
   default     = "~/.ssh/id_ed25519.pub"
 }
 
-variable "l40_nodes" {
-  description = "Nodes that declare 2 L40 GPUs (48 GB each), like the simulated cluster."
-  type        = number
-  default     = 6
-}
-
-variable "a100_nodes" {
-  description = "Nodes that declare 2 A100 GPUs (80 GB each)."
-  type        = number
-  default     = 6
+variable "workers_file" {
+  description = <<-EOT
+    The workers, one VM each, as written by `torch-tools cluster --nodes N`
+    (relative to this folder). The committed file has 12 nodes.
+  EOT
+  type        = string
+  default     = "workers.json"
 }
 
 variable "instance_type" {

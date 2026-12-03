@@ -28,24 +28,25 @@ impl PlacementPolicy for FastestFit {
             if unplaceable.contains(&key) {
                 continue;
             }
-            let mut best: Option<(f64, Assignment)> = None;
+            // (runtime, GPUs taken, where)
+            let mut best: Option<(f64, u32, Assignment)> = None;
             for status in candidates {
                 let room = &free[&status.node_id()];
                 for (index, group) in status.spec.gpus.iter().enumerate() {
-                    if room[index] < job.gpus_on(group.gpu_type) || !job.can_use(group) {
+                    let need = job.gpus_on(group.gpu_type);
+                    if room[index] < need || !job.can_use(group) {
                         continue;
                     }
                     let Some(runtime) = job.runtime_on(group.gpu_type) else { continue };
-                    if best.as_ref().is_none_or(|(fastest, _)| runtime < *fastest) {
+                    if best.as_ref().is_none_or(|(fastest, ..)| runtime < *fastest) {
                         let a = Assignment { job_id: job.job_id, node_id: status.node_id(), group: index };
-                        best = Some((runtime, a));
+                        best = Some((runtime, need, a));
                     }
                 }
             }
             match best {
-                Some((_, a)) => {
-                    let gpu_type = candidates.iter().find(|s| s.node_id() == a.node_id).unwrap().spec.gpus[a.group].gpu_type;
-                    free.get_mut(&a.node_id).unwrap()[a.group] -= job.gpus_on(gpu_type);
+                Some((_, need, a)) => {
+                    free.get_mut(&a.node_id).unwrap()[a.group] -= need;
                     assignments.push(a);
                 }
                 None => {

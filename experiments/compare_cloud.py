@@ -5,14 +5,16 @@ Compare cluster runs with simulated runs of the same settings.
 file). This reruns each in the simulator with the same seed and cluster, and
 prints per-design means over seeds side by side.
 
-    python -m experiments.compare_cloud results/aws --latency 0.0002
+    python -m experiments.compare_cloud results/aws --trace trace.tsv --latency 0.0002
 
 For runs under faults, pass the same `--scenario` file the runs used.
 
 Use the round-trip time you measured between the VMs for `--latency` (the
-simulator's latency is one way, so half the round trip). The cluster must
-match: `--l40-nodes` and `--a100-nodes` default to the AWS deployment's 6
-and 6, and `--forward-hold` to its 0.1 s.
+simulator's latency is one way, so half the round trip), the trace the demo
+used for `--trace`, and the cluster's `--forward-hold` (default 0.1 s). The
+simulated cluster is `torch-sweep`'s for the result files' node count, which
+is what `deploy/aws` runs; the Docker demo's one-of-each cluster has no
+simulated match.
 """
 
 from __future__ import annotations
@@ -51,17 +53,18 @@ def simulate_runs(runs: list[dict], args: argparse.Namespace) -> dict[int, dict]
     groups: dict[tuple, list[int]] = defaultdict(list)
     for index, run in enumerate(runs):
         membership = "static" if run.get("membership", "static") == "static" else "dynamic"
-        groups[(run["design"], membership, run["jobs"])].append(index)
+        case = (run["design"], membership, run["nodes"], run["load"], run["duration"], run["parallel_speedup"])
+        groups[case].append(index)
     simulated: dict[int, dict] = {}
-    for (design, membership, jobs), indexes in groups.items():
+    for (design, membership, nodes, load, duration, speedup), indexes in groups.items():
         seeds = [runs[i]["seed"] for i in indexes]
         first, last = min(seeds), max(seeds)
         command = [
             str(binary), "--designs", design, "--placement", "backfill",
-            "--membership", membership, "--jobs", str(jobs),
+            "--membership", membership, "--trace", str(args.trace),
+            "--nodes", str(nodes), "--load", str(load), "--duration", str(duration),
+            "--parallel-speedup", str(speedup),
             "--first-seed", str(first), "--seeds", str(max(2, last - first + 1)),
-            "--arrival-rate", str(args.arrival_rate),
-            "--l40-nodes", str(args.l40_nodes), "--a100-nodes", str(args.a100_nodes),
             "--latency", str(args.latency), "--forward-hold", str(args.forward_hold),
         ]
         if args.scenario is not None:
@@ -83,9 +86,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("results", type=Path, help="directory of `deploy.demo --results` files")
     parser.add_argument("--latency", type=float, default=0.0002, help="one-way seconds")
-    parser.add_argument("--l40-nodes", type=int, default=6)
-    parser.add_argument("--a100-nodes", type=int, default=6)
-    parser.add_argument("--arrival-rate", type=float, default=5.0)
+    parser.add_argument("--trace", type=Path, required=True, help="the trace the runs used")
     parser.add_argument("--forward-hold", type=float, default=0.1)
     parser.add_argument(
         "--scenario",
@@ -103,6 +104,8 @@ def main() -> None:
     if not runs:
         parser.error(f"no result files in {args.results}")
 
+    if any(run.get("backend") == "compose" for run in runs):
+        parser.error("Docker runs have one node per GPU type, which torch-sweep does not simulate")
     simulated = simulate_runs(runs, args)
     cloud: dict[str, list[dict]] = defaultdict(list)
     sim: dict[str, list[dict]] = defaultdict(list)

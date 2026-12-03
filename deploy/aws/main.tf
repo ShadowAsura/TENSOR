@@ -5,17 +5,8 @@
 locals {
   base = jsondecode(file("${path.module}/../cluster.json"))
 
-  # The simulated experiment cluster: L40 nodes first, then A100 nodes.
-  workers = concat(
-    [for i in range(var.l40_nodes) : {
-      id   = "l40-${i + 1}"
-      gpus = [{ gpu_type = "L40", count = 2, vram_gb = 48 }]
-    }],
-    [for i in range(var.a100_nodes) : {
-      id   = "a100-${i + 1}"
-      gpus = [{ gpu_type = "A100", count = 2, vram_gb = 80 }]
-    }],
-  )
+  # The workers `torch-sweep` simulates, as `torch-tools cluster` lists them.
+  workers = jsondecode(file("${path.module}/${var.workers_file}")).workers
 
   # The coordinator is a VM too, but only the centralized design runs it.
   node_ids = concat([for w in local.workers : w.id], ["coordinator"])

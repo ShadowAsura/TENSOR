@@ -9,9 +9,9 @@ designs, the registry for centralized), on the same seeds. `--sweep` varies one
 parameter at a time while every other setting stays at its baseline; repeat it
 for several parameters:
 
-    python -m experiments.sweep --out results/baseline
-    python -m experiments.sweep --out results/sweeps --seeds 100 \
-        --sweep max-staleness=0.5,1,3 --sweep interval=0.25,0.5,1 \
+    python -m experiments.sweep --out results/baseline --trace trace.tsv --load 0.9
+    python -m experiments.sweep --out results/sweeps --trace trace.tsv --load 0.9 --seeds 100 \\
+        --sweep max-staleness=0.5,1,3 --sweep interval=0.25,0.5,1 \\
         --sweep sample-size=2,3,4 --sweep radius=1,2,3
 
 The output directory gets raw per-seed rows, per-case summary statistics, an
@@ -45,6 +45,7 @@ from experiments.paired import format_table, paired_differences, write_paired_cs
 from experiments.stats import (
     METRICS,
     ROW_FIELDS,
+    SETTINGS,
     SUMMARY_FIELDS,
     applicable_designs,
     summarize,
@@ -115,23 +116,17 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "registry for centralized), or both (default: both)")
     add("--seeds", type=int, default=30, help="number of seeds")
     add("--first-seed", type=int, default=0)
-    add("--jobs", type=int, help="jobs per seed (default 100)")
-    add("--workload", choices=("legacy", "heterogeneous", "trace"),
-        help="trace: a serving trace on six GPU types, sized with --nodes")
-    add("--nodes", type=int, help="cluster size with --workload trace")
-    add("--trace", help="the trace file (see experiments/prepare_trace.py)")
+    add("--nodes", type=int, help="cluster size: 8-GPU nodes of six GPU types (default 12)")
+    add("--trace", help="the serving trace (see experiments/prepare_trace.py; required)")
     add("--trace-arrivals", choices=("poisson", "full"),
         help="poisson (default): requests drawn at random with Poisson arrivals; "
         "full: the whole trace sped up to offer --load")
     add("--parallel-speedup", type=float,
         help="speed gained per doubling of a model's GPUs (default 1.8)")
-    add("--arrival-rate", type=float)
-    add("--load", type=float, help="offered load as a share of GPU capacity; sets the "
-        "arrival rate and job count for each cluster size")
-    add("--duration", type=float, help="seconds of arrivals with --load (default 120)")
+    add("--load", type=float, help="offered load as a share of GPU capacity (required); "
+        "sets the arrival rate for each cluster size")
+    add("--duration", type=float, help="seconds of Poisson arrivals (default 120)")
     add("--warmup", type=float, help="do not measure jobs arriving before this many seconds")
-    add("--l40-nodes", type=int)
-    add("--a100-nodes", type=int)
     add("--latency", type=float)
     add("--interval", type=float)
     add("--max-staleness", type=float)
@@ -145,8 +140,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--cell-topology", choices=("full", "ring"),
         help="neighbors inside a cell (cells-* designs; default full)")
     add("--inner-radius", type=int, help="ring radius inside a cell, with --cell-topology ring")
-    add("--scale-load", action="store_true",
-        help="when sweeping nodes, scale jobs and arrival rate with the cluster")
     add("--service-event", type=float,
         help="seconds a node is busy handling a message from another node or a "
         "submitted job (default: instantaneous)")
@@ -177,19 +170,12 @@ def binary_arguments(args: argparse.Namespace) -> list[str]:
         out += ["--designs", *args.designs]
     out += ["--placement", args.placement, "--membership", args.membership]
     out += ["--seeds", str(args.seeds), "--first-seed", str(args.first_seed)]
-    for name in (
-        "jobs", "workload", "trace", "trace_arrivals", "parallel_speedup", "arrival_rate", "load", "duration",
-        "warmup", "nodes", "l40_nodes", "a100_nodes", "latency",
-        "interval", "max_staleness", "retry_interval", "radius", "sample_size",
-        "cell_size", "contacts", "cell_hops", "cell_topology", "inner_radius",
-        "service_event", "service_status",
-        "forward_hold", "forward_jitter", "time_limit", "processes", "scenario",
-    ):
-        value = getattr(args, name)
-        if value is not None:
+    # Every other option takes one value and is passed through under its own name.
+    handled = {"designs", "placement", "membership", "seeds", "first_seed",
+               "sweep", "compare_to", "out"}
+    for name, value in vars(args).items():
+        if name not in handled and value is not None:
             out += ["--" + name.replace("_", "-"), str(value)]
-    if args.scale_load:
-        out.append("--scale-load")
     for sweep in args.sweep:
         out += ["--sweep", sweep]
     return out
@@ -213,18 +199,7 @@ def build_config(args: argparse.Namespace, rows: list[dict]) -> dict:
         "seeds": args.seeds,
         "first_seed": args.first_seed,
         "processes": args.processes,
-        **{
-            key: first[key]
-            for key in (
-                "jobs", "workload", "trace_arrivals", "parallel_speedup", "arrival_rate", "load", "duration", "warmup",
-                "nodes", "l40_nodes", "a100_nodes", "latency",
-                "interval", "max_staleness", "retry_interval", "radius", "sample_size",
-                "cell_size", "contacts", "cell_hops", "cell_topology", "inner_radius",
-                "forward_hold", "forward_jitter",
-            )
-        },
-        "scale_load": args.scale_load,
-        **{key: first[key] for key in ("service_event", "service_status", "time_limit")},
+        **{key: first[key] for key in SETTINGS},
         "scenario": str(args.scenario) if args.scenario else None,
         "sweeps": sweeps_in(rows),
     }

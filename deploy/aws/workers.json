@@ -1,0 +1,16 @@
+{
+  "workers": [
+    {"gpus": [{"count": 8, "gpu_type": "T4", "vram_gb": 16.0}], "id": "t4-1"},
+    {"gpus": [{"count": 8, "gpu_type": "T4", "vram_gb": 16.0}], "id": "t4-2"},
+    {"gpus": [{"count": 8, "gpu_type": "T4", "vram_gb": 16.0}], "id": "t4-3"},
+    {"gpus": [{"count": 8, "gpu_type": "A10G", "vram_gb": 24.0}], "id": "a10g-1"},
+    {"gpus": [{"count": 8, "gpu_type": "A10G", "vram_gb": 24.0}], "id": "a10g-2"},
+    {"gpus": [{"count": 8, "gpu_type": "A10G", "vram_gb": 24.0}], "id": "a10g-3"},
+    {"gpus": [{"count": 8, "gpu_type": "L40S", "vram_gb": 48.0}], "id": "l40s-1"},
+    {"gpus": [{"count": 8, "gpu_type": "L40S", "vram_gb": 48.0}], "id": "l40s-2"},
+    {"gpus": [{"count": 8, "gpu_type": "A100", "vram_gb": 80.0}], "id": "a100-1"},
+    {"gpus": [{"count": 8, "gpu_type": "A100", "vram_gb": 80.0}], "id": "a100-2"},
+    {"gpus": [{"count": 8, "gpu_type": "H100", "vram_gb": 80.0}], "id": "h100-1"},
+    {"gpus": [{"count": 8, "gpu_type": "B200", "vram_gb": 180.0}], "id": "b200-1"}
+  ]
+}

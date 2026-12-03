@@ -12,7 +12,6 @@ use torch::scenarios::MessageLoss;
 use torch::runtime::sim::{ServiceModel, SimResult, Simulator};
 use torch::types::{NodeSpec, Status};
 use torch::util::{FxMap, FxSet};
-use torch::workloads::poisson_workload;
 
 fn run_centralized(
     specs: &[NodeSpec],

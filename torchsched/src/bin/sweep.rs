@@ -19,21 +19,19 @@ const USAGE: &str = "usage: torch-sweep --out DIR [options]
   --first-seed N
   --sweep NAME=V,V,...  one-factor-at-a-time values (repeatable)
   --scenario FILE       fault scenario JSON
-  --scale-load          scale jobs and arrival rate when sweeping nodes
   --processes N         parallel threads (default: all cores)
   --out DIR             output directory (required)
-  --load F              offered load as a share of GPU capacity (e.g. 0.7); sets the
-                        arrival rate and job count for each cluster size
-  --duration SECONDS    seconds of arrivals with --load (default 120)
-  --warmup SECONDS      do not measure jobs arriving before this (default 0);
-                        utilization and throughput then cover warm-up to last arrival
-  --workload W          legacy (default) | heterogeneous | trace (six GPU types, 8 per node)
-  --nodes N             cluster size for --workload trace (default 12)
-  --trace FILE          the trace (experiments/prepare_trace.py writes it); needs --load
+  --trace FILE          the serving trace (experiments/prepare_trace.py writes it; required)
+  --load F              offered load as a share of GPU capacity, e.g. 0.9 (required);
+                        it sets the arrival rate for each cluster size
+  --nodes N             cluster size: 8-GPU nodes of six GPU types (default 12)
   --trace-arrivals A    poisson (default): requests drawn at random, Poisson arrivals
                         full: the whole trace, sped up to offer --load (one seed will do)
+  --duration SECONDS    seconds of Poisson arrivals (default 120)
+  --warmup SECONDS      do not measure jobs arriving before this (default 0);
+                        utilization and throughput then cover warm-up to last arrival
   --parallel-speedup F  speed gained per doubling of a model's GPUs (default 1.8)
-  setup: --jobs --arrival-rate --l40-nodes --a100-nodes --latency --interval
+  setup: --latency --interval
          --max-staleness --retry-interval --radius --sample-size --cell-size --contacts
          --cell-hops --cell-topology full|ring --inner-radius
          --forward-hold --forward-jitter --service-event --service-status --time-limit";
@@ -58,16 +56,11 @@ fn main() {
     let mut scenario_path: Option<PathBuf> = None;
     let mut processes = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut out: Option<PathBuf> = None;
-    let (mut gave_rate, mut gave_duration) = (false, false);
-    let (mut gave_nodes, mut gave_pair) = (false, false);
+    let mut gave_duration = false;
     while let Some(flag) = args.next() {
         if flag == "-h" || flag == "--help" {
             println!("{USAGE}");
             return;
-        }
-        if flag == "--scale-load" {
-            setup.scale_load = true;
-            continue;
         }
         if flag == "--designs" {
             designs.clear();
@@ -81,27 +74,19 @@ fn main() {
         }
         let Some(value) = args.next() else { fail(format!("{flag} needs a value")) };
         let v = value.as_str();
-        gave_rate |= flag == "--jobs" || flag == "--arrival-rate";
         gave_duration |= flag == "--duration";
-        gave_nodes |= flag == "--nodes";
-        gave_pair |= flag == "--l40-nodes" || flag == "--a100-nodes";
         match flag.as_str() {
             "--placement" => placement = value.clone(),
             "--membership" => membership = value.clone(),
             "--seeds" => seeds = parse(&flag, v),
             "--first-seed" => first_seed = parse(&flag, v),
-            "--jobs" => setup.jobs = parse(&flag, v),
-            "--workload" => setup.workload = value.clone(),
-            "--load" => setup.load = Some(parse(&flag, v)),
+            "--load" => setup.load = parse(&flag, v),
             "--duration" => setup.duration = parse(&flag, v),
             "--warmup" => setup.warmup = parse(&flag, v),
-            "--arrival-rate" => setup.arrival_rate = parse(&flag, v),
-            "--nodes" => setup.fleet_nodes = parse(&flag, v),
+            "--nodes" => setup.nodes = parse(&flag, v),
             "--trace" => setup.trace = value.clone(),
             "--trace-arrivals" => setup.trace_arrivals = value.clone(),
             "--parallel-speedup" => setup.parallel_speedup = parse(&flag, v),
-            "--l40-nodes" => setup.l40_nodes = parse(&flag, v),
-            "--a100-nodes" => setup.a100_nodes = parse(&flag, v),
             "--latency" => setup.latency = parse(&flag, v),
             "--interval" => setup.interval = parse(&flag, v),
             "--max-staleness" => setup.max_staleness = parse(&flag, v),
@@ -133,30 +118,15 @@ fn main() {
     }
     let Some(out) = out else { fail("--out is required") };
     // The whole trace is one fixed set of requests, so one run of it is allowed.
-    let full = setup.traced() && setup.trace_arrivals == "full";
+    let full = setup.trace_arrivals == "full";
     if seeds < 1 || (seeds < 2 && !full) {
         fail("--seeds must be at least 2");
     }
     if seeds < 30 && !full {
         println!("note: fewer than 30 seeds; confidence intervals are rough");
     }
-    if setup.traced() && gave_rate {
-        fail("the trace sets the jobs and arrivals; use --load");
-    }
-    if setup.load.is_some() && gave_rate {
-        fail("--load sets the arrival rate and job count; drop --jobs and --arrival-rate");
-    }
-    if setup.traced() && gave_pair {
-        fail("--workload trace sizes its cluster with --nodes, not --l40-nodes or --a100-nodes");
-    }
-    if !setup.traced() && gave_nodes {
-        fail("--nodes needs --workload trace; otherwise use --l40-nodes and --a100-nodes");
-    }
-    if setup.traced() && setup.trace_arrivals == "full" && gave_duration {
+    if full && gave_duration {
         fail("the full trace's length follows from --load; drop --duration");
-    }
-    if setup.load.is_none() && gave_duration {
-        fail("--duration needs --load");
     }
     if let Err(e) = setup.validate() {
         fail(e);

@@ -240,15 +240,13 @@ python -m venv .venv
 ## Simulate
 
 `torchsched/examples/simulate.rs` builds a six-node gossip cluster and runs a
-seeded workload (`cargo run --release --manifest-path torchsched/Cargo.toml
+few hand-made jobs (`cargo run --release --manifest-path torchsched/Cargo.toml
 --example simulate`):
 
 ```rust
 let nodes = clusters::gossip(&specs, layout, &options, 0.5, 3.0)?;
 let mut sim = Simulator::new(nodes, 0.02, 0, None);
-for (i, submission) in poisson_workload(0, 50, 3.0).into_iter().enumerate() {
-    sim.submit(submission.job, submission.at, ids[i % ids.len()]);
-}
+sim.submit(Arc::new(job), at, node); // for each job
 let result = sim.run(Some(10_000.0), true);
 ```
 
@@ -268,7 +266,7 @@ and adds the summary, charts and HTML report. See
 {
   "crashes": [{"node": "a100-1", "at": 5, "restart_at": 30}],
   "random_crashes": {"count": 2, "downtime": 5},
-  "partitions": [{"nodes": ["l40-1", "l40-2"], "at": 10, "heal_at": 40}],
+  "partitions": [{"nodes": ["t4-1", "l40s-1"], "at": 10, "heal_at": 40}],
   "losses": [{"probability": 0.05}, {"end": 3, "kinds": ["StatusPush"]}]
 }
 ```
@@ -304,20 +302,23 @@ has no authentication.
 ```sh
 export TORCH_DESIGN=gossip
 docker compose -f deploy/compose.yaml up --build -d
-python -m deploy.demo --cluster deploy/cluster.json --design $TORCH_DESIGN
+python -m deploy.demo --cluster deploy/cluster.json --design $TORCH_DESIGN --trace trace.tsv
 docker compose -f deploy/compose.yaml down
 ```
 
-The demo submits a seeded workload, waits for every job to complete,
+The demo needs the prepared serving trace
+([experiments/README.md](experiments/README.md#the-workload)). It submits a
+seeded workload from it, waits for every job to complete,
 checks that every GPU is released and no message failed, and prints
 per-job placements and the traffic. Set `TORCH_DESIGN` to `periodic` or
 `sampling` instead, or for `centralized` also set
 `COMPOSE_PROFILES=centralized` so the coordinator starts. Every design
-runs on the same four workers.
+runs on the same six workers, one per GPU type (T4, A10G, L40S, A100, H100,
+B200), each declaring 8 GPUs.
 
 `TORCH_MEMBERSHIP` picks membership: `static` (the default), `swim` for
 the peer-to-peer designs, or `registry` for centralized. Pass the same
-value to the demo with `--membership`. With dynamic membership a fifth
+value to the demo with `--membership`. With dynamic membership a seventh
 node, `a100-2`, can join; it is in the `joiners` profile, so it starts
 only when a scenario joins it:
 
@@ -325,7 +326,7 @@ only when a scenario joins it:
 export TORCH_DESIGN=gossip TORCH_MEMBERSHIP=swim
 docker compose -f deploy/compose.yaml up --build -d
 python -m deploy.demo --cluster deploy/cluster.json --design gossip --membership swim \
-    --scenario deploy/scenarios/join-leave.json
+    --trace trace.tsv --scenario deploy/scenarios/join-leave.json
 docker compose -f deploy/compose.yaml --profile joiners down
 ```
 
@@ -334,7 +335,7 @@ above); random crashes are picked with `--seed`:
 
 ```sh
 python -m deploy.demo --cluster deploy/cluster.json --design $TORCH_DESIGN \
-    --scenario deploy/scenarios/everything.json
+    --trace trace.tsv --duration 40 --scenario deploy/scenarios/everything.json
 ```
 
 - **Crashes** kill the node's container (`docker compose kill`); restarts
@@ -365,7 +366,7 @@ Docker:
 
 ```sh
 cargo run --release --manifest-path torchsched/Cargo.toml --bin torch-node -- \
-    --cluster deploy/cluster.json --design gossip --node l40-1 --port 8000
+    --cluster deploy/cluster.json --design gossip --node t4-1 --port 8000
 ```
 
 This is also what the Docker image runs (see

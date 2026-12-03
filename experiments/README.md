@@ -29,9 +29,13 @@ Runs every scheduling design on the same seeded workloads and writes a
 self-contained experiment report. Options are those of `torch-sweep --help`
 and are passed to it unchanged; options you leave out keep its defaults.
 
+Every run needs `--trace FILE`, the prepared serving trace, and `--load`, the
+offered load. [The workload](#the-workload) says how to get the trace and what
+the jobs are. The examples below call it `trace.tsv`.
+
 ```sh
-python -m experiments.sweep --out results/baseline
-python -m experiments.sweep --out results/sweeps --seeds 100 \
+python -m experiments.sweep --out results/baseline --trace trace.tsv --load 0.9
+python -m experiments.sweep --out results/sweeps --trace trace.tsv --load 0.9 --seeds 100 \
     --sweep max-staleness=0.5,1,3 --sweep interval=0.25,0.5,1 \
     --sweep sample-size=2,3,4 --sweep radius=1,2,3
 ```
@@ -43,7 +47,7 @@ dynamic membership. Every case uses the
 same workload for a given seed: centralized jobs enter through the
 coordinator, while peer-to-peer jobs enter round-robin over the workers in a
 seeded random order (the Docker demo uses the same order).
-`--designs`, `--placement`, `--jobs`, `--arrival-rate`, cluster sizes,
+`--designs`, `--placement`, `--nodes`, `--load`,
 network latency and protocol settings are configurable. Include staleness
 values near or below the push interval if the sweep should exercise expired
 records; values much larger than the interval mostly measure the baseline.
@@ -53,33 +57,31 @@ use every core by default; limit that with `--processes`.
 Use `--placement sia` to run the Sia-style fixed-size placement policy, or
 `--placement all` to include it alongside strict FIFO and backfill. The
 default `--placement both` retains the original comparison. Beehive always
-uses its own policy. The opt-in `--workload heterogeneous` keeps the legacy
-arrival times and job profiles but assigns seeded, job-specific A100/L40
-runtime ratios, so GPU-type preferences differ across jobs. For example:
+uses its own policy. For example:
 
 ```sh
 python -m experiments.sweep --designs centralized gossip --placement all \
-    --workload heterogeneous --seeds 30 --out results/sia
+    --trace trace.tsv --load 0.9 --out results/sia
 ```
 
 `--placement fastest` is a cheap speed-aware alternative: backfill, taking the
 group with room that runs the job fastest. Beehive ignores it.
 
-### Serving trace on six GPU types
+### The workload
 
-`--workload trace` replays LLM requests as short jobs on a mixed cluster. It
-takes arrival times, token counts and model sizes from the
+Jobs are LLM requests, run as short jobs on a mixed cluster. Arrival times,
+token counts and model sizes come from the
 [Swiss AI serving trace](https://huggingface.co/datasets/eth-easl/swissai-serving-trace)
 released with OpenTela. The trace is not part of this repository and its card
 gives only "other" as the license. Download `trace.jsonl` (7 GB), then:
 
 ```sh
 python -m experiments.prepare_trace trace.jsonl trace.tsv
-python -m experiments.sweep --workload trace --trace trace.tsv --nodes 96 \
+python -m experiments.sweep --trace trace.tsv --nodes 96 \
     --load 0.9 --duration 120 --warmup 24 --placement fastest --out results/trace
 ```
 
-**Cluster.** `--nodes N` 8-GPU nodes:
+**Cluster.** `--nodes N` (default 12) 8-GPU nodes:
 
 | Type | VRAM | Share of nodes | Dense FP16/BF16 TFLOPS | Memory GB/s |
 | --- | --- | --- | --- | --- |
@@ -141,13 +143,10 @@ several parameters. Values equal to the baseline are not rerun.
 
 ### Target load and warm-up
 
-`--load 0.7` offers jobs at 70% of the cluster's GPU capacity, whatever its
-size: the arrival rate comes from the GPU count and the mean job's
-GPU-seconds, and `--duration` (default 120 s of arrivals) sets the job
-count. It replaces `--jobs` and `--arrival-rate`, and `--sweep load=...`
-varies it. With a `nodes` sweep every size gets the same load, so
-`--scale-load` is not needed. The load is nominal: it assumes work splits
-over GPU types in proportion to their numbers.
+`--load` is the offered load as a share of the cluster's GPU capacity,
+whatever its size, so a `nodes` sweep keeps the same load per node, and
+`--sweep load=...` varies it. `--duration` (default 120 s of Poisson arrivals)
+sets how long jobs keep coming. See the note on load [above](#the-workload).
 
 The cluster starts empty, so early jobs find free GPUs far too easily.
 `--warmup 30` runs them but leaves jobs arriving in the first 30 s out of
@@ -157,9 +156,9 @@ final drain. Rejections, retries, messages, bytes, lost jobs and makespan
 still cover the whole run. Without `--warmup` every metric is as before.
 
 ```sh
-python -m experiments.sweep --out results/load \
+python -m experiments.sweep --out results/load --trace trace.tsv \
     --designs centralized gossip cells-gossip --placement backfill \
-    --load 0.7 --warmup 30 --forward-hold 0.1 --sweep nodes=24,96,384
+    --load 0.9 --warmup 30 --forward-hold 0.1 --sweep nodes=24,96,384
 ```
 
 ### Paired differences
@@ -183,19 +182,14 @@ python -m experiments.paired results/ring results/full
 
 ### Scaling the cluster
 
-`--sweep nodes=24,96,384,1536` resizes the cluster (keeping the L40/A100
-ratio) for every design. By default the workload stays fixed, so a larger
-cluster just gets emptier. Add `--scale-load` to scale `--jobs` and
-`--arrival-rate` with the node count, so every node sees the same load
-and the sizes are comparable. `arrival-rate`, `jobs` and `latency` can be
-swept too.
+`--sweep nodes=24,96,384,1536` resizes the cluster (keeping its mix of GPU
+types) for every design. The load stays the same, so the number of jobs grows
+with the cluster. `latency` can be swept too.
 
 `--forward-hold SECONDS` makes a node keep a job it cannot place for that
 long before forwarding it (`--forward-jitter` varies it). Without it, an
-unplaceable job circulates continuously and about 96% of all messages are
-`ForwardJob` and its ack. 0.1 s cuts messages about 5x at 96 and 384 nodes
-with about the same mean delay, and jitter made no measurable difference.
-The default is 0 (the legacy behavior); use 0.1 for scaling experiments.
+unplaceable job circulates continuously, and nearly all messages are
+`ForwardJob` and its ack. The default is 0; use 0.1 for scaling experiments.
 
 ### Cell designs: no node holds the whole cluster
 
@@ -208,10 +202,10 @@ cell. A job that fits nowhere in its cell moves on to another cell. They
 are opt-in: the default `--designs` leaves them out.
 
 ```sh
-python -m experiments.sweep --out results/cells \
+python -m experiments.sweep --out results/cells --trace trace.tsv --load 0.9 \
     --designs gossip sampling beehive cells-gossip cells-sampling cells-beehive \
     --placement backfill --membership static --seeds 5 \
-    --forward-hold 0.1 --scale-load --sweep nodes=24,96,384
+    --forward-hold 0.1 --sweep nodes=24,96,384
 ```
 
 Inside a cell everyone is a neighbor (`--cell-topology full`, the default),
@@ -249,10 +243,7 @@ its neighbors only. Messages a node sends leave when its work finishes.
 
 The report adds the busiest node's load: the share of the run it spent
 handling events (`mean_max_node_busy`). A value near 100% means a
-bottleneck. With 100 microseconds per request and 5 microseconds per status
-and constant load per node (`--forward-hold 0.1`, 5 seeds), the coordinator's
-load was 3% at 96 nodes, 10% at 384 and 38% at 1,536, while every distributed
-design's busiest node stayed under 1.5%.
+bottleneck.
 
 These costs are assumptions, not measurements. The simulator's own handlers
 take about 2 microseconds per event and 1 to 4 per status, because it does
@@ -282,23 +273,18 @@ deterministic: the same code and arguments produce the same metrics.
 ## `compare_cloud.py`
 
 Compares cluster runs (`python -m deploy.demo --results DIR`, one JSON per
-run) with simulated runs of the same design, seed, job count and cluster. The
-simulated side comes from `torch-sweep`, so build it first.
+run) with simulated runs of the same design, seed, workload and number of
+nodes. The simulated side comes from `torch-sweep`, so build it first. It
+takes AWS runs; the Docker demo's one-node-per-type cluster has no simulated
+match.
 
 ```sh
-python -m experiments.compare_cloud results/aws --latency 0.0002
-python -m experiments.compare_cloud results/aws --scenario experiments/scenarios/two-crashes-5s.json
+python -m experiments.compare_cloud results/aws --trace trace.tsv --latency 0.0002
+python -m experiments.compare_cloud results/aws --trace trace.tsv \
+    --scenario experiments/scenarios/two-crashes-5s.json
 ```
 
 It prints per-design means over seeds for cluster and simulator side by side,
 and the gap. `--latency` is the one-way time (half the measured round trip);
-`--l40-nodes`, `--a100-nodes` and `--forward-hold` must match the deployment.
-
-## Older measurements
-
-Performance tables from the Python simulator, the `compare_with_legacy.py`
-checks against the recorded legacy baseline, and the Python-only
-`faults.py` experiment were removed with the Python simulator; they are in
-the git history (see `git log -- experiments/README.md`). Use `--scenario`
-with `sweep.py` for fault experiments, for example
-`experiments/scenarios/two-crashes-permanent.json` with `--membership both`.
+`--forward-hold` must match the deployment, and the cluster runs must have
+used `--execution-scale 1`.

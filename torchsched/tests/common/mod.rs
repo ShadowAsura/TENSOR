@@ -8,6 +8,8 @@ use torch::types::ids::{GpuType, JobId, NodeId};
 use torch::types::metrics::Metric;
 use torch::runtime::sim::{SimResult, Simulator};
 use torch::types::{GpuGroup, Job, NodeSpec};
+use torch::util::Rng;
+use torch::workloads::Submission;
 use torch::util::{FxMap, FxSet};
 
 pub fn id(s: &str) -> NodeId {
@@ -131,4 +133,36 @@ pub fn mixed(l40: usize, a100: usize) -> Vec<NodeSpec> {
 
 pub fn node_ids(specs: &[NodeSpec]) -> Vec<NodeId> {
     specs.iter().map(|s| s.node_id).collect()
+}
+
+/// (GPU count, minimum VRAM per GPU in GB, shortest and longest L40 runtime)
+const PROFILES: [(u32, f64, f64, f64); 3] = [(1, 24.0, 2.0, 6.0), (1, 64.0, 4.0, 10.0), (2, 48.0, 6.0, 14.0)];
+
+/// `count` jobs for L40 and A100 clusters, with exponential interarrival
+/// times (`rate` jobs per second): input for the protocol tests.
+pub fn poisson_workload(seed: u64, count: usize, rate: f64) -> Vec<Submission> {
+    let mut rng = Rng::seeded(seed, &[], "workload");
+    let mut at = 0.0;
+    (0..count)
+        .map(|i| {
+            at += rng.expovariate(rate);
+            let (gpus, vram, lo, hi) = *rng.choice(&PROFILES);
+            let runtime = rng.uniform(lo, hi);
+            let runtimes = vec![(GpuType::new("L40"), runtime), (GpuType::new("A100"), runtime * 0.75)];
+            let job = Job::checked(JobId::new(&format!("job-{}", i + 1)), gpus, vram, runtimes).expect("valid job");
+            Submission { at, job: Arc::new(job) }
+        })
+        .collect()
+}
+
+/// A made-up trace file for tests: 8B, 32B and 70B requests a second apart.
+pub fn trace_file() -> String {
+    static FILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| {
+        let path = std::env::temp_dir().join(format!("torch-fixture-{}.tsv", std::process::id()));
+        let lines: String = (0..20_000).map(|i| format!("{i}\t{}\t400\t100\n", [8, 32, 70][i % 3])).collect();
+        std::fs::write(&path, lines).expect("write the fixture trace");
+        path.to_str().expect("a UTF-8 path").to_string()
+    })
+    .clone()
 }

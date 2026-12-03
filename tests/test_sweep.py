@@ -40,7 +40,7 @@ def make_row(case_index, design, seed, *, sweep="baseline", value=None, membersh
     row = {key: 1 for key in ROW_FIELDS}
     row.update(
         case_index=case_index, design=design, placement="backfill", membership=membership,
-        sweep=sweep, value=value, seed=seed, workload="legacy", delay=delay,
+        sweep=sweep, value=value, seed=seed, delay=delay,
         completion_time=delay + 1, utilization=0.5, interval=0.5, cell_size=8, contacts=5, cell_hops=None,
         message_counts={"Ping": 3, "StatusPush": 2}, message_bytes={"Ping": 30, "StatusPush": 40},
     )
@@ -150,12 +150,14 @@ def test_write_outputs_creates_machine_readable_results_and_report(tmp_path):
 @pytest.mark.skipif(find_binary() is None, reason="torch-sweep is not built")
 def test_driver_runs_the_real_binary_on_a_tiny_sweep(tmp_path):
     out = tmp_path / "out"
+    trace = tmp_path / "trace.tsv"  # made up: 8B, 32B and 70B requests a second apart
+    trace.write_text("".join(f"{i}\t{(8, 32, 70)[i % 3]}\t400\t100\n" for i in range(3000)))
     result = subprocess.run(
         [
             sys.executable, "-m", "experiments.sweep", "--out", str(out),
             "--designs", "centralized", "gossip", "--placement", "backfill",
-            "--membership", "dynamic", "--seeds", "2", "--jobs", "8",
-            "--l40-nodes", "1", "--a100-nodes", "1", "--sweep", "interval=1",
+            "--membership", "dynamic", "--seeds", "2", "--trace", str(trace),
+            "--load", "0.5", "--duration", "5", "--nodes", "6", "--sweep", "interval=1",
         ],
         cwd=ROOT, capture_output=True, text=True,
     )

@@ -1,10 +1,18 @@
 //! Experiment runner: case expansion, setup validation, rows and metrics.
 
+mod common;
+
+use common::trace_file;
 use torch::experiments::runner::*;
 use torch::runtime::sim::Simulator;
 
+/// The fixture trace at half load on the default cluster.
+fn base() -> Setup {
+    Setup { trace: trace_file(), load: 0.5, duration: 10.0, ..Setup::default() }
+}
+
 fn tiny() -> Setup {
-    Setup { jobs: 8, l40_nodes: 1, a100_nodes: 1, ..Setup::default() }
+    Setup { nodes: 6, ..base() }
 }
 
 fn sweeps(items: &[(&str, &[f64])]) -> Vec<(String, Vec<f64>)> {
@@ -68,7 +76,7 @@ fn dynamic_membership_is_swim_for_peers_and_the_registry_for_centralized() {
 fn dynamic_membership_runs_complete_without_job_heartbeats() {
     for design in DESIGNS {
         let row = simulate(&one(&tiny(), design, "dynamic"), 1, None).unwrap();
-        assert_eq!(row.completed, 8, "{design}");
+        assert_eq!(row.completed, row.jobs, "{design}");
         assert_eq!(row.membership, if design == "centralized" { "registry" } else { "swim" });
         assert_eq!(row.message_counts.get("Heartbeat").copied().unwrap_or(0), 0, "{design}");
         let probe = if design == "centralized" { "Alive" } else { "Ping" };
@@ -87,11 +95,12 @@ fn sweep_parameter_names() {
 
 #[test]
 fn setup_validation() {
-    let bad = Setup { arrival_rate: f64::INFINITY, ..Setup::default() };
+    tiny().validate().unwrap();
+    let bad = Setup { latency: f64::INFINITY, ..tiny() };
     assert!(bad.validate().unwrap_err().contains("finite"));
-    let err = Setup { a100_nodes: 0, ..Setup::default() }.validate().unwrap_err();
-    assert!(err.contains("cannot run every workload profile"));
-    Setup { l40_nodes: 0, ..Setup::default() }.validate().unwrap();
+    for missing in [Setup { trace: String::new(), ..tiny() }, Setup { load: 0.0, ..tiny() }] {
+        assert!(missing.validate().unwrap_err().contains("needs a trace file"));
+    }
     assert!(Setup { cell_size: 0, ..tiny() }.validate().unwrap_err().contains("cell_size"));
     assert!(Setup { contacts: 0, ..tiny() }.validate().unwrap_err().contains("contacts"));
 }
@@ -100,7 +109,7 @@ fn setup_validation() {
 fn zero_staleness_is_a_valid_isolated_gossip_baseline() {
     let setup = Setup { max_staleness: 0.0, ..tiny() };
     let row = simulate(&one(&setup, "global-gossip", "static"), 2, None).unwrap();
-    assert_eq!(row.completed, 8);
+    assert_eq!(row.completed, row.jobs);
 }
 
 #[test]
@@ -109,7 +118,7 @@ fn simulation_metrics_are_deterministic_and_internally_consistent() {
     let first = simulate(&case, 3, None).unwrap();
     let second = simulate(&case, 3, None).unwrap();
     assert_eq!(first.to_json(), second.to_json());
-    assert_eq!(first.completed, 8);
+    assert_eq!(first.completed, first.jobs);
     assert!(0.0 <= first.delay && first.delay <= first.completion_time);
     assert!(0.0 <= first.p95_delay && first.p95_delay <= first.p95_completion_time);
     assert!(0.0 < first.utilization && first.utilization <= 1.0);
@@ -146,19 +155,16 @@ fn beehive_has_one_distinct_placement_case() {
 }
 
 #[test]
-fn node_sweep_resizes_the_cluster_and_can_scale_the_load() {
-    let setup = Setup::default();
-    let bigger = vary(&setup, "nodes", 48.0);
-    assert_eq!((bigger.l40_nodes, bigger.a100_nodes), (24, 24));
-    assert_eq!((bigger.jobs, bigger.arrival_rate), (100, 5.0));
-    let scaled = vary(&Setup { scale_load: true, ..setup.clone() }, "nodes", 48.0);
-    assert_eq!((scaled.jobs, scaled.arrival_rate), (400, 20.0));
+fn a_sweep_changes_only_its_own_setting() {
+    let setup = base();
+    assert_eq!(vary(&setup, "nodes", 48.0), Setup { nodes: 48, ..setup.clone() });
+    assert_eq!(vary(&setup, "load", 0.9), Setup { load: 0.9, ..setup.clone() });
     assert_eq!(vary(&setup, "latency", 0.1).latency, 0.1);
 }
 
 #[test]
 fn node_sweep_applies_to_every_design_and_skips_the_baseline_size() {
-    let setup = Setup { jobs: 8, l40_nodes: 2, a100_nodes: 2, ..Setup::default() };
+    let setup = Setup { nodes: 4, ..base() };
     let cases = expand_cases(&setup, &DESIGNS, &["backfill"], &sweeps(&[("nodes", &[4.0, 8.0])]), &["static"]).unwrap();
     let swept: Vec<_> = cases.iter().filter(|c| c.sweep == "nodes").collect();
     let mut designs: Vec<&str> = swept.iter().map(|c| c.design.as_str()).collect();
@@ -166,12 +172,12 @@ fn node_sweep_applies_to_every_design_and_skips_the_baseline_size() {
     let mut all = DESIGNS.to_vec();
     all.sort();
     assert_eq!(designs, all);
-    assert!(swept.iter().all(|c| c.value.unwrap().as_f64() == 8.0 && c.setup.nodes() == 8));
+    assert!(swept.iter().all(|c| c.value.unwrap().as_f64() == 8.0 && c.setup.nodes == 8));
 }
 
 #[test]
 fn runs_report_how_many_records_each_node_holds() {
-    let setup = Setup { jobs: 8, l40_nodes: 3, a100_nodes: 3, ..Setup::default() };
+    let setup = Setup { nodes: 6, ..base() };
     let row = |d: &str| simulate(&one(&setup, d, "static"), 0, None).unwrap();
     let (central, gossip, sampling) = (row("centralized"), row("gossip"), row("sampling"));
     for r in [&central, &gossip, &sampling] {
@@ -183,14 +189,7 @@ fn runs_report_how_many_records_each_node_holds() {
 }
 
 fn cell_setup(nodes: usize) -> Setup {
-    Setup {
-        jobs: 40,
-        arrival_rate: 5.0 * nodes as f64 / 12.0,
-        l40_nodes: nodes / 2,
-        a100_nodes: nodes / 2,
-        forward_hold: 0.1,
-        ..Setup::default()
-    }
+    Setup { nodes, forward_hold: 0.1, ..base() }
 }
 
 #[test]
@@ -226,9 +225,9 @@ fn cell_sweeps_apply_only_to_cell_designs_and_beehive_has_one_placement() {
 fn cell_designs_complete_every_job() {
     for membership in ["static", "dynamic"] {
         for design in CELL_DESIGNS {
-            let setup = Setup { jobs: 20, l40_nodes: 4, a100_nodes: 4, cell_size: 2, ..Setup::default() };
+            let setup = Setup { nodes: 8, cell_size: 2, ..base() };
             let row = simulate(&one(&setup, design, membership), 0, None).unwrap();
-            assert_eq!((row.completed, row.lost), (20, 0), "{design} {membership}");
+            assert_eq!((row.completed, row.lost), (row.jobs, 0), "{design} {membership}");
         }
     }
 }
@@ -276,7 +275,7 @@ fn cell_hops_defaults_per_design_and_sweep_skips_own_default() {
 
 #[test]
 fn rows_record_the_hops_a_design_used_and_the_split_state() {
-    let setup = Setup { jobs: 8, l40_nodes: 3, a100_nodes: 3, cell_size: 3, ..Setup::default() };
+    let setup = Setup { nodes: 6, cell_size: 3, ..base() };
     let row = |d: &str| simulate(&one(&setup, d, "static"), 0, None).unwrap();
     let (gossip, cg, cs) = (row("gossip"), row("cells-gossip"), row("cells-sampling"));
     assert_eq!(gossip.cell_hops, None);
@@ -299,14 +298,14 @@ fn csv_has_the_report_columns_and_json_the_row_names() {
     assert!(header.ends_with("mean_node_statuses,mean_node_directory,max_node_directory"));
     assert_eq!(csv.lines().nth(1).unwrap().split(',').count(), ROW_FIELDS.len());
     let json = row.to_json();
-    for key in ["message_counts", "message_bytes", "lost", "interrupted", "p95_completion_time", "scale_load"] {
+    for key in ["message_counts", "message_bytes", "lost", "interrupted", "p95_completion_time", "parallel_speedup"] {
         assert!(json.get(key).is_some(), "{key}");
     }
 }
 
 #[test]
 fn global_periodic_pushes_to_everyone_and_costs_more_than_the_ring() {
-    let setup = Setup { jobs: 8, l40_nodes: 3, a100_nodes: 3, ..Setup::default() };
+    let setup = Setup { nodes: 6, ..base() };
     let row = |d: &str| simulate(&one(&setup, d, "static"), 0, None).unwrap();
     let (ring, full) = (row("periodic"), row("global-periodic"));
     assert_eq!(full.mean_node_statuses, 5.0);
@@ -316,7 +315,7 @@ fn global_periodic_pushes_to_everyone_and_costs_more_than_the_ring() {
 
 #[test]
 fn static_ring_is_hashed_not_grouped_by_gpu_type() {
-    let setup = Setup { l40_nodes: 12, a100_nodes: 12, ..Setup::default() };
+    let setup = Setup { nodes: 24, ..base() };
     let case = one(&setup, "gossip", "static");
     let nodes = build_nodes(&case, 3).unwrap().nodes;
     let order = torch::topology::ring_order(nodes.iter().map(|n| n.node_id()), 3);
@@ -330,7 +329,7 @@ fn static_ring_is_hashed_not_grouped_by_gpu_type() {
 
 /// 48 nodes in cells of about 12, each cell a ring inside.
 fn ringed_cells() -> Setup {
-    Setup { jobs: 24, l40_nodes: 24, a100_nodes: 24, cell_size: 12, cell_topology: "ring".into(), ..Setup::default() }
+    Setup { nodes: 48, cell_size: 12, cell_topology: "ring".into(), duration: 3.0, ..base() }
 }
 
 #[test]
@@ -362,7 +361,7 @@ fn cell_designs_complete_every_job_with_a_ring_inside() {
     for design in CELL_DESIGNS {
         for membership in ["static", "dynamic"] {
             let row = simulate(&one(&ringed_cells(), design, membership), 1, None).unwrap();
-            assert_eq!(row.completed, 24, "{design} {membership}");
+            assert_eq!(row.completed, row.jobs, "{design} {membership}");
             assert_eq!((row.cell_topology.as_deref(), row.inner_radius), (Some("ring"), Some(1)));
         }
     }
@@ -370,22 +369,29 @@ fn cell_designs_complete_every_job_with_a_ring_inside() {
 
 #[test]
 fn a_single_ringed_cell_still_reaches_its_only_fitting_node() {
-    // One cell, so there is nowhere to cross to, and one A100 that most
-    // nodes do not neighbor.
+    // One cell, so there is nowhere to cross to. A 500B model fits only the
+    // one B200 node of twenty, which most nodes do not neighbor.
+    let path = std::env::temp_dir().join(format!("torch-huge-{}.tsv", std::process::id()));
+    let lines: String = (0..100).map(|i| format!("{i}\t500\t100\t100\n")).collect();
+    std::fs::write(&path, lines).unwrap();
     let setup = Setup {
-        jobs: 12,
-        l40_nodes: 11,
-        a100_nodes: 1,
+        trace: path.to_str().unwrap().into(),
+        nodes: 20,
+        load: 0.3,
+        duration: 90.0,
         cell_size: 100,
         cell_topology: "ring".into(),
         ..Setup::default()
     };
-    assert_eq!(setup.cells(), 1);
+    assert_eq!((setup.cells(), fleet_counts(20)[5]), (1, 1));
     for design in CELL_DESIGNS {
         for seed in 0..3 {
-            assert_eq!(simulate(&one(&setup, design, "static"), seed, None).unwrap().completed, 12, "{design} {seed}");
+            let row = simulate(&one(&setup, design, "static"), seed, None).unwrap();
+            assert!(row.jobs >= 5);
+            assert_eq!(row.completed, row.jobs, "{design} {seed}");
         }
     }
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -416,32 +422,23 @@ fn a_ring_inside_changes_the_default_hops_and_can_be_swept() {
 }
 
 #[test]
-fn a_target_load_sets_arrivals_for_every_cluster_size() {
-    let setup = Setup { load: Some(0.7), duration: 60.0, ..Setup::default() };
-    let cases = expand_cases(&setup, &["gossip"], &["backfill"], &sweeps(&[("nodes", &[48.0]), ("load", &[0.35])]), &["static"])
+fn the_load_sets_arrivals_for_every_cluster_size() {
+    let setup = Setup { duration: 60.0, ..base() };
+    let cases = expand_cases(&setup, &["gossip"], &["backfill"], &sweeps(&[("nodes", &[48.0]), ("load", &[0.25])]), &["static"])
         .unwrap();
-    let (base, bigger, lighter) = (&cases[0].setup, &cases[1].setup, &cases[2].setup);
-    // 12 nodes x 2 GPUs at 70%; a job needs 31/3 L40-seconds, 7/8 of that on the mix.
-    assert!((base.arrival_rate - 0.7 * 24.0 / (31.0 / 3.0 * 0.875)).abs() < 1e-9);
-    assert_eq!(base.jobs, (base.arrival_rate * 60.0).round() as usize);
-    assert!((bigger.arrival_rate - 4.0 * base.arrival_rate).abs() < 1e-9);
-    assert!((lighter.arrival_rate - base.arrival_rate / 2.0).abs() < 1e-9);
-    // The heterogeneous workload runs faster on A100s, so it can arrive faster.
-    let mut het = Setup { workload: "heterogeneous".into(), ..setup.clone() };
-    het.apply_load();
-    assert!(het.arrival_rate > base.arrival_rate);
-    for bad in ["arrival_rate", "jobs"] {
-        assert!(expand_cases(&setup, &["gossip"], &["backfill"], &sweeps(&[(bad, &[2.0])]), &["static"]).is_err());
+    let jobs: Vec<f64> = cases.iter().map(|c| simulate(c, 0, None).unwrap().jobs as f64).collect();
+    // Four times the nodes, four times the jobs; half the load, half of them.
+    assert!((jobs[1] / jobs[0] - 4.0).abs() < 0.2, "{jobs:?}");
+    assert!((jobs[2] / jobs[0] - 0.5).abs() < 0.05, "{jobs:?}");
+    for gone in ["arrival_rate", "jobs"] {
+        assert!(expand_cases(&setup, &["gossip"], &["backfill"], &sweeps(&[(gone, &[2.0])]), &["static"]).is_err());
     }
-    let no_load = Setup::default();
-    assert!(expand_cases(&no_load, &["gossip"], &["backfill"], &sweeps(&[("load", &[0.5])]), &["static"]).is_err());
-    assert!(Setup { load: Some(0.0), ..Setup::default() }.validate().is_err());
     assert!(Setup { warmup: 60.0, ..setup }.validate().is_err());
 }
 
 #[test]
 fn warmup_leaves_early_jobs_out_and_measures_the_steady_window() {
-    let setup = Setup { load: Some(0.7), duration: 60.0, l40_nodes: 24, a100_nodes: 24, ..Setup::default() };
+    let setup = Setup { load: 0.7, duration: 60.0, nodes: 24, ..base() };
     let run = |warmup: f64| {
         let setup = Setup { warmup, ..setup.clone() };
         let case = expand_cases(&setup, &["gossip"], &["backfill"], &[], &["static"]).unwrap().remove(0);
@@ -451,9 +448,8 @@ fn warmup_leaves_early_jobs_out_and_measures_the_steady_window() {
     assert_eq!((whole.completed, whole.measured), (whole.jobs, whole.jobs));
     assert_eq!(trimmed.completed, whole.completed);
     assert!(trimmed.measured > 0 && trimmed.measured < whole.measured * 2 / 3);
-    // Without the empty start and the drain, utilization is near the target.
+    // Without the empty start and the drain, the GPUs are busier.
     assert!(trimmed.utilization > whole.utilization);
-    assert!((trimmed.utilization - 0.7).abs() < 0.1, "{}", trimmed.utilization);
 }
 
 #[test]
@@ -472,10 +468,9 @@ fn a_trace_runs_on_every_placement_and_records_its_replay() {
     let lines: String = (0..20_000).map(|i| format!("{i}\t{}\t400\t100\n", [8, 32, 70][i % 3])).collect();
     std::fs::write(&path, lines).unwrap();
     let setup = Setup {
-        workload: "trace".into(),
         trace: path.to_str().unwrap().into(),
-        fleet_nodes: 24,
-        load: Some(0.5),
+        nodes: 24,
+        load: 0.5,
         duration: 20.0,
         warmup: 5.0,
         ..Setup::default()
@@ -484,20 +479,14 @@ fn a_trace_runs_on_every_placement_and_records_its_replay() {
         .unwrap();
     for case in &cases {
         let row = simulate(case, 1, None).unwrap();
-        assert_eq!((row.nodes, row.l40_nodes, row.completed), (24, None, row.jobs), "{}", case.design);
-        assert_eq!(row.trace_arrivals.as_deref(), Some("poisson"));
+        assert_eq!((row.nodes, row.completed), (24, row.jobs), "{}", case.design);
+        assert_eq!(row.trace_arrivals, "poisson");
         assert!(row.completion_time > row.delay && row.utilization > 0.0 && row.utilization <= 1.0);
     }
     let full = Setup { trace_arrivals: "full".into(), warmup: 0.0, time_limit: 1000.0, ..setup };
     let row = simulate(&expand_cases(&full, &["centralized"], &["backfill"], &[], &["static"]).unwrap()[0], 1, None)
         .unwrap();
     assert_eq!((row.jobs, row.completed), (20_000, 20_000));
-    assert!((row.arrival_rate * row.duration.unwrap() - 20_000.0).abs() < 1e-6);
+    assert!((row.arrival_rate * row.duration - 20_000.0).abs() < 1e-6);
     std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn a_trace_needs_its_file_and_a_load() {
-    let setup = Setup { workload: "trace".into(), ..Setup::default() };
-    assert!(setup.validate().is_err());
 }

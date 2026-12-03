@@ -5,6 +5,8 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::{json, Value};
 
+mod common;
+
 fn run(args: &[&str], stdin: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_torch-tools"))
         .args(args)
@@ -29,19 +31,64 @@ fn scenario_file(name: &str, data: &Value) -> String {
     path.to_str().unwrap().to_owned()
 }
 
+/// The workers `torch-tools cluster` lists, as a cluster config.
+fn cluster_config(nodes: &str) -> String {
+    ok(&["cluster", "--nodes", nodes]).to_string()
+}
+
 #[test]
-fn workload_is_seeded_and_in_the_wire_shape() {
-    let a = ok(&["workload", "--seed", "4", "--jobs", "6", "--arrival-rate", "2"]);
-    assert_eq!(a, ok(&["workload", "--seed", "4", "--jobs", "6", "--arrival-rate", "2"]));
-    assert_ne!(a, ok(&["workload", "--seed", "5", "--jobs", "6", "--arrival-rate", "2"]));
+fn cluster_lists_the_workers_torch_sweep_simulates() {
+    let workers = ok(&["cluster", "--nodes", "12"])["workers"].as_array().unwrap().clone();
+    let specs = torch::experiments::runner::fleet_cluster(12);
+    assert_eq!(workers.len(), 12);
+    for (worker, spec) in workers.iter().zip(&specs) {
+        assert_eq!(worker["id"], spec.node_id.name());
+        assert_eq!(worker["gpus"], serde_json::to_value(&spec.gpus).unwrap());
+    }
+}
+
+#[test]
+fn workload_is_the_one_torch_sweep_generates_for_the_same_cluster() {
+    let trace = common::trace_file();
+    let go = |seed: &str| {
+        let args = ["workload", "--trace", &trace[..], "--load", "0.5", "--duration", "5", "--seed", seed];
+        let out = run(&args, &cluster_config("12"));
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let a = go("4");
+    assert_eq!(a, go("4"));
+    assert_ne!(a, go("5"));
+    let setup = torch::experiments::runner::Setup {
+        trace: trace.clone(),
+        load: 0.5,
+        duration: 5.0,
+        ..Default::default()
+    };
+    let jobs = torch::workloads::load_trace(&trace).unwrap().workload(4, &setup.replay()).unwrap();
+    let want: Vec<Value> = jobs.iter().map(|s| json!({"at": s.at, "job": &*s.job})).collect();
+    // Compare after the same JSON round trip, which can move a float by one bit.
+    let want: Value = serde_json::from_str(&json!(want).to_string()).unwrap();
+    assert_eq!(a["submissions"], want);
+    // The wire shape: jobs say how many GPUs they take on each type.
     let subs = a["submissions"].as_array().unwrap();
-    assert_eq!(subs.len(), 6);
-    let job = &subs[0]["job"];
-    assert_eq!(job["job_id"], "job-1");
-    assert!(job["gpu_count"].is_u64() && job["min_vram_gb"].is_f64());
-    assert!(job["runtime_by_gpu"]["L40"].is_f64() && job["runtime_by_gpu"]["A100"].is_f64());
-    let times: Vec<f64> = subs.iter().map(|s| s["at"].as_f64().unwrap()).collect();
-    assert!(times.windows(2).all(|w| w[0] <= w[1]));
+    assert!(subs.iter().any(|s| s["job"]["gpus_by_type"].is_object()));
+    assert!(subs[0]["job"]["runtime_by_gpu"]["H100"].is_f64());
+}
+
+#[test]
+fn the_aws_worker_list_is_up_to_date() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/aws/workers.json");
+    let committed: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(committed, ok(&["cluster", "--nodes", "12"]), "regenerate: torch-tools cluster --nodes 12");
+}
+
+#[test]
+fn workload_rejects_workers_of_unknown_gpus() {
+    let config = json!({"workers": [{"id": "x", "gpus": [{"gpu_type": "L40", "count": 2, "vram_gb": 48}]}]});
+    let out = run(&["workload", "--trace", "/nonexistent", "--load", "0.5"], &config.to_string());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("known type"));
 }
 
 #[test]
@@ -114,8 +161,8 @@ fn bad_input_exits_nonzero_with_a_message_on_stderr() {
         assert!(!out.stderr.is_empty());
     }
     assert_eq!(run(&["frobnicate"], "").status.code(), Some(2));
-    assert_eq!(run(&["workload", "--arrival-rate", "0"], "").status.code(), Some(1));
-    assert_eq!(run(&["workload", "--jobs", "x"], "").status.code(), Some(2));
+    assert_eq!(run(&["workload"], "").status.code(), Some(2));
+    assert_eq!(run(&["cluster", "--nodes", "x"], "").status.code(), Some(2));
 }
 
 #[test]

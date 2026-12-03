@@ -5,13 +5,12 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::clusters::{
     self, BeehiveOptions, CellTopology, CentralizedMembership, CentralizedOptions, ForwardingSpec, Layout,
     NodeBuilder, PeerOptions, PlacementKind, SwimSetup, TopologyKind,
 };
-use crate::forwarding::cells::DEFAULT_CELL_HOPS;
 use crate::types::ids::{JobId, NodeId};
 use crate::types::metrics::Metric;
 use crate::node::Node;
@@ -20,10 +19,7 @@ use crate::runtime::sim::{ServiceModel, Simulator};
 use crate::topology;
 use crate::types::{GpuGroup, NodeSpec};
 use crate::util::{FxMap, FxSet};
-use crate::workloads::{
-    heterogeneous_workload, ingress_order, load_trace, mean_gpu_seconds, poisson_workload, Arrivals, Replay, FLEET,
-    FLEET_NODE_GPUS, PROFILES,
-};
+use crate::workloads::{ingress_order, load_trace, Arrivals, Replay, FLEET, FLEET_NODE_GPUS};
 
 pub const DESIGNS: [&str; 6] = ["centralized", "global-gossip", "gossip", "periodic", "sampling", "beehive"];
 /// Each runs its base design (the name after "cells-") inside linked cells.
@@ -68,9 +64,7 @@ pub fn sweep_parameter(name: &str) -> Option<&'static str> {
         "forward-hold" => "forward_hold",
         "forward-jitter" => "forward_jitter",
         "nodes" => "nodes",
-        "arrival-rate" => "arrival_rate",
         "load" => "load",
-        "jobs" => "jobs",
         "latency" => "latency",
         "service-event" => "service_event",
         "service-status" => "service_status",
@@ -83,7 +77,7 @@ pub fn sweep_parameter(name: &str) -> Option<&'static str> {
 }
 
 pub fn is_integer_parameter(parameter: &str) -> bool {
-    matches!(parameter, "radius" | "sample_size" | "nodes" | "jobs" | "cell_size" | "contacts" | "cell_hops" | "inner_radius")
+    matches!(parameter, "radius" | "sample_size" | "nodes" | "cell_size" | "contacts" | "cell_hops" | "inner_radius")
 }
 
 fn is_cell_design(d: &str) -> bool {
@@ -108,7 +102,7 @@ pub fn parameter_applies(parameter: &str, design: &str) -> bool {
         "sample_size" => matches!(design, "sampling" | "cells-sampling"),
         "radius" => matches!(design, "gossip" | "periodic" | "sampling" | "beehive") || is_cell_design(design),
         "forward_hold" | "forward_jitter" => forwarding.contains(&design),
-        "nodes" | "arrival_rate" | "load" | "jobs" | "latency" | "service_event" | "service_status" => {
+        "nodes" | "load" | "latency" | "service_event" | "service_status" => {
             ALL_DESIGNS.contains(&design)
         }
         "cell_size" | "contacts" | "cell_hops" | "inner_radius" => is_cell_design(design),
@@ -123,20 +117,16 @@ pub fn known_parameter(parameter: &str) -> bool {
 /// Workload, cluster, network, and protocol settings shared by cases.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Setup {
-    pub jobs: usize,
-    pub arrival_rate: f64,
-    /// Offered load as a share of the cluster's GPU capacity. When set,
-    /// `arrival_rate` and `jobs` follow from it (see [`Setup::apply_load`]).
-    pub load: Option<f64>,
-    /// Seconds of arrivals to generate when `load` is set.
+    /// Offered load as a share of the cluster's GPU capacity; it sets the
+    /// arrival rate. Must be set (positive).
+    pub load: f64,
+    /// Seconds of Poisson arrivals.
     pub duration: f64,
     /// Jobs arriving before this many seconds are run but not measured.
     pub warmup: f64,
-    pub l40_nodes: usize,
-    pub a100_nodes: usize,
-    /// Cluster size of the "trace" workload, split over `FLEET` by share.
-    pub fleet_nodes: usize,
-    /// The trace file of the "trace" workload.
+    /// Workers in the cluster, split over the GPU types of `FLEET` by share.
+    pub nodes: usize,
+    /// The serving trace jobs are taken from. Must be set.
     pub trace: String,
     /// "poisson" or "full": see [`Arrivals`].
     pub trace_arrivals: String,
@@ -160,25 +150,18 @@ pub struct Setup {
     pub inner_radius: usize,
     pub forward_hold: f64,
     pub forward_jitter: f64,
-    /// When sweeping `nodes`, scale `jobs` and `arrival_rate` with the cluster.
-    pub scale_load: bool,
     pub service_event: f64,
     pub service_status: f64,
     pub time_limit: f64,
-    pub workload: String,
 }
 
 impl Default for Setup {
     fn default() -> Self {
         Setup {
-            jobs: 100,
-            arrival_rate: 5.0,
-            load: None,
+            load: 0.0,
             duration: 120.0,
             warmup: 0.0,
-            l40_nodes: 6,
-            a100_nodes: 6,
-            fleet_nodes: 12,
+            nodes: 12,
             trace: String::new(),
             trace_arrivals: "poisson".into(),
             parallel_speedup: 1.8,
@@ -195,48 +178,26 @@ impl Default for Setup {
             inner_radius: 1,
             forward_hold: 0.0,
             forward_jitter: 0.0,
-            scale_load: false,
             service_event: 0.0,
             service_status: 0.0,
             time_limit: 10_000.0,
-            workload: "legacy".into(),
         }
     }
 }
 
 impl Setup {
     pub fn validate(&self) -> Result<(), String> {
-        if !["legacy", "heterogeneous", "trace"].contains(&self.workload.as_str()) {
-            return Err(format!("unknown workload {:?}", self.workload));
-        }
-        if self.jobs < 1 {
-            return Err("jobs must be positive".into());
-        }
-        if self.arrival_rate <= 0.0 {
-            return Err("arrival_rate must be positive".into());
-        }
-        if self.nodes() < 1 {
+        if self.nodes < 1 {
             return Err("the cluster needs at least one worker".into());
         }
-        if self.traced() {
-            if self.trace.is_empty() || self.load.is_none() {
-                return Err("the trace workload needs a trace file and a load".into());
-            }
-            Arrivals::parse(&self.trace_arrivals)?;
-            if !(1.0..=2.0).contains(&self.parallel_speedup) {
-                return Err("parallel_speedup must be between 1 and 2".into());
-            }
-        } else {
-            let specs = self.specs();
-            let groups: Vec<&GpuGroup> = specs.iter().flat_map(|s| s.gpus.iter()).collect();
-            for (gpu_count, min_vram, _, _) in PROFILES {
-                if !groups.iter().any(|g| gpu_count <= g.count && min_vram <= g.vram_gb) {
-                    return Err("the cluster cannot run every workload profile".into());
-                }
-            }
+        if self.trace.is_empty() || !(self.load > 0.0 && self.load.is_finite()) {
+            return Err("a run needs a trace file and a positive, finite load".into());
+        }
+        let arrivals = Arrivals::parse(&self.trace_arrivals)?;
+        if !(1.0..=2.0).contains(&self.parallel_speedup) {
+            return Err("parallel_speedup must be between 1 and 2".into());
         }
         for v in [
-            self.arrival_rate,
             self.latency,
             self.interval,
             self.max_staleness,
@@ -282,16 +243,13 @@ impl Setup {
         if self.contacts < 1 {
             return Err("contacts must be at least 1".into());
         }
-        if self.load.is_some_and(|l| !(l > 0.0 && l.is_finite())) {
-            return Err("load must be positive and finite".into());
-        }
         if !(self.duration > 0.0 && self.duration.is_finite()) {
             return Err("duration must be positive and finite".into());
         }
         if !(self.warmup >= 0.0 && self.warmup.is_finite()) {
             return Err("warmup must be finite and nonnegative".into());
         }
-        if self.load.is_some() && self.warmup >= self.duration {
+        if arrivals == Arrivals::Poisson && self.warmup >= self.duration {
             return Err("warmup must be shorter than duration".into());
         }
         if self.inner_radius < 1 {
@@ -299,24 +257,6 @@ impl Setup {
         }
         CellTopology::parse(&self.cell_topology, self.inner_radius)?;
         Ok(())
-    }
-
-    /// With `load` set, derive `arrival_rate` from the cluster's GPUs and
-    /// the job mix, and `jobs` from `duration`. The load is nominal: for the
-    /// two-type workloads it assumes work splits over GPU types in proportion
-    /// to their numbers. A trace derives them from its own requests instead
-    /// (see [`Setup::replay`]).
-    pub fn apply_load(&mut self) {
-        let Some(load) = self.load else { return };
-        if self.traced() {
-            return;
-        }
-        let specs = self.specs();
-        let gpus: u32 = specs.iter().map(|s| s.gpu_count()).sum();
-        let a100: u32 = specs[self.l40_nodes..].iter().map(|s| s.gpu_count()).sum();
-        let per_job = mean_gpu_seconds(self.workload == "heterogeneous", a100 as f64 / gpus as f64);
-        self.arrival_rate = load * gpus as f64 / per_job;
-        self.jobs = ((self.arrival_rate * self.duration).round() as usize).max(1);
     }
 
     /// Nodes of its cell a cell design passes a job to before it leaves.
@@ -332,28 +272,16 @@ impl Setup {
 
     /// How many cells the cell designs split the cluster into.
     pub fn cells(&self) -> usize {
-        let n = self.nodes() as f64 / self.cell_size as f64;
+        let n = self.nodes as f64 / self.cell_size as f64;
         (n.round_ties_even() as usize).max(1)
     }
 
-    pub fn nodes(&self) -> usize {
-        if self.traced() {
-            self.fleet_nodes
-        } else {
-            self.l40_nodes + self.a100_nodes
-        }
-    }
-
-    pub fn traced(&self) -> bool {
-        self.workload == "trace"
-    }
-
-    /// How the trace is replayed (the setup must be valid and traced).
+    /// How the trace is replayed (the setup must be valid).
     pub fn replay(&self) -> Replay {
         Replay {
-            nodes: fleet_counts(self.fleet_nodes),
+            nodes: fleet_counts(self.nodes),
             speedup: self.parallel_speedup,
-            load: self.load.expect("a trace has a load"),
+            load: self.load,
             duration: self.duration,
             arrivals: Arrivals::parse(&self.trace_arrivals).expect("validated arrivals"),
         }
@@ -361,16 +289,9 @@ impl Setup {
 
     /// The cluster's workers.
     pub fn specs(&self) -> Vec<NodeSpec> {
-        if self.traced() {
-            fleet_cluster(self.fleet_nodes)
-        } else {
-            cluster(self.l40_nodes, self.a100_nodes)
-        }
+        fleet_cluster(self.nodes)
     }
 }
-
-// Silence the unused import when DEFAULT_CELL_HOPS is only used in docs.
-const _: &[(&str, usize); 4] = &DEFAULT_CELL_HOPS;
 
 /// A swept value: integer parameters stay integers in the output.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -407,21 +328,6 @@ pub struct Case {
     pub sweep: String,
     pub value: Option<SweepValue>,
     pub setup: Setup,
-}
-
-/// The standard experiment cluster: L40 nodes first, then A100 nodes.
-pub fn cluster(l40_nodes: usize, a100_nodes: usize) -> Vec<NodeSpec> {
-    let mut out = Vec::new();
-    for (gpu_type, count, vram) in [("L40", l40_nodes, 48.0), ("A100", a100_nodes, 80.0)] {
-        for i in 0..count {
-            let group = GpuGroup::new(crate::types::ids::GpuType::new(gpu_type), 2, vram).expect("valid group");
-            out.push(
-                NodeSpec::checked(NodeId::new(&format!("{}-{}", gpu_type.to_lowercase(), i + 1)), vec![group])
-                    .expect("valid spec"),
-            );
-        }
-    }
-    out
 }
 
 /// How many of `nodes` each `FLEET` model gets: its share, with the leftover
@@ -600,17 +506,15 @@ pub struct Row {
     pub sweep: String,
     pub value: Option<SweepValue>,
     pub seed: u64,
+    /// Jobs the seed generated, and their mean arrival rate.
     pub jobs: usize,
     pub arrival_rate: f64,
-    pub load: Option<f64>,
-    /// None unless `load` is set.
-    pub duration: Option<f64>,
+    pub load: f64,
+    /// Seconds of arrivals.
+    pub duration: f64,
     pub warmup: f64,
     /// Workers in the cluster.
     pub nodes: usize,
-    /// None for the trace workload, as is `a100_nodes`.
-    pub l40_nodes: Option<usize>,
-    pub a100_nodes: Option<usize>,
     pub latency: f64,
     pub interval: f64,
     pub max_staleness: f64,
@@ -627,14 +531,11 @@ pub struct Row {
     pub inner_radius: Option<usize>,
     pub forward_hold: f64,
     pub forward_jitter: f64,
-    pub scale_load: bool,
     pub service_event: f64,
     pub service_status: f64,
     pub time_limit: f64,
-    pub workload: String,
-    /// None unless the workload is a trace, as is `parallel_speedup`.
-    pub trace_arrivals: Option<String>,
-    pub parallel_speedup: Option<f64>,
+    pub trace_arrivals: String,
+    pub parallel_speedup: f64,
     pub completed: usize,
     /// Completed jobs the delay and completion times cover.
     pub measured: usize,
@@ -680,14 +581,15 @@ pub const ROW_FIELDS: [&str; 55] = [
     "duration",
     "warmup",
     "nodes",
-    "l40_nodes",
-    "a100_nodes",
     "latency",
     "interval",
     "max_staleness",
     "retry_interval",
     "radius",
     "sample_size",
+    "cell_size",
+    "contacts",
+    "cell_hops",
     "cell_topology",
     "inner_radius",
     "forward_hold",
@@ -695,7 +597,6 @@ pub const ROW_FIELDS: [&str; 55] = [
     "service_event",
     "service_status",
     "time_limit",
-    "workload",
     "trace_arrivals",
     "parallel_speedup",
     "completed",
@@ -775,11 +676,8 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         .then(|| ServiceModel { per_event: setup.service_event, per_status: setup.service_status });
     let Built { nodes, joiner } = build_nodes(case, seed)?;
     let mut sim = Simulator::new(nodes, setup.latency, seed, service);
-    let workload = match setup.workload.as_str() {
-        "trace" => load_trace(&setup.trace)?.workload(seed, &setup.replay())?,
-        "heterogeneous" => heterogeneous_workload(seed, setup.jobs, setup.arrival_rate),
-        _ => poisson_workload(seed, setup.jobs, setup.arrival_rate),
-    };
+    let replay = setup.replay();
+    let workload = load_trace(&setup.trace)?.workload(seed, &replay)?;
     let mut ids: Vec<NodeId> = sim.nodes.keys().copied().collect();
     let workers: Vec<NodeId> = ids.iter().copied().filter(|n| n.name() != "coordinator").collect();
     let mut resolved = None;
@@ -813,7 +711,7 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         sim.apply(r, build.as_ref().map(|b| b as &dyn Fn(&NodeSpec) -> Node), 2.0).map_err(|e| e.0)?;
     }
     let last_arrival = workload.last().expect("a workload has jobs").at;
-    let full = setup.traced() && setup.trace_arrivals == "full";
+    let full = replay.arrivals == Arrivals::Full;
     sim.run(Some(setup.time_limit + if full { last_arrival } else { 0.0 }), true);
     let result = &sim.result;
 
@@ -868,7 +766,7 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
     let mut throughput = completed.len() as f64 / makespan;
     if setup.warmup > 0.0 {
         // The steady window: after the warm-up, while jobs are still arriving.
-        let (from, to) = (setup.warmup, workload.last().expect("jobs is positive").at);
+        let (from, to) = (setup.warmup, workload.last().expect("a workload has jobs").at);
         if to <= from {
             return Err(format!("arrivals end before the {from} s warm-up does"));
         }
@@ -896,17 +794,11 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         value: case.value,
         seed,
         jobs: workload.len(),
-        arrival_rate: if setup.traced() {
-            workload.len() as f64 / if full { last_arrival } else { setup.duration }
-        } else {
-            setup.arrival_rate
-        },
+        arrival_rate: workload.len() as f64 / if full { last_arrival } else { setup.duration },
         load: setup.load,
-        duration: setup.load.map(|_| if full { last_arrival } else { setup.duration }),
+        duration: if full { last_arrival } else { setup.duration },
         warmup: setup.warmup,
-        nodes: setup.nodes(),
-        l40_nodes: (!setup.traced()).then_some(setup.l40_nodes),
-        a100_nodes: (!setup.traced()).then_some(setup.a100_nodes),
+        nodes: setup.nodes,
         latency: setup.latency,
         interval: setup.interval,
         max_staleness: setup.max_staleness,
@@ -920,13 +812,11 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         inner_radius: (is_cell_design(&case.design) && setup.cell_topology == "ring").then_some(setup.inner_radius),
         forward_hold: setup.forward_hold,
         forward_jitter: setup.forward_jitter,
-        scale_load: setup.scale_load,
         service_event: setup.service_event,
         service_status: setup.service_status,
         time_limit: setup.time_limit,
-        workload: setup.workload.clone(),
-        trace_arrivals: setup.traced().then(|| setup.trace_arrivals.clone()),
-        parallel_speedup: setup.traced().then_some(setup.parallel_speedup),
+        trace_arrivals: setup.trace_arrivals.clone(),
+        parallel_speedup: setup.parallel_speedup,
         completed: completed.len(),
         measured: measured.len(),
         delay: mean(&delays),
@@ -961,7 +851,7 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
 /// `cell_hops` is the design's own default unless the setup sets it).
 pub fn current_value(setup: &Setup, parameter: &str, design: &str) -> f64 {
     match parameter {
-        "nodes" => setup.nodes() as f64,
+        "nodes" => setup.nodes as f64,
         "cell_hops" if is_cell_design(design) => setup.hops_in_cell(design) as f64,
         "cell_hops" => setup.cell_hops.map_or(f64::NAN, |h| h as f64),
         "interval" => setup.interval,
@@ -970,9 +860,7 @@ pub fn current_value(setup: &Setup, parameter: &str, design: &str) -> f64 {
         "radius" => setup.radius as f64,
         "forward_hold" => setup.forward_hold,
         "forward_jitter" => setup.forward_jitter,
-        "arrival_rate" => setup.arrival_rate,
-        "load" => setup.load.unwrap_or(f64::NAN),
-        "jobs" => setup.jobs as f64,
+        "load" => setup.load,
         "latency" => setup.latency,
         "service_event" => setup.service_event,
         "service_status" => setup.service_status,
@@ -984,36 +872,17 @@ pub fn current_value(setup: &Setup, parameter: &str, design: &str) -> f64 {
 }
 
 /// The setup with one sweep parameter changed.
-///
-/// `nodes` resizes the cluster keeping its mix of GPU types. With
-/// `scale_load`, it also scales `jobs` and `arrival_rate` by the same factor.
 pub fn vary(setup: &Setup, parameter: &str, value: f64) -> Setup {
     let mut s = setup.clone();
     match parameter {
-        "nodes" => {
-            let base = setup.nodes();
-            let total = value as usize;
-            if setup.traced() {
-                s.fleet_nodes = total;
-            } else {
-                let l40 = (total as f64 * setup.l40_nodes as f64 / base as f64).round_ties_even() as usize;
-                s.l40_nodes = l40;
-                s.a100_nodes = total - l40;
-            }
-            if setup.scale_load {
-                s.jobs = ((setup.jobs as f64 * total as f64 / base as f64).round_ties_even() as usize).max(1);
-                s.arrival_rate = setup.arrival_rate * total as f64 / base as f64;
-            }
-        }
+        "nodes" => s.nodes = value as usize,
         "interval" => s.interval = value,
         "max_staleness" => s.max_staleness = value,
         "sample_size" => s.sample_size = value as usize,
         "radius" => s.radius = value as usize,
         "forward_hold" => s.forward_hold = value,
         "forward_jitter" => s.forward_jitter = value,
-        "arrival_rate" => s.arrival_rate = value,
-        "load" => s.load = Some(value),
-        "jobs" => s.jobs = value as usize,
+        "load" => s.load = value,
         "latency" => s.latency = value,
         "service_event" => s.service_event = value,
         "service_status" => s.service_status = value,
@@ -1023,7 +892,6 @@ pub fn vary(setup: &Setup, parameter: &str, value: f64) -> Setup {
         "inner_radius" => s.inner_radius = value as usize,
         other => panic!("unknown sweep parameter {other:?}"),
     }
-    s.apply_load(); // a new cluster size or load means new arrivals
     s
 }
 
@@ -1055,17 +923,7 @@ pub fn expand_cases(
         if !known_parameter(p) {
             return Err(format!("unknown sweep parameter {p:?}"));
         }
-        if p == "load" && setup.load.is_none() {
-            return Err("sweeping load needs a baseline load".into());
-        }
-        if setup.load.is_some() && (p == "arrival_rate" || p == "jobs") {
-            return Err(format!("{} follows from the load, so it cannot be swept", p.replace('_', "-")));
-        }
     }
-    let mut baseline = setup.clone();
-    baseline.apply_load();
-    baseline.validate()?;
-    let setup = &baseline;
     let mut cases = Vec::new();
     for design in designs {
         if !ALL_DESIGNS.contains(design) {
@@ -1213,9 +1071,4 @@ pub fn summarize(rows: &[Row]) -> Vec<Summary> {
             }
         })
         .collect()
-}
-
-#[allow(dead_code)]
-fn _json_used() -> Value {
-    json!(null)
 }

@@ -1,9 +1,10 @@
 # TORCH cluster: one container per node, all from one image, for any design.
 # CPU only; jobs are simulated. Published ports bind to 127.0.0.1 only.
+# One worker per GPU type (T4, A10G, L40S, A100, H100, B200), 8 GPUs each.
 #
 #   export TORCH_DESIGN=gossip            # or periodic, sampling
 #   docker compose -f deploy/compose.yaml up --build -d
-#   python -m deploy.demo --cluster deploy/cluster.json --design $TORCH_DESIGN
+#   python -m deploy.demo --cluster deploy/cluster.json --design $TORCH_DESIGN --trace trace.tsv
 #   docker compose -f deploy/compose.yaml down
 #
 # The centralized design also runs the coordinator, which is in the
@@ -11,7 +12,8 @@
 #
 #   export TORCH_DESIGN=centralized COMPOSE_PROFILES=centralized
 #
-# The demo needs httpx and the `torch-tools` binary, built once with
+# The demo needs a trace file (see experiments/README.md), httpx and the
+# `torch-tools` binary, built once with
 #   cargo build --release --manifest-path torchsched/Cargo.toml
 #
 # TORCH_EXECUTION_SCALE (default 0.1) multiplies job runtimes.
@@ -23,7 +25,7 @@
 #
 #   export TORCH_DESIGN=gossip TORCH_MEMBERSHIP=swim
 #   docker compose -f deploy/compose.yaml up --build -d
-#   python -m deploy.demo --cluster deploy/cluster.json --design gossip \
+#   python -m deploy.demo --cluster deploy/cluster.json --design gossip --trace trace.tsv \
 #       --membership swim --scenario deploy/scenarios/join-leave.json
 #   docker compose -f deploy/compose.yaml --profile joiners down
 #
@@ -35,7 +37,7 @@
 #   export TORCH_DESIGN=gossip TORCH_MEMBERSHIP=swim \
 #          TORCH_CLUSTER=deploy/cluster-cells.json
 #   docker compose -f deploy/compose.yaml up --build -d
-#   python -m deploy.demo --cluster deploy/cluster-cells.json --design gossip \
+#   python -m deploy.demo --cluster deploy/cluster-cells.json --design gossip --trace trace.tsv \
 #       --membership swim --scenario deploy/scenarios/join-leave.json
 #
 # Startup: under centralized, workers report their status as soon as they
@@ -80,7 +82,7 @@ services:
     command: ["--node=coordinator"]
     ports: ["127.0.0.1:8100:8000"]
 
-  l40-1:
+  t4-1:
     <<: *worker
     # The one service that builds the image; `up --build` builds it before
     # starting any container.
@@ -88,26 +90,36 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     pull_policy: missing  # override the anchor's `never`
-    command: ["--node=l40-1"]
+    command: ["--node=t4-1"]
     ports: ["127.0.0.1:8101:8000"]
 
-  l40-2:
+  a10g-1:
     <<: *worker
-    command: ["--node=l40-2"]
+    command: ["--node=a10g-1"]
     ports: ["127.0.0.1:8102:8000"]
+
+  l40s-1:
+    <<: *worker
+    command: ["--node=l40s-1"]
+    ports: ["127.0.0.1:8103:8000"]
 
   a100-1:
     <<: *worker
     command: ["--node=a100-1"]
-    ports: ["127.0.0.1:8103:8000"]
-
-  mixed-1:
-    <<: *worker
-    command: ["--node=mixed-1"]
     ports: ["127.0.0.1:8104:8000"]
+
+  h100-1:
+    <<: *worker
+    command: ["--node=h100-1"]
+    ports: ["127.0.0.1:8105:8000"]
+
+  b200-1:
+    <<: *worker
+    command: ["--node=b200-1"]
+    ports: ["127.0.0.1:8106:8000"]
 
   a100-2:
     <<: *worker
     profiles: [joiners]
     command: ["--node=a100-2"]
-    ports: ["127.0.0.1:8105:8000"]
+    ports: ["127.0.0.1:8107:8000"]

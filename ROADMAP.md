@@ -22,8 +22,9 @@
   seeded workloads: over 200 seeds for every design, with static and
   dynamic membership, and under crashes at 48 and 96 nodes, the metrics
   agree within sampling noise. Runs use their own random streams, so
-  individual seeds differ from the old Python runs. The Docker demo and a
-  small AWS cluster run the Rust node.
+  individual seeds differ from the old Python runs. The Docker demo runs
+  the Rust node. A small AWS cluster ran it with an earlier two-GPU-type
+  setup; it has not been rerun on the current six types.
 - **Deployment.** A Docker image, one cluster config and Compose file for
   every design, and an end-to-end demo that checks completions, released
   GPUs and failed messages.

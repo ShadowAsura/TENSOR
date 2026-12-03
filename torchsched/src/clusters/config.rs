@@ -616,9 +616,9 @@ mod tests {
     #[test]
     fn nodes_advertise_the_address_of_their_config_entry() {
         let config = with_design(&deploy("cluster.json"), "gossip");
-        let loaded = load_node(&config, "l40-1").unwrap();
-        assert_eq!(loaded.node.info.address.as_deref(), Some("http://l40-1:8000"));
-        assert_eq!(loaded.addresses.len(), 6);
+        let loaded = load_node(&config, "t4-1").unwrap();
+        assert_eq!(loaded.node.info.address.as_deref(), Some("http://t4-1:8000"));
+        assert_eq!(loaded.addresses.len(), 8);
     }
 
     #[test]
@@ -648,8 +648,8 @@ mod tests {
         assert!(with_membership(&config, "paxos").is_err());
         // the options of an object membership survive
         let mut tuned = config.clone();
-        tuned["gossip"]["membership"] = json!({"kind": "static", "introducers": ["l40-1"]});
-        assert_eq!(with_membership(&tuned, "swim").unwrap()["gossip"]["membership"]["introducers"], json!(["l40-1"]));
+        tuned["gossip"]["membership"] = json!({"kind": "static", "introducers": ["t4-1"]});
+        assert_eq!(with_membership(&tuned, "swim").unwrap()["gossip"]["membership"]["introducers"], json!(["t4-1"]));
     }
 
     #[test]
