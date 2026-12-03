@@ -26,10 +26,13 @@ HOSTS = {"w1": "ec2-user@10.0.0.1", "w2": "ec2-user@10.0.0.2", "coordinator": "e
 class FakeRun:
     def __init__(self, fail_on=None):
         self.calls = []
+        self.inputs = {}  # host -> what was sent on stdin
         self.fail_on = fail_on
 
     def __call__(self, command, **options):
         self.calls.append(command)
+        if options.get("input") is not None:
+            self.inputs[command[-2]] = options["input"]
         if self.fail_on and self.fail_on in command[-1]:
             raise subprocess.CalledProcessError(1, command, stderr="boom")
         return SimpleNamespace(stdout="ok")
@@ -77,7 +80,7 @@ def test_launch_runs_chosen_nodes_and_clears_the_rest():
     assert "docker rm -f torch" in by_host["ec2-user@10.0.0.9"]
 
 
-def test_launch_passes_the_bearer_token_as_container_environment():
+def test_launch_sends_the_bearer_token_on_stdin_only():
     run = FakeRun()
     control = SshControl(HOSTS, run=run)
     control.launch(
@@ -86,9 +89,21 @@ def test_launch_passes_the_bearer_token_as_container_environment():
         design="gossip",
         auth_token="0123456789abcdef",
     )
-    command = remote_commands(run)[0][1]
-    assert "-e TORCH_AUTH_TOKEN=0123456789abcdef" in command
-    assert "--auth-token" not in command  # avoid exposing it in the process arguments
+    command = dict(remote_commands(run))["ec2-user@10.0.0.1"]
+    assert "cat | sudo docker run" in command
+    assert "--env-file /dev/stdin" in command
+    # Only the node being launched gets the token, and never in an argument.
+    assert run.inputs == {"ec2-user@10.0.0.1": "TORCH_AUTH_TOKEN=0123456789abcdef\n"}
+    assert not any("0123456789abcdef" in argument for call in run.calls for argument in call)
+
+
+def test_launch_timeout_is_reported_without_the_command():
+    def run(command, **options):
+        raise subprocess.TimeoutExpired(command, 120)
+
+    control = SshControl({"w1": "h"}, run=run)
+    with pytest.raises(RuntimeError, match="w1: timed out after 120s"):
+        control.launch(["w1"], image="i", design="gossip", auth_token="0123456789abcdef")
 
 
 def test_launch_rejects_unknown_nodes_and_reports_remote_failures():

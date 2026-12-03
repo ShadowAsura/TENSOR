@@ -69,9 +69,10 @@ class SshControl:
         identity = ["-i", self.key] if self.key else []
         return ["ssh", *SSH_OPTIONS, *identity, self.hosts[node], command]
 
-    def run(self, node: str, command: str) -> str:
+    def run(self, node: str, command: str, *, stdin: str | None = None) -> str:
         """
-        Run a shell command on `node`'s VM and return its output.
+        Run a shell command on `node`'s VM and return its output. Pass
+        secrets as `stdin`: the command shows up in process lists and errors.
         """
         done = self._run(
             self.ssh_command(node, command),
@@ -79,6 +80,7 @@ class SshControl:
             capture_output=True,
             text=True,
             timeout=self.timeout,
+            input=stdin,
         )
         return done.stdout
 
@@ -103,7 +105,7 @@ class SshControl:
         membership: str | None,
         execution_scale: float,
         fault_injection: bool = True,
-        auth_token: str | None = None,
+        auth: bool = False,
     ) -> str:
         arguments = [
             f"--cluster={CLUSTER_FILE}",
@@ -115,12 +117,12 @@ class SshControl:
             arguments.append(f"--membership={membership}")
         if fault_injection:
             arguments.append("--allow-fault-injection")
-        environment = ""
-        if auth_token:
-            environment = f"-e TORCH_AUTH_TOKEN={shlex.quote(auth_token)} "
+        # With `auth`, the environment (the token) arrives on stdin. `cat` gives
+        # Docker a pipe, since /dev/stdin cannot be opened if sshd uses a socket.
+        feed, environment = ("cat | ", "--env-file /dev/stdin ") if auth else ("", "")
         return (
             f"sudo docker rm -f {CONTAINER} >/dev/null 2>&1; "
-            f"sudo docker run -d --name {CONTAINER} --network host "
+            f"{feed}sudo docker run -d --name {CONTAINER} --network host "
             f"{environment}"
             f"-v {CLUSTER_FILE}:{CLUSTER_FILE}:ro "
             f"{shlex.quote(image)} {' '.join(shlex.quote(a) for a in arguments)}"
@@ -157,8 +159,9 @@ class SshControl:
                         membership=membership,
                         execution_scale=execution_scale,
                         fault_injection=fault_injection,
-                        auth_token=auth_token,
+                        auth=bool(auth_token),
                     ),
+                    stdin=f"TORCH_AUTH_TOKEN={auth_token}\n" if auth_token else None,
                 )
             else:
                 self.stop_node(node)
@@ -214,6 +217,8 @@ class SshControl:
                     future.result()
                 except subprocess.CalledProcessError as error:
                     raise RuntimeError(f"{node}: {error.stderr.strip() or error}") from error
+                except subprocess.TimeoutExpired as error:
+                    raise RuntimeError(f"{node}: timed out after {error.timeout}s") from error
 
 
 def nodes_to_run(config: Mapping, design: str) -> list[str]:
