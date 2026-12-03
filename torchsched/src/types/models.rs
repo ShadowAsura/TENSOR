@@ -66,7 +66,9 @@ impl NodeSpec {
 
 /// A request for whole, homogeneous GPUs on one node, inside one group.
 /// `runtime_by_gpu` keys are exactly the compatible GPU types (a tiny
-/// vector: linear scan beats a map).
+/// vector: linear scan beats a map). A job that is split differently on
+/// different types, as a model needs more small GPUs than large ones, lists
+/// those counts in `gpus_by_type`; other types take `gpu_count`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Job {
@@ -76,6 +78,9 @@ pub struct Job {
     /// On the wire an object `{"A100": 1.5}`.
     #[serde(with = "runtimes")]
     pub runtime_by_gpu: Vec<(GpuType, f64)>,
+    /// On the wire an object `{"T4": 8}`, omitted when empty.
+    #[serde(default, with = "counts", skip_serializing_if = "Vec::is_empty")]
+    pub gpus_by_type: Vec<(GpuType, u32)>,
 }
 
 impl Job {
@@ -86,7 +91,7 @@ impl Job {
         min_vram_gb: f64,
         runtime_by_gpu: Vec<(GpuType, f64)>,
     ) -> Result<Job, String> {
-        let j = Job { job_id, gpu_count, min_vram_gb, runtime_by_gpu };
+        let j = Job { job_id, gpu_count, min_vram_gb, runtime_by_gpu, gpus_by_type: Vec::new() };
         j.validate()?;
         Ok(j)
     }
@@ -103,7 +108,14 @@ impl Job {
         if self.runtime_by_gpu.is_empty() || self.runtime_by_gpu.iter().any(|(_, t)| !(*t > 0.0)) {
             return Err("runtime_by_gpu must be nonempty with positive runtimes".into());
         }
+        if self.gpus_by_type.iter().any(|(_, n)| *n < 1) {
+            return Err("gpus_by_type counts must be positive".into());
+        }
         Ok(())
+    }
+    /// The GPUs the job takes on this type.
+    pub fn gpus_on(&self, gpu_type: GpuType) -> u32 {
+        self.gpus_by_type.iter().find(|(t, _)| *t == gpu_type).map_or(self.gpu_count, |(_, n)| *n)
     }
     pub fn runtime_on(&self, gpu_type: GpuType) -> Option<f64> {
         self.runtime_by_gpu.iter().find(|(t, _)| *t == gpu_type).map(|(_, r)| *r)
@@ -112,7 +124,7 @@ impl Job {
     /// Whether this group could ever run the job, ignoring current load.
     pub fn can_use(&self, group: &GpuGroup) -> bool {
         self.runtime_on(group.gpu_type).is_some()
-            && self.gpu_count <= group.count
+            && self.gpus_on(group.gpu_type) <= group.count
             && self.min_vram_gb <= group.vram_gb
     }
 }
@@ -167,7 +179,7 @@ impl Status {
             .iter()
             .zip(self.free_gpus.iter())
             .enumerate()
-            .filter(move |(_, (g, free))| job.can_use(g) && job.gpu_count <= **free)
+            .filter(move |(_, (g, free))| job.can_use(g) && job.gpus_on(g.gpu_type) <= **free)
             .map(|(i, _)| i)
     }
 }
@@ -242,7 +254,7 @@ mod tests {
             job_id: JobId::new(id),
             gpu_count: count,
             min_vram_gb: vram,
-            runtime_by_gpu: rt.iter().map(|(t, r)| (GpuType::new(t), *r)).collect(),
+            runtime_by_gpu: rt.iter().map(|(t, r)| (GpuType::new(t), *r)).collect(), gpus_by_type: Vec::new(),
         }
     }
     fn j(count: u32, vram: f64) -> Job {
@@ -347,6 +359,27 @@ mod tests {
 }
 
 /// `runtime_by_gpu` as a JSON object, keeping the order of the pairs.
+mod counts {
+    use serde::ser::SerializeMap;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::collections::BTreeMap;
+
+    use crate::types::ids::GpuType;
+
+    pub fn serialize<S: Serializer>(pairs: &[(GpuType, u32)], s: S) -> Result<S::Ok, S::Error> {
+        let mut map = s.serialize_map(Some(pairs.len()))?;
+        for (gpu, count) in pairs {
+            map.serialize_entry(gpu, count)?;
+        }
+        map.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(GpuType, u32)>, D::Error> {
+        let map = BTreeMap::<String, u32>::deserialize(d)?;
+        Ok(map.into_iter().map(|(t, n)| (GpuType::new(&t), n)).collect())
+    }
+}
+
 mod runtimes {
     use serde::de::{MapAccess, Visitor};
     use serde::ser::SerializeMap;

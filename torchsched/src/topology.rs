@@ -94,6 +94,25 @@ pub fn full_mesh(node_ids: &[NodeId]) -> OrdMap<NodeId, NodeSet> {
     out
 }
 
+/// The node after `here` in [`ring_order`] of `node_ids` (with `here` added),
+/// found in one pass. `here` itself if there is no other node.
+pub fn ring_successor<I: IntoIterator<Item = NodeId>>(node_ids: I, here: NodeId, seed: u64) -> NodeId {
+    let compare = |a: &(u64, NodeId), b: &(u64, NodeId)| a.0.cmp(&b.0).then_with(|| by_name(a.1, b.1));
+    let from = (stable_hash(seed, here), here);
+    // (the next one up, the first of all, for wrapping around)
+    let (mut after, mut first): (Option<(u64, NodeId)>, (u64, NodeId)) = (None, from);
+    for node in node_ids {
+        let key = (stable_hash(seed, node), node);
+        if compare(&key, &first).is_lt() {
+            first = key;
+        }
+        if compare(&key, &from).is_gt() && after.is_none_or(|best| compare(&key, &best).is_lt()) {
+            after = Some(key);
+        }
+    }
+    after.unwrap_or(first).1
+}
+
 /// Every node's position on the ring, from a hash of its id (duplicates
 /// removed). Any node can compute it from the member set alone, and a join
 /// or a departure moves no other node.
@@ -348,6 +367,22 @@ mod tests {
     }
     fn eq(a: &NodeSet, b: &NodeSet) -> bool {
         a.len() == b.len() && a.iter().all(|x| b.contains(x))
+    }
+
+    #[test]
+    fn ring_successor_follows_ring_order() {
+        for count in [1usize, 2, 3, 12, 40] {
+            let a = ids(count);
+            for seed in 0..5 {
+                let order = ring_order(a.clone(), seed);
+                for (at, &here) in order.iter().enumerate() {
+                    let next = order[(at + 1) % count];
+                    assert_eq!(ring_successor(a.iter().copied(), here, seed), next);
+                    let others = a.iter().copied().filter(|&n| n != here);
+                    assert_eq!(ring_successor(others, here, seed), next);
+                }
+            }
+        }
     }
 
     #[test]

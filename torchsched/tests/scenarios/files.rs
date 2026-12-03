@@ -40,7 +40,7 @@ fn examples_load_and_name_deployed_nodes() {
     };
     let workers = ids("workers");
     let joiners = ids("joiners");
-    let experiment: Vec<NodeId> = torch::experiments::runner::cluster(6, 6).iter().map(|s| s.node_id).collect();
+    let experiment: Vec<NodeId> = torch::experiments::runner::fleet_cluster(12).iter().map(|s| s.node_id).collect();
     for path in examples() {
         let s = load_scenario(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let joined = s.joined();
@@ -49,7 +49,7 @@ fn examples_load_and_name_deployed_nodes() {
                 assert!(joiners.contains(&node), "{}: {node}", path.display());
             } else {
                 assert!(workers.contains(&node), "{}: {node}", path.display());
-                assert!(experiment.contains(&node), "{}: {node} not in cluster(6, 6)", path.display());
+                assert!(experiment.contains(&node), "{}: {node} not in the 12-node cluster", path.display());
             }
         }
     }

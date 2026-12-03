@@ -89,6 +89,9 @@ pub fn check_job(job: &Job) -> Result<(), CodecError> {
     if job.gpu_count < 1 {
         return invalid("gpu_count must be positive");
     }
+    if job.gpus_by_type.iter().any(|(_, n)| *n < 1) {
+        return invalid("gpus_by_type counts must be positive");
+    }
     if !(job.min_vram_gb >= 0.0 && job.min_vram_gb.is_finite()) {
         return invalid("min_vram_gb must be nonnegative");
     }
@@ -201,7 +204,7 @@ mod tests {
             job_id: JobId::new("j1"),
             gpu_count: 2,
             min_vram_gb: 40.0,
-            runtime_by_gpu: vec![(GpuType::new("A100"), 1.5), (GpuType::new("L40"), 2.0)],
+            runtime_by_gpu: vec![(GpuType::new("A100"), 1.5), (GpuType::new("L40"), 2.0)], gpus_by_type: Vec::new(),
         })
     }
     fn member() -> Member {

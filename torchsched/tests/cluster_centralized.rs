@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use torch::clusters::{centralized, CentralizedOptions, PlacementKind};
-use torch::types::events::Event;
+use torch::types::events::{Event, TimerKey};
 use torch::types::ids::{JobId, NodeId};
 use torch::types::messages::{LookupReply, Message, MsgKind, StatusChanged, StatusPush};
 use torch::types::metrics::Metric;
@@ -12,7 +12,6 @@ use torch::scenarios::MessageLoss;
 use torch::runtime::sim::{ServiceModel, SimResult, Simulator};
 use torch::types::{NodeSpec, Status};
 use torch::util::{FxMap, FxSet};
-use torch::workloads::poisson_workload;
 
 fn run_centralized(
     specs: &[NodeSpec],
@@ -130,15 +129,20 @@ fn status(name: &str) -> std::sync::Arc<Status> {
 }
 
 #[test]
-fn service_cost_is_per_event_plus_per_status_carried() {
+fn service_cost_is_per_network_request_plus_per_status_it_carries() {
     let model = ServiceModel { per_event: 0.001, per_status: 0.0001 };
     let (one, two) = (status("a"), status("b"));
-    let recv = |msg: Message| Event::Received { sender: id("x"), msg };
-    assert_eq!(model.cost(&Event::JobSubmitted(a100_job("j", 1.0))), 0.001);
-    assert!((model.cost(&recv(StatusChanged { status: one.clone() }.into())) - 0.0011).abs() < 1e-12);
-    assert!((model.cost(&recv(StatusPush { statuses: vec![one.clone(), two] }.into())) - 0.0012).abs() < 1e-12);
-    let lookup = recv(LookupReply { lookup_id: torch::types::ids::Tag::new(id("x"), 1), candidates: vec![one; 10] }.into());
-    assert!((model.cost(&lookup) - 0.002).abs() < 1e-12);
+    let cost = |event: &Event| model.cost(id("me"), event);
+    let recv = |from: &str, msg: Message| Event::Received { sender: id(from), msg };
+    assert_eq!(cost(&Event::JobSubmitted(a100_job("j", 1.0))), 0.001);
+    assert!((cost(&recv("x", StatusChanged { status: one.clone() }.into())) - 0.0011).abs() < 1e-12);
+    assert!((cost(&recv("x", StatusPush { statuses: vec![one.clone(), two] }.into())) - 0.0012).abs() < 1e-12);
+    let lookup = || LookupReply { lookup_id: torch::types::ids::Tag::new(id("me"), 1), candidates: vec![one.clone(); 10] };
+    assert!((cost(&recv("x", lookup().into())) - 0.002).abs() < 1e-12);
+    // In process: free.
+    assert_eq!(cost(&recv("me", lookup().into())), 0.0);
+    assert_eq!(cost(&Event::TimerFired(TimerKey::local(1))), 0.0);
+    assert_eq!(cost(&Event::Boot), 0.0);
 }
 
 fn run_service(workers: usize, jobs: usize, service: Option<ServiceModel>) -> SimResult {
@@ -168,11 +172,13 @@ fn busy_node_queues_work_and_finishes_later_than_instant_handling() {
 }
 
 #[test]
-fn coordinator_scan_work_grows_with_the_cluster() {
-    let service = Some(ServiceModel { per_event: 0.0, per_status: 0.0001 });
-    let small = run_service(4, 16, service);
-    let large = run_service(32, 16, service);
-    assert!(large.busy_seconds[&id("coordinator")] > 2.0 * small.busy_seconds[&id("coordinator")]);
+fn busy_time_is_also_totalled_inside_the_window() {
+    // Ten submissions of 1 s each, back to back from t = 0.
+    let mut sim = backlogged_coordinator(10);
+    sim.busy_window = (2.5, 4.0);
+    sim.run(Some(1000.0), true);
+    assert!((sim.result.window_busy_seconds[&id("coordinator")] - 1.5).abs() < 1e-9);
+    assert!(sim.result.busy_seconds[&id("coordinator")] >= 10.0);
 }
 
 #[test]
@@ -181,6 +187,49 @@ fn service_model_runs_are_deterministic() {
     let (a, b) = (run_service(6, 12, service), run_service(6, 12, service));
     assert_eq!(a.end_time, b.end_time);
     assert_eq!(a.busy_seconds, b.busy_seconds);
+}
+
+/// Submit `jobs` to a coordinator that takes 1 s per submission, all at once
+/// but 1 ms apart, so that all but the first wait in line.
+fn backlogged_coordinator(jobs: usize) -> Simulator {
+    let worker = spec("w", vec![gpu("A100", 1, 80.0)]);
+    let nodes = centralized(&[worker], PlacementKind::Strict, &CentralizedOptions::default()).unwrap();
+    let service = ServiceModel { per_event: 1.0, per_status: 0.0 };
+    let mut sim = Simulator::new(nodes, 0.01, 0, Some(service));
+    for i in 0..jobs {
+        sim.submit(a100_job(&format!("j{i}"), 1.0), 0.001 * i as f64, id("coordinator"));
+    }
+    sim
+}
+
+#[test]
+fn events_waiting_for_a_busy_node_are_handled_in_arrival_order() {
+    let mut sim = backlogged_coordinator(20);
+    sim.run(Some(1000.0), true);
+    let accepted: Vec<(String, f64)> = sim
+        .result
+        .observations
+        .iter()
+        .filter_map(|o| match &o.metric {
+            Metric::JobAccepted { job_id, .. } => Some((job_id.name().to_string(), o.time)),
+            _ => None,
+        })
+        .collect();
+    let names: Vec<&str> = accepted.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, (0..20).map(|i| format!("j{i}")).collect::<Vec<_>>());
+    // One submission per second of service time.
+    assert!(accepted.windows(2).all(|w| w[1].1 - w[0].1 >= 1.0 - 1e-9));
+}
+
+#[test]
+fn a_crash_loses_waiting_events_even_if_the_node_restarts_before_it_was_free() {
+    let mut sim = backlogged_coordinator(5);
+    // Down and up again while still inside the first submission's second.
+    sim.crash(id("coordinator"), 0.1, Some(0.2));
+    sim.run(Some(100.0), false);
+    let lost: Vec<&str> = sim.result.lost_jobs.iter().map(|j| j.name()).collect();
+    assert!(["j1", "j2", "j3", "j4"].iter().all(|j| lost.contains(j)), "{lost:?}");
+    assert!(completed(&sim.result).len() <= 1);
 }
 
 // ---- lost messages: one coordinator, one worker -------------------------------
@@ -237,6 +286,15 @@ fn unconfirmed_start_is_abandoned_but_its_finish_still_counts() {
     assert_eq!(abandoned, vec![("j1", "w", "StartRequest")]);
     assert_eq!(r.executions.len(), 1);
     assert_eq!(completed_by(&r).len(), 1);
+}
+
+#[test]
+fn a_worker_whose_first_report_is_lost_is_asked_again() {
+    // Both the boot report (t=0) and the answer to the first ask (t=1) are lost.
+    let r = lossy_centralized(vec![loss(&["StatusPush"], Some(1.5))], 10.0, None);
+    assert_eq!(r.dropped.named(), vec![("StatusPush", 2)]);
+    assert_eq!(r.messages.get(MsgKind::ReportStatus), 2);
+    assert_eq!(completed_by(&r), vec![("j1".to_string(), "w".to_string())]);
 }
 
 #[test]

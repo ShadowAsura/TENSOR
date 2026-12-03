@@ -14,7 +14,6 @@ use torch::runtime::sim::{SimResult, Simulator};
 use torch::topology::{self, ring_order};
 use torch::types::{Job, NodeSpec};
 use torch::util::FxSet;
-use torch::workloads::poisson_workload;
 
 // ---- crashes ---------------------------------------------------------------------
 

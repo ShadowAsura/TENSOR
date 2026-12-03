@@ -4,8 +4,14 @@ Submit a seeded workload to a running TORCH cluster and check the results.
 Start a cluster first (see compose.yaml in this folder), then run from the
 repository root with the same design:
 
-    python -m deploy.demo --cluster deploy/cluster.json --design centralized
-    python -m deploy.demo --cluster deploy/cluster.json --design gossip --jobs 30 --seed 3
+    python -m deploy.demo --cluster deploy/cluster.json --trace trace.tsv --design centralized
+    python -m deploy.demo --cluster deploy/cluster.json --trace trace.tsv --design gossip \\
+        --load 0.9 --duration 40 --seed 3
+
+The jobs are `torch-sweep`'s: requests drawn from the serving trace with
+Poisson arrivals, offering `--load` to this cluster's GPUs for `--duration`
+workload seconds. The trace is not in the repository; see
+experiments/README.md for how to download and prepare it.
 
 Jobs are submitted at their workload arrival times multiplied by
 `--execution-scale` (keep it equal to the cluster's TORCH_EXECUTION_SCALE).
@@ -22,7 +28,7 @@ is that of `torchsched/src/scenarios.rs`; examples are in deploy/scenarios). Its
 workload seconds, scaled by `--execution-scale` like arrivals, and random
 crashes are picked with `--seed`:
 
-    python -m deploy.demo --cluster deploy/cluster.json --design gossip \\
+    python -m deploy.demo --cluster deploy/cluster.json --trace trace.tsv --design gossip \\
         --scenario deploy/scenarios/crash-restart.json
 
 * A crash kills the node's container (`docker compose kill`, so the whole
@@ -228,11 +234,25 @@ class Scenario:
         )
 
 
-def load_workload(seed: int, jobs: int, arrival_rate: float) -> list[Submission]:
+def load_workload(
+    config: dict, trace: str, seed: int, load: float, duration: float, speedup: float
+) -> list[Submission]:
+    """
+    The jobs `torch-sweep` generates for a cluster with `config`'s workers.
+    """
     data = run_tool(
-        "workload", "--seed", str(seed), "--jobs", str(jobs), "--arrival-rate", str(arrival_rate)
+        "workload", "--trace", trace, "--load", str(load), "--duration", str(duration),
+        "--seed", str(seed), "--parallel-speedup", str(speedup),
+        stdin=json.dumps(config),
     )
     return [Submission(s["at"], s["job"]) for s in data["submissions"]]
+
+
+def ingress_order(seed: int, nodes: list[str]) -> list[str]:
+    """
+    The order jobs enter the nodes, the same seeded shuffle `torch-sweep` uses.
+    """
+    return run_tool("ingress", "--seed", str(seed), "--nodes", ",".join(nodes))["ingress"]
 
 
 def resolve_scenario(path: str, seed: int, workers: list[str], horizon: float) -> Scenario:
@@ -634,9 +654,11 @@ def main() -> None:
         choices=("static", "swim", "registry"),
         help="the membership the cluster runs (its TORCH_MEMBERSHIP)",
     )
-    parser.add_argument("--jobs", type=int, default=20)
+    parser.add_argument("--trace", required=True, help="the serving trace (experiments/prepare_trace.py)")
+    parser.add_argument("--load", type=float, default=0.9, help="offered load, as in torch-sweep")
+    parser.add_argument("--duration", type=float, default=20.0, help="workload seconds of arrivals")
+    parser.add_argument("--parallel-speedup", type=float, default=1.8)
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--arrival-rate", type=float, default=5.0, help="jobs per workload second")
     parser.add_argument("--execution-scale", type=float, default=0.1)
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for jobs")
     parser.add_argument("--scenario", help="scenario file of faults")
@@ -678,7 +700,9 @@ def main() -> None:
     try:
         workload = [
             Submission(s.at, {**s.job, "job_id": f"{run}-{s.job['job_id']}"})
-            for s in load_workload(args.seed, args.jobs, args.arrival_rate)
+            for s in load_workload(
+                config, args.trace, args.seed, args.load, args.duration, args.parallel_speedup
+            )
         ]
     except ToolError as error:
         parser.error(str(error))
@@ -752,6 +776,7 @@ def main() -> None:
                     runner.start()
                 except (httpx.HTTPError, subprocess.CalledProcessError, OSError) as error:
                     fail(f"starting the scenario: {error}")
+            targets = ingress_order(args.seed, targets)
             for index, submission in enumerate(workload):
                 delay = started + submission.at * args.execution_scale - time.monotonic()
                 if delay > 0:
@@ -819,11 +844,26 @@ def main() -> None:
                 "seed": args.seed,
                 "execution_scale": args.execution_scale,
                 "backend": args.backend,
+                "nodes": len(config["workers"]),
+                **cell_meta(config),
+                "load": args.load,
+                "duration": args.duration,
+                "parallel_speedup": args.parallel_speedup,
                 "gpu_capacity": sum(
                     group["count"] for worker in config["workers"] for group in worker["gpus"]
                 ),
             },
         )
+
+
+def cell_meta(config: dict) -> dict:
+    """
+    The cell layout of `config`'s design, for result files; empty if flat.
+    """
+    options = config.get(config["design"], {})
+    if options.get("topology") != "cells":
+        return {}
+    return {"cells": options["cells"], "contacts": options.get("contacts", 5)}
 
 
 def metrics_row(
@@ -849,7 +889,9 @@ def metrics_row(
     finished = {
         o["metric"]["job_id"]: o for o in seen if o["type"] == "JobCompleted"
     }
+    jobs = {s.job["job_id"]: s.job for s in workload}
     starts: dict[str, float] = {}
+    held: dict[str, int] = {}  # GPUs, which depend on the type a job ran on
     for o in sorted(seen, key=lambda o: o["time"]):
         finish = finished.get(o["metric"].get("job_id"))
         if (
@@ -857,13 +899,15 @@ def metrics_row(
             and finish
             and o["metric"]["worker"] == finish["metric"]["worker"]
         ):
-            starts[o["metric"]["job_id"]] = o["time"]
-    gpus = {s.job["job_id"]: s.job["gpu_count"] for s in workload}
+            job_id = o["metric"]["job_id"]
+            starts[job_id] = o["time"]
+            job = jobs[job_id]
+            held[job_id] = job.get("gpus_by_type", {}).get(o["metric"]["gpu_type"], job["gpu_count"])
     done = [j for j in finished if j in accepted and j in starts]
     delays = [starts[j] - accepted[j] for j in done]
     completions = [finished[j]["time"] - accepted[j] for j in done]
     makespan = max(finished[j]["time"] for j in done) - min(accepted[j] for j in done)
-    busy = sum(gpus[j] * (finished[j]["time"] - starts[j]) for j in done)
+    busy = sum(held[j] * (finished[j]["time"] - starts[j]) for j in done)
     return {
         **meta,
         "jobs": len(workload),

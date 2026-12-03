@@ -3,19 +3,10 @@
 # VPC and one availability zone; use `deploy.cloud netem` to add network delay.
 
 locals {
-  base = jsondecode(file("${path.module}/../cluster.json"))
+  base = jsondecode(file("${path.module}/${var.cluster_file}"))
 
-  # The simulated experiment cluster: L40 nodes first, then A100 nodes.
-  workers = concat(
-    [for i in range(var.l40_nodes) : {
-      id   = "l40-${i + 1}"
-      gpus = [{ gpu_type = "L40", count = 2, vram_gb = 48 }]
-    }],
-    [for i in range(var.a100_nodes) : {
-      id   = "a100-${i + 1}"
-      gpus = [{ gpu_type = "A100", count = 2, vram_gb = 80 }]
-    }],
-  )
+  # The workers `torch-sweep` simulates, as `torch-tools cluster` lists them.
+  workers = jsondecode(file("${path.module}/${var.workers_file}")).workers
 
   # The coordinator is a VM too, but only the centralized design runs it.
   node_ids = concat([for w in local.workers : w.id], ["coordinator"])
@@ -24,7 +15,7 @@ locals {
   private_ips = { for i, id in local.node_ids : id => cidrhost(aws_subnet.cluster.cidr_block, 10 + i) }
   addresses   = { for id, ip in local.private_ips : id => "http://${ip}:8000" }
 
-  # Design options come from deploy/cluster.json; the hold is set here.
+  # Design options come from var.cluster_file; the hold is set here.
   design_options = {
     for name in ["gossip", "periodic", "sampling"] :
     name => merge(local.base[name], { forward_hold = var.forward_hold })

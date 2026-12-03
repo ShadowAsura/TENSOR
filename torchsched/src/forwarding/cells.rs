@@ -5,7 +5,7 @@ use crate::forwarding::ring::RingForwarding;
 use crate::types::ids::NodeId;
 use crate::topology::cell_of;
 use crate::types::Job;
-use crate::util::{FxMap, FxSet, Rng};
+use crate::util::{FxMap, Rng};
 
 /// How many nodes of its own cell a design tries a job on before sending it
 /// to another cell, keyed by design name. Designs with a standing view of
@@ -52,14 +52,21 @@ impl CellCrossing {
     }
 
     pub fn next_hop(&mut self, visited: &[NodeId], links: &NodeSet) -> Option<NodeId> {
-        let seen: FxSet<usize> = visited.iter().map(|&n| self.cell(n)).collect();
-        let mut choices: Vec<NodeId> = links.iter().copied().filter(|&n| !seen.contains(&self.cell(n))).collect();
-        choices.sort_by(|a, b| a.name().cmp(b.name()));
-        if choices.is_empty() {
-            None
-        } else {
-            Some(*self.rng.choice(&choices))
+        // a job visits few cells, so a list beats a set
+        let mut seen: Vec<usize> = Vec::new();
+        for &n in visited {
+            let cell = self.cell(n);
+            if !seen.contains(&cell) {
+                seen.push(cell);
+            }
         }
+        let mut choices: Vec<NodeId> = links.iter().copied().filter(|&n| !seen.contains(&self.cell(n))).collect();
+        if choices.is_empty() {
+            return None;
+        }
+        // A uniform pick in name order, without sorting the rest.
+        let at = self.rng.below(choices.len());
+        Some(*choices.select_nth_unstable_by(at, |a, b| a.name().cmp(b.name())).1)
     }
 }
 
@@ -182,7 +189,7 @@ mod tests {
         s
     }
     fn job() -> Job {
-        Job { job_id: JobId::new("j"), gpu_count: 1, min_vram_gb: 40.0, runtime_by_gpu: vec![(GpuType::new("H100"), 2.0)] }
+        Job { job_id: JobId::new("j"), gpu_count: 1, min_vram_gb: 40.0, runtime_by_gpu: vec![(GpuType::new("H100"), 2.0)], gpus_by_type: Vec::new() }
     }
     fn without(s: &NodeSet, x: NodeId) -> NodeSet {
         s.iter().copied().filter(|&n| n != x).collect()

@@ -4,15 +4,16 @@ Runs the same nodes as the Docker demo on EC2 VMs, to check that the
 simulated behavior carries over to a real network, real clocks and real
 failures. Terraform creates the VMs; `deploy/cloud.py` starts and stops the
 nodes over SSH, so one set of VMs runs every design; `deploy/demo.py` submits
-a seeded workload and writes metrics in the simulator's format. The
-demo needs `httpx` and the `torch-tools` binary of the Rust crate; build it
+the simulator's jobs and writes metrics in the simulator's format. The
+demo needs the prepared serving trace on your machine (see
+[experiments/README.md](../../experiments/README.md#the-workload)), `httpx` and the `torch-tools` binary of the Rust crate; build it
 once from the repository root with
 `cargo build --release --manifest-path torchsched/Cargo.toml`
 (or set `TORCH_BIN_DIR` to a directory that holds it).
 
 **Jobs are still simulated.** A node sleeps for a job's runtime instead of
 using a GPU, and the VMs are small CPU instances that declare GPUs in the
-cluster config (`l40-N`: 2 L40; `a100-N`: 2 A100). That validates the
+cluster config (8 GPUs of one type each). That validates the
 distributed system (HTTP, timers, membership, failure handling) and not GPU
 performance.
 
@@ -24,11 +25,29 @@ performance.
 | security group | SSH and the node API (port 8000) from `operator_cidr` and from the cluster only |
 | ECR repository | the node image |
 | IAM role | lets VMs pull from ECR |
-| `l40_nodes + a100_nodes + 1` VMs | the workers, plus a coordinator that only the centralized design runs |
+| one VM per worker in `workers.json`, plus 1 | the workers, plus a coordinator that only the centralized design runs |
 | `out/cluster.json` | the config for the tools below, with each node's SSH and public addresses |
 
 The node API has **no authentication**. Keep `operator_cidr` to your own
 address (Terraform refuses `0.0.0.0/0`), and destroy the cluster when done.
+
+The workers are those `torch-sweep` simulates for 12 nodes (3 T4, 3 A10G,
+2 L40S, 2 A100, 1 H100, 1 B200). For another size, regenerate the list and
+check the quota below:
+
+```sh
+torchsched/target/release/torch-tools cluster --nodes 24 > deploy/aws/workers.json
+```
+
+## Cells or flat
+
+Design options come from [deploy/cluster-cells.json](../cluster-cells.json),
+so the peer-to-peer designs run in [cells](../../README.md#cells): 2 cells,
+with 2 contacts into each linked cell. For the flat ring, apply with
+`-var cluster_file=../cluster.json`. The number of cells is the file's
+`cells` and does not grow with `workers.json`, so for a larger cluster edit it
+(or point `cluster_file` at a copy). Changing the file replaces every VM.
+Centralized is the same either way.
 
 ## Prerequisites
 
@@ -59,9 +78,11 @@ Launch a design and run a workload (from the repository root):
 
 ```sh
 CFG=deploy/aws/out/cluster.json KEY=~/.ssh/torch_aws
+mkdir -p results/aws
 python -m deploy.cloud --config $CFG --key $KEY launch --design gossip
 python -m deploy.demo --backend ssh --ssh-key $KEY --cluster $CFG --design gossip \
-    --jobs 100 --execution-scale 1 --results results/aws-gossip-s1.json
+    --trace trace.tsv --load 0.9 --duration 60 --execution-scale 1 --timeout 600 \
+    --results results/aws/gossip-s1.json
 ```
 
 `launch` waits for every VM to finish its setup first. Use
@@ -69,13 +90,15 @@ python -m deploy.demo --backend ssh --ssh-key $KEY --cluster $CFG --design gossi
 wall-clock seconds, so a scaled run is not comparable. Add
 `--membership swim` to both commands for dynamic membership.
 
+Long requests can run for minutes at full scale, hence `--timeout`.
+
 Crash experiments reuse the scenario files in `deploy/scenarios`. Crashes
 become `docker kill` and `docker start` on the node's VM:
 
 ```sh
 python -m deploy.demo --backend ssh --ssh-key $KEY --cluster $CFG --design gossip \
-    --scenario deploy/scenarios/rolling-crashes.json --execution-scale 1 \
-    --results results/aws-gossip-rolling.json
+    --trace trace.tsv --duration 90 --scenario deploy/scenarios/rolling-crashes.json \
+    --execution-scale 1 --timeout 600 --results results/aws-crash/gossip-s1.json
 ```
 
 Crashes, restarts, message loss and graceful leaves work. Partitions and
@@ -98,20 +121,21 @@ containers). Finish with `python -m deploy.cloud ... stop` and then
 `--results` writes the metrics named like the rows `torch-sweep` writes:
 `delay`, `p95_delay`, `completion_time`, `p95_completion_time`, `makespan`,
 `throughput`, `utilization`, `rejected`, `retries`, `messages` and
-`traffic_bytes` (plus `lost`, the jobs a crashed node took with it). Run the
-simulator with the same settings, using the measured round-trip time for
-`--latency`, for example:
+`traffic_bytes` (plus `lost`, the jobs a crashed node took with it).
+`compare_cloud` reruns each result file's design, seed and workload in the
+simulator (a run in cells against the matching `cells-*` design), using the
+measured one-way time for `--latency`:
 
 ```sh
-torchsched/target/release/torch-sweep --out results/sim --designs gossip --placement backfill \
-    --membership static --jobs 100 --arrival-rate 5 --latency 0.0002 \
-    --l40-nodes 6 --a100-nodes 6 --forward-hold 0.1
+python -m experiments.compare_cloud results/aws --trace trace.tsv --latency 0.0002
 ```
 
 Measure the real round trip with `ping` between two VMs. Differences to
 expect: HTTP and JSON handling cost, uneven clocks (AL2023 syncs with the
 Amazon Time Sync Service, which is far tighter than job delays), and the
-cluster's real startup behavior.
+cluster's real startup behavior. With cells, which node lands in which cell
+also differs: the cluster hashes with the config's `seed`, the simulator with
+the run's seed.
 
 ## Limits
 

@@ -90,7 +90,7 @@ fn solve(pending: &[Arc<Job>], candidates: &[Arc<Status>]) -> Solved {
         job_terms[ji] += *x;
         job_used[ji] = true;
         let row = group_rows[ci][gi];
-        group_terms[row] += pending[ji].gpu_count as f64 * *x;
+        group_terms[row] += pending[ji].gpus_on(candidates[ci].spec.gpus[gi].gpu_type) as f64 * *x;
         group_used[row] = true;
     }
     let mut model = vars.maximise(objective).using(default_solver);
@@ -127,7 +127,7 @@ fn solve(pending: &[Arc<Job>], candidates: &[Arc<Status>]) -> Solved {
     for (&on, &(ji, ci, gi)) in selected.iter().zip(&options) {
         if on {
             job_load[ji] += 1.0;
-            group_load[group_rows[ci][gi]] += pending[ji].gpu_count as f64;
+            group_load[group_rows[ci][gi]] += pending[ji].gpus_on(candidates[ci].spec.gpus[gi].gpu_type) as f64;
         }
     }
     if job_load.iter().any(|&l| l > 1.0 + 1e-6) {
@@ -178,7 +178,7 @@ mod tests {
             job_id: JobId::new(id),
             gpu_count: n,
             min_vram_gb: vram,
-            runtime_by_gpu: rt.iter().map(|(t, r)| (GpuType::new(t), *r)).collect(),
+            runtime_by_gpu: rt.iter().map(|(t, r)| (GpuType::new(t), *r)).collect(), gpus_by_type: Vec::new(),
         })
     }
 

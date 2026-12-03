@@ -4,7 +4,9 @@
 //!
 //! ```text
 //! torch-tools scenario FILE [--seed N] [--nodes a,b,c] [--horizon SECONDS]
-//! torch-tools workload [--seed N] [--jobs N] [--arrival-rate R]
+//! torch-tools workload --trace FILE --load F [--duration S] [--seed N]  (cluster config JSON on stdin)
+//! torch-tools cluster [--nodes N]
+//! torch-tools ingress [--seed N] --nodes a,b,c
 //! torch-tools membership KIND            (cluster config JSON on stdin)
 //! ```
 
@@ -14,17 +16,23 @@ use std::process::exit;
 use serde_json::{json, Value};
 
 use torch::clusters::config::with_membership;
+use torch::experiments::runner::fleet_cluster;
 use torch::scenarios::{self, Scenario};
 use torch::types::ids::NodeId;
 use torch::util::FxSet;
-use torch::workloads::poisson_workload;
+use torch::workloads::{ingress_order, load_trace, Arrivals, Replay, FLEET, FLEET_NODE_GPUS};
 
 const USAGE: &str = "usage:
   torch-tools scenario FILE [--seed N] [--nodes a,b,c] [--horizon SECONDS]
       validate a scenario file; resolve its random crashes among --nodes
       (--horizon is the last job arrival, the end of the default crash window)
-  torch-tools workload [--seed N] [--jobs N] [--arrival-rate R]
-      the seeded workload: {\"submissions\": [{\"at\": s, \"job\": {POST /jobs body}}]}
+  torch-tools workload --trace FILE --load F [--duration S] [--seed N] [--parallel-speedup F]
+      read a cluster config on stdin; print the jobs torch-sweep would generate for its
+      workers: {\"submissions\": [{\"at\": s, \"job\": {POST /jobs body}}]}
+  torch-tools cluster [--nodes N]
+      the workers of torch-sweep's cluster of N nodes: {\"workers\": [...]}
+  torch-tools ingress [--seed N] --nodes a,b,c
+      the order jobs enter those nodes, as in torch-sweep: {\"ingress\": [node, ...]}
   torch-tools membership KIND
       read a cluster config on stdin, print it with membership static|swim|registry";
 
@@ -108,29 +116,94 @@ fn scenario(args: impl Iterator<Item = String>) -> Value {
     scenario_json(&resolved)
 }
 
+/// How many of the config's workers have each `FLEET` GPU type.
+fn fleet_of(config: &Value) -> [usize; 6] {
+    let workers = config["workers"].as_array().unwrap_or_else(|| fail("config: no \"workers\" list"));
+    let mut counts = [0; 6];
+    for worker in workers {
+        let [group] = worker["gpus"].as_array().map_or(&[][..], |g| g.as_slice()) else {
+            fail(format!("config: worker {} needs exactly one GPU group", worker["id"]))
+        };
+        let known = FLEET.iter().position(|m| {
+            group["gpu_type"] == m.name
+                && group["count"] == FLEET_NODE_GPUS
+                && group["vram_gb"].as_f64() == Some(m.vram_gb)
+        });
+        let Some(i) = known else {
+            fail(format!("config: worker {} is not {FLEET_NODE_GPUS} GPUs of a known type: {group}", worker["id"]))
+        };
+        counts[i] += 1;
+    }
+    counts
+}
+
+fn stdin_config() -> Value {
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text).unwrap_or_else(|e| fail(e));
+    serde_json::from_str(&text).unwrap_or_else(|e| fail(format!("config: {e}")))
+}
+
 fn workload(args: impl Iterator<Item = String>) -> Value {
-    let args = Args::parse(args, &["seed", "jobs", "arrival-rate"]);
+    let args = Args::parse(args, &["seed", "trace", "load", "duration", "parallel-speedup"]);
     if !args.positional.is_empty() {
         usage("workload takes no positional arguments");
     }
-    let rate: f64 = args.get("arrival-rate", 5.0);
-    if !(rate > 0.0 && rate.is_finite()) {
-        fail("--arrival-rate must be positive");
+    let trace: String = args.get("trace", String::new());
+    if trace.is_empty() {
+        usage("workload needs --trace");
     }
-    let submissions: Vec<Value> = poisson_workload(args.get("seed", 1u64), args.get("jobs", 20usize), rate)
-        .iter()
-        .map(|s| json!({"at": s.at, "job": &*s.job}))
-        .collect();
+    let replay = Replay {
+        nodes: fleet_of(&stdin_config()),
+        speedup: args.get("parallel-speedup", 1.8),
+        load: args.get("load", 0.0),
+        duration: args.get("duration", 20.0),
+        arrivals: Arrivals::Poisson,
+    };
+    if !(replay.load > 0.0 && replay.load.is_finite()) {
+        fail("--load must be positive");
+    }
+    if !(replay.duration > 0.0 && replay.duration.is_finite()) {
+        fail("--duration must be positive");
+    }
+    let jobs = load_trace(&trace)
+        .and_then(|t| t.workload(args.get("seed", 1u64), &replay))
+        .unwrap_or_else(|e| fail(e));
+    let submissions: Vec<Value> = jobs.iter().map(|s| json!({"at": s.at, "job": &*s.job})).collect();
     json!({ "submissions": submissions })
+}
+
+fn cluster(args: impl Iterator<Item = String>) -> Value {
+    let args = Args::parse(args, &["nodes"]);
+    if !args.positional.is_empty() {
+        usage("cluster takes no positional arguments");
+    }
+    let nodes: usize = args.get("nodes", 12);
+    if nodes < 1 {
+        fail("--nodes must be positive");
+    }
+    let workers: Vec<Value> =
+        fleet_cluster(nodes).iter().map(|s| json!({"id": s.node_id.name(), "gpus": s.gpus})).collect();
+    json!({ "workers": workers })
+}
+
+fn ingress(args: impl Iterator<Item = String>) -> Value {
+    let args = Args::parse(args, &["seed", "nodes"]);
+    if !args.positional.is_empty() {
+        usage("ingress takes no positional arguments");
+    }
+    let nodes: String = args.get("nodes", String::new());
+    let nodes: Vec<NodeId> = nodes.split(',').filter(|n| !n.is_empty()).map(NodeId::new).collect();
+    if nodes.is_empty() {
+        usage("ingress needs --nodes");
+    }
+    let order: Vec<&str> = ingress_order(args.get("seed", 1u64), &nodes).iter().map(|n| n.name()).collect();
+    json!({ "ingress": order })
 }
 
 fn membership(args: impl Iterator<Item = String>) -> Value {
     let args = Args::parse(args, &[]);
     let [kind] = args.positional.as_slice() else { usage("membership takes exactly one KIND") };
-    let mut text = String::new();
-    std::io::stdin().read_to_string(&mut text).unwrap_or_else(|e| fail(e));
-    let config: Value = serde_json::from_str(&text).unwrap_or_else(|e| fail(format!("config: {e}")));
-    with_membership(&config, kind).unwrap_or_else(|e| fail(e))
+    with_membership(&stdin_config(), kind).unwrap_or_else(|e| fail(e))
 }
 
 fn main() {
@@ -138,6 +211,8 @@ fn main() {
     let out = match args.next().as_deref() {
         Some("scenario") => scenario(args),
         Some("workload") => workload(args),
+        Some("cluster") => cluster(args),
+        Some("ingress") => ingress(args),
         Some("membership") => membership(args),
         Some("--help" | "-h") => {
             println!("{USAGE}");

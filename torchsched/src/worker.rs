@@ -159,7 +159,7 @@ impl Worker {
             return;
         };
 
-        self.free[group] -= job.gpu_count;
+        self.free[group] -= job.gpus_on(self.spec.gpus[group].gpu_type);
         self.version += 1;
         let reservation_id = Tag::new(self.node_id, (self.incarnation << 40) | self.next_id);
         self.next_id += 1;
@@ -196,7 +196,7 @@ impl Worker {
         if requested >= groups.len() || !job.can_use(&groups[requested]) {
             return (None, Some("requested GPU group cannot run the job"));
         }
-        if self.free[requested] < job.gpu_count {
+        if self.free[requested] < job.gpus_on(groups[requested].gpu_type) {
             return (None, Some("requested GPU group lacks free GPUs"));
         }
         (Some(requested), None)
@@ -292,7 +292,7 @@ impl Worker {
     fn release(&mut self, id: ReservationId) -> Reservation {
         let held = self.reservations.shift_remove(&id).expect("release of unknown reservation");
         self.granted.remove(&(held.holder, held.request_id));
-        self.free[held.group] += held.job.gpu_count;
+        self.free[held.group] += held.job.gpus_on(self.spec.gpus[held.group].gpu_type);
         self.version += 1;
         held
     }
@@ -415,7 +415,7 @@ mod tests {
             job_id: JobId::new(id),
             gpu_count: gpus,
             min_vram_gb: vram,
-            runtime_by_gpu: runtimes.iter().map(|(t, r)| (GpuType::new(t), *r)).collect(),
+            runtime_by_gpu: runtimes.iter().map(|(t, r)| (GpuType::new(t), *r)).collect(), gpus_by_type: Vec::new(),
         })
     }
     fn j1() -> Arc<Job> {

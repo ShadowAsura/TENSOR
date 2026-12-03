@@ -41,10 +41,17 @@ It jointly chooses placements for waiting jobs using their known runtimes on
 each GPU type and a normalized utility inspired by Sia. Jobs keep their fixed
 GPU count and stay within one GPU group; there is no training goodput model,
 resizing, or migration. The optimizer uses the current capacity view, so
-workers still reject reservations based on stale information. It uses an
-integer solver with a 10,000-node search limit and falls back to first-fit
-backfill if no valid solution is available. The default remains first fit;
+workers still reject reservations based on stale information. Its integer
+solver has no search limit, so it gets slow on large clusters, and it falls
+back to first-fit backfill if no valid solution is available. A cluster
+config's default remains first fit;
 `{"backfill": true}` continues to select first-fit backfill.
+`{"kind": "fastest"}` backfills too, but gives each job the GPU group in view
+that runs it fastest, without waiting for a faster one to free up.
+`{"kind": "random"}` is adapted from OpenTela's default request routing: it
+backfills too, and picks a node uniformly at random among those in view with
+room for the job, ignoring GPU speed and how much is free. OpenTela itself picks
+among the nodes serving the requested model and queues requests there.
 
 Every design tolerates lost messages and crashed nodes:
 
@@ -69,6 +76,10 @@ statically or dynamically:
 | `static` (default) | all | A fixed node list and layout, as in the legacy code. Job heartbeats detect crashed workers. |
 | `swim` | peer-to-peer | SWIM failure detection: random probes, indirect probes through other members, suspicion that a live node can refute, and updates piggybacked on probes. Nodes join through introducers and can leave gracefully. |
 | `registry` | centralized | Workers register with the coordinator and renew a lease; a lapsed lease marks the worker dead. |
+
+With static membership, the centralized coordinator asks a worker it has never
+heard from to report its status, once a second until it does. Otherwise a lost
+first report would leave that worker idle for the whole run.
 
 Dynamic membership replaces job heartbeats. When a node dies or leaves,
 schedulers interrupt the jobs running there and give up on requests to it
@@ -107,10 +118,12 @@ removes that, so what a node holds stays the same size as the cluster grows.
 
 - **Cells.** A node's cell is a hash of its id modulo `cells`, which any node
   can compute for any other without a list. Cells come out uneven.
-- **Inside a cell** everyone is a neighbor, as on a full mesh. Each cell runs
-  its own SWIM (or, with static membership, is a fixed group), and gossip,
-  periodic, sampling and Beehive run within it exactly as they do on a whole
-  cluster. A node's member list is its cell.
+- **Inside a cell** everyone is a neighbor by default, as on a full mesh.
+  `"cell_topology": "ring"` makes the cell a ring with shortcuts instead
+  (`inner_radius` nodes either side, default 1, in hashed order). Either way
+  each cell runs its own SWIM (or, with static membership, is a fixed group),
+  a node's member list is its whole cell, and gossip, periodic, sampling and
+  Beehive run among its neighbors there as they do on a whole cluster.
 - **Between cells.** Cells are linked in a small world: a ring of `radius`
   cells either side, plus one hashed shortcut each. The graph is computed
   from the cell count alone. A node keeps up to `contacts` links (default 5)
@@ -122,6 +135,13 @@ removes that, so what a node holds stays the same size as the cluster grows.
   waiting jobs retry. The default is 0 for gossip and periodic, whose nodes
   already see their whole cell, so a second node would add nothing, and 2 for
   sampling and Beehive, which only sampled it. `null` walks the whole cell.
+  With a ring inside, no node sees its whole cell, so the default for gossip
+  and periodic is 1. Setting 0 there often schedules faster when there are
+  many cells, but in a single cell a job could then never move past the
+  neighbors of the node holding it.
+
+Unless a config names them, a flat cluster's introducers are its first three
+workers, and with cells each cell uses its own first three.
 
 With SWIM, cells also handle churn:
 
@@ -148,7 +168,8 @@ With SWIM, cells also handle churn:
 }
 ```
 
-`radius` is the cell graph's ring. The SWIM options `directory_size`,
+`radius` is the cell graph's ring (`inner_radius` is the one inside a cell).
+The SWIM options `directory_size`,
 `redirect_size`, `link_probe_every`, `link_misses`, `contact_retry` and
 `contact_retry_max` tune the above; see `torchsched/src/clusters/config.rs`.
 [deploy/cluster-cells.json](deploy/cluster-cells.json) is a working example.
@@ -231,15 +252,13 @@ python -m venv .venv
 ## Simulate
 
 `torchsched/examples/simulate.rs` builds a six-node gossip cluster and runs a
-seeded workload (`cargo run --release --manifest-path torchsched/Cargo.toml
+few hand-made jobs (`cargo run --release --manifest-path torchsched/Cargo.toml
 --example simulate`):
 
 ```rust
 let nodes = clusters::gossip(&specs, layout, &options, 0.5, 3.0)?;
 let mut sim = Simulator::new(nodes, 0.02, 0, None);
-for (i, submission) in poisson_workload(0, 50, 3.0).into_iter().enumerate() {
-    sim.submit(submission.job, submission.at, ids[i % ids.len()]);
-}
+sim.submit(Arc::new(job), at, node); // for each job
 let result = sim.run(Some(10_000.0), true);
 ```
 
@@ -259,7 +278,7 @@ and adds the summary, charts and HTML report. See
 {
   "crashes": [{"node": "a100-1", "at": 5, "restart_at": 30}],
   "random_crashes": {"count": 2, "downtime": 5},
-  "partitions": [{"nodes": ["l40-1", "l40-2"], "at": 10, "heal_at": 40}],
+  "partitions": [{"nodes": ["t4-1", "l40s-1"], "at": 10, "heal_at": 40}],
   "losses": [{"probability": 0.05}, {"end": 3, "kinds": ["StatusPush"]}]
 }
 ```
@@ -295,20 +314,23 @@ has no authentication.
 ```sh
 export TORCH_DESIGN=gossip
 docker compose -f deploy/compose.yaml up --build -d
-python -m deploy.demo --cluster deploy/cluster.json --design $TORCH_DESIGN
+python -m deploy.demo --cluster deploy/cluster.json --design $TORCH_DESIGN --trace trace.tsv
 docker compose -f deploy/compose.yaml down
 ```
 
-The demo submits a seeded workload, waits for every job to complete,
+The demo needs the prepared serving trace
+([experiments/README.md](experiments/README.md#the-workload)). It submits a
+seeded workload from it, waits for every job to complete,
 checks that every GPU is released and no message failed, and prints
 per-job placements and the traffic. Set `TORCH_DESIGN` to `periodic` or
 `sampling` instead, or for `centralized` also set
 `COMPOSE_PROFILES=centralized` so the coordinator starts. Every design
-runs on the same four workers.
+runs on the same six workers, one per GPU type (T4, A10G, L40S, A100, H100,
+B200), each declaring 8 GPUs.
 
 `TORCH_MEMBERSHIP` picks membership: `static` (the default), `swim` for
 the peer-to-peer designs, or `registry` for centralized. Pass the same
-value to the demo with `--membership`. With dynamic membership a fifth
+value to the demo with `--membership`. With dynamic membership a seventh
 node, `a100-2`, can join; it is in the `joiners` profile, so it starts
 only when a scenario joins it:
 
@@ -316,7 +338,7 @@ only when a scenario joins it:
 export TORCH_DESIGN=gossip TORCH_MEMBERSHIP=swim
 docker compose -f deploy/compose.yaml up --build -d
 python -m deploy.demo --cluster deploy/cluster.json --design gossip --membership swim \
-    --scenario deploy/scenarios/join-leave.json
+    --trace trace.tsv --scenario deploy/scenarios/join-leave.json
 docker compose -f deploy/compose.yaml --profile joiners down
 ```
 
@@ -325,7 +347,7 @@ above); random crashes are picked with `--seed`:
 
 ```sh
 python -m deploy.demo --cluster deploy/cluster.json --design $TORCH_DESIGN \
-    --scenario deploy/scenarios/everything.json
+    --trace trace.tsv --duration 40 --scenario deploy/scenarios/everything.json
 ```
 
 - **Crashes** kill the node's container (`docker compose kill`); restarts
@@ -356,7 +378,7 @@ Docker:
 
 ```sh
 cargo run --release --manifest-path torchsched/Cargo.toml --bin torch-node -- \
-    --cluster deploy/cluster.json --design gossip --node l40-1 --port 8000
+    --cluster deploy/cluster.json --design gossip --node t4-1 --port 8000
 ```
 
 This is also what the Docker image runs (see

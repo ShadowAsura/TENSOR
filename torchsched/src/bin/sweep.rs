@@ -13,18 +13,31 @@ const USAGE: &str = "usage: torch-sweep --out DIR [options]
   --designs D...        designs (default: centralized global-gossip gossip periodic sampling beehive;
                         also cells-gossip cells-periodic cells-sampling cells-beehive
                         and global-periodic, periodic on a full mesh)
-  --placement P         strict | backfill | sia | both (default) | all
+  --placement P         strict | backfill | sia | fastest (default) | random | both (strict, backfill) | all
   --membership M        static | dynamic | both (default)
   --seeds N             number of seeds (default 30, at least 2)
   --first-seed N
   --sweep NAME=V,V,...  one-factor-at-a-time values (repeatable)
   --scenario FILE       fault scenario JSON
-  --scale-load          scale jobs and arrival rate when sweeping nodes
   --processes N         parallel threads (default: all cores)
   --out DIR             output directory (required)
-  setup: --jobs --workload --arrival-rate --l40-nodes --a100-nodes --latency --interval
+  --trace FILE          the serving trace (experiments/prepare_trace.py writes it; required)
+  --load F              offered load as a share of GPU capacity, e.g. 0.9 (required);
+                        it sets the arrival rate for each cluster size
+  --nodes N             cluster size: 8-GPU nodes of six GPU types (default 12)
+  --trace-arrivals A    poisson (default): requests drawn at random, Poisson arrivals
+                        full: the whole trace, sped up to offer --load (one seed will do)
+  --duration SECONDS    seconds of Poisson arrivals (default 120)
+  --warmup SECONDS      do not measure jobs arriving before this (default 0);
+                        utilization and throughput then cover warm-up to last arrival
+  --parallel-speedup F  speed gained per doubling of a model's GPUs (default 1.8)
+  setup: --latency --interval
          --max-staleness --retry-interval --radius --sample-size --cell-size --contacts
-         --cell-hops --forward-hold --forward-jitter --service-event --service-status --time-limit";
+         --cell-hops --cell-topology full|ring --inner-radius
+         --forward-hold --forward-jitter --service-event --service-status --time-limit
+  --forward-hold defaults to 0.1 s; 0 forwards at once
+  --service-event defaults to 0.0003 s and --service-status to 0.000005 s (measured on
+  a t3.micro); 0 turns either off";
 
 fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("torch-sweep: error: {msg}\n\n{USAGE}");
@@ -40,20 +53,17 @@ fn main() {
     let mut args = std::env::args().skip(1).peekable();
     let mut setup = Setup::default();
     let mut designs: Vec<String> = DESIGNS.iter().map(|s| s.to_string()).collect();
-    let (mut placement, mut membership) = ("both".to_string(), "both".to_string());
+    let (mut placement, mut membership) = (DEFAULT_PLACEMENT.to_string(), "both".to_string());
     let (mut seeds, mut first_seed) = (30usize, 0u64);
     let mut sweeps: Vec<(String, Vec<f64>)> = Vec::new();
     let mut scenario_path: Option<PathBuf> = None;
     let mut processes = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut out: Option<PathBuf> = None;
+    let mut gave_duration = false;
     while let Some(flag) = args.next() {
         if flag == "-h" || flag == "--help" {
             println!("{USAGE}");
             return;
-        }
-        if flag == "--scale-load" {
-            setup.scale_load = true;
-            continue;
         }
         if flag == "--designs" {
             designs.clear();
@@ -67,16 +77,19 @@ fn main() {
         }
         let Some(value) = args.next() else { fail(format!("{flag} needs a value")) };
         let v = value.as_str();
+        gave_duration |= flag == "--duration";
         match flag.as_str() {
             "--placement" => placement = value.clone(),
             "--membership" => membership = value.clone(),
             "--seeds" => seeds = parse(&flag, v),
             "--first-seed" => first_seed = parse(&flag, v),
-            "--jobs" => setup.jobs = parse(&flag, v),
-            "--workload" => setup.workload = value.clone(),
-            "--arrival-rate" => setup.arrival_rate = parse(&flag, v),
-            "--l40-nodes" => setup.l40_nodes = parse(&flag, v),
-            "--a100-nodes" => setup.a100_nodes = parse(&flag, v),
+            "--load" => setup.load = parse(&flag, v),
+            "--duration" => setup.duration = parse(&flag, v),
+            "--warmup" => setup.warmup = parse(&flag, v),
+            "--nodes" => setup.nodes = parse(&flag, v),
+            "--trace" => setup.trace = value.clone(),
+            "--trace-arrivals" => setup.trace_arrivals = value.clone(),
+            "--parallel-speedup" => setup.parallel_speedup = parse(&flag, v),
             "--latency" => setup.latency = parse(&flag, v),
             "--interval" => setup.interval = parse(&flag, v),
             "--max-staleness" => setup.max_staleness = parse(&flag, v),
@@ -86,6 +99,8 @@ fn main() {
             "--cell-size" => setup.cell_size = parse(&flag, v),
             "--contacts" => setup.contacts = parse(&flag, v),
             "--cell-hops" => setup.cell_hops = Some(parse(&flag, v)),
+            "--cell-topology" => setup.cell_topology = value.clone(),
+            "--inner-radius" => setup.inner_radius = parse(&flag, v),
             "--forward-hold" => setup.forward_hold = parse(&flag, v),
             "--forward-jitter" => setup.forward_jitter = parse(&flag, v),
             "--service-event" => setup.service_event = parse(&flag, v),
@@ -105,11 +120,16 @@ fn main() {
         }
     }
     let Some(out) = out else { fail("--out is required") };
-    if seeds < 2 {
+    // The whole trace is one fixed set of requests, so one run of it is allowed.
+    let full = setup.trace_arrivals == "full";
+    if seeds < 1 || (seeds < 2 && !full) {
         fail("--seeds must be at least 2");
     }
-    if seeds < 30 {
+    if seeds < 30 && !full {
         println!("note: fewer than 30 seeds; confidence intervals are rough");
+    }
+    if full && gave_duration {
+        fail("the full trace's length follows from --load; drop --duration");
     }
     if let Err(e) = setup.validate() {
         fail(e);
@@ -119,13 +139,16 @@ fn main() {
             fail(format!("unknown design {d:?}"));
         }
     }
+    if setup.cell_topology != "ring" && sweeps.iter().any(|(p, _)| p == "inner_radius") {
+        fail("sweeping inner-radius needs --cell-topology ring");
+    }
     for (parameter, _) in &sweeps {
         if !designs.iter().any(|d| parameter_applies(parameter, d)) {
             fail(format!("{} does not apply to any selected design", parameter.replace('_', "-")));
         }
     }
     let placements: Vec<&str> = match placement.as_str() {
-        "both" => DEFAULT_PLACEMENTS.to_vec(),
+        "both" => BOTH_PLACEMENTS.to_vec(),
         "all" => PLACEMENTS.to_vec(),
         p => vec![p],
     };

@@ -29,6 +29,7 @@
 //! Beehive).
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::interfaces::{
@@ -85,6 +86,9 @@ pub struct Tracked {
     pub last_heard: f64,
     /// Schedulers that tried this job on its current lap, ending with this one.
     pub visited: Vec<NodeId>,
+    /// The forwarding policy had nowhere left to send the job, so the next
+    /// retry starts a new lap. Until then `visited` must be kept.
+    pub lap_over: bool,
     /// Not forwarded before this time (see `ForwardingPolicy::hold`).
     pub hold_until: f64,
 }
@@ -175,9 +179,10 @@ pub struct State {
     pub(crate) liveness_armed: bool,
     /// Insertion order is not significant; use `seq` for FIFO order.
     pub(crate) jobs: OrdMap<JobId, Tracked>,
-    /// Number of jobs in `Phase::Pending`. Keep it in step with `jobs` via
-    /// `set_phase`, `insert_job` and `remove_job`.
-    pub(crate) n_pending: usize,
+    /// The jobs in `Phase::Pending` as `(seq, id)`, so in submission order.
+    /// Keep it in step with `jobs` via `set_phase`, `insert_job` and
+    /// `remove_job`.
+    pending: BTreeSet<(u64, JobId)>,
     /// Jobs completed or failed here, and handoffs received, so that
     /// resent messages are not mistaken for new work.
     pub(crate) done: FxSet<JobId>,
@@ -220,49 +225,44 @@ impl State {
     }
 
     /// Pending jobs, in submission order.
+    pub(crate) fn pending(&self) -> impl Iterator<Item = JobId> + '_ {
+        self.pending.iter().map(|&(_, id)| id)
+    }
+
+    /// [`State::pending`] as a list, for loops that change the table.
     pub(crate) fn pending_ids(&self) -> Vec<JobId> {
-        let mut v: Vec<(u64, JobId)> = Vec::with_capacity(self.n_pending);
-        for (id, t) in &self.jobs {
-            if t.phase == Phase::Pending {
-                v.push((t.seq, *id));
-            }
-        }
-        v.sort_unstable_by_key(|(s, _)| *s);
-        v.into_iter().map(|(_, id)| id).collect()
+        self.pending().collect()
     }
 
     pub(crate) fn set_phase(&mut self, job_id: JobId, phase: Phase) {
         if let Some(t) = self.jobs.get_mut(&job_id) {
-            Self::set_phase_of(&mut self.n_pending, t, phase);
+            Self::set_phase_of(&mut self.pending, t, phase);
         }
     }
 
-    fn set_phase_of(n_pending: &mut usize, t: &mut Tracked, phase: Phase) {
-        if t.phase == Phase::Pending {
-            *n_pending -= 1;
-        }
+    fn set_phase_of(pending: &mut BTreeSet<(u64, JobId)>, t: &mut Tracked, phase: Phase) {
+        let key = (t.seq, t.job.job_id);
         if phase == Phase::Pending {
-            *n_pending += 1;
+            pending.insert(key);
+        } else if t.phase == Phase::Pending {
+            pending.remove(&key);
         }
         t.phase = phase;
     }
 
     pub(crate) fn insert_job(&mut self, t: Tracked) {
-        if t.phase == Phase::Pending {
-            self.n_pending += 1;
+        let (id, seq, phase) = (t.job.job_id, t.seq, t.phase);
+        if let Some(old) = self.jobs.insert(id, t) {
+            self.pending.remove(&(old.seq, id));
         }
-        if let Some(old) = self.jobs.insert(t.job.job_id, t) {
-            if old.phase == Phase::Pending {
-                self.n_pending -= 1;
-            }
+        if phase == Phase::Pending {
+            self.pending.insert((seq, id));
         }
     }
 
     pub(crate) fn remove_job(&mut self, job_id: JobId) -> Option<Tracked> {
         let t = self.jobs.swap_remove(&job_id)?;
-        if t.phase == Phase::Pending {
-            self.n_pending -= 1;
-        }
+        self.pending.remove(&(t.seq, job_id));
         Some(t)
     }
 
@@ -291,6 +291,7 @@ impl State {
             handoff_id: None,
             last_heard: 0.0,
             visited,
+            lap_over: false,
             hold_until,
         });
     }
@@ -298,6 +299,7 @@ impl State {
     fn set_visited_self(t: &mut Tracked, me: NodeId) {
         t.visited.clear();
         t.visited.push(me);
+        t.lap_over = false;
     }
 
     pub(crate) fn maybe_start_round_default(&mut self, ctx: &Ctx<'_>, out: &mut Vec<Action>) {
@@ -305,7 +307,7 @@ impl State {
             self.hand_off_pending(ctx, out);
             return;
         }
-        if self.round_active_default() || !self.dirty || self.n_pending == 0 {
+        if self.round_active_default() || !self.dirty || self.pending.is_empty() {
             return;
         }
         self.dirty = false;
@@ -333,7 +335,7 @@ impl State {
             };
             let handoff = self.new_id();
             let t = self.jobs.get_mut(&id).unwrap();
-            Self::set_phase_of(&mut self.n_pending, t, Phase::Forwarding);
+            Self::set_phase_of(&mut self.pending, t, Phase::Forwarding);
             Self::set_visited_self(t, me);
             t.handoff_id = Some(handoff);
             let msg = ForwardJob { job: t.job.clone(), visited: t.visited.clone(), handoff_id: handoff };
@@ -347,7 +349,7 @@ impl State {
     pub(crate) fn interrupt(&mut self, job_id: JobId, held: Held, why: &'static str, out: &mut Vec<Action>) {
         let me = self.me;
         if let Some(t) = self.jobs.get_mut(&job_id) {
-            Self::set_phase_of(&mut self.n_pending, t, Phase::Pending);
+            Self::set_phase_of(&mut self.pending, t, Phase::Pending);
             t.reservation_id = None;
             Self::set_visited_self(t, me);
         }
@@ -473,7 +475,7 @@ fn has_room(job: &Job, candidates: &[Arc<Status>], offsets: &[usize], free: &[u3
             .gpus
             .iter()
             .enumerate()
-            .any(|(gi, group)| job.can_use(group) && free[offsets[ci] + gi] >= job.gpu_count)
+            .any(|(gi, group)| job.can_use(group) && free[offsets[ci] + gi] >= job.gpus_on(group.gpu_type))
     })
 }
 
@@ -532,7 +534,7 @@ impl<H: Hooks> Scheduler<H> {
                 heartbeat_timeout: config.heartbeat_timeout,
                 liveness_armed: false,
                 jobs: ord_map(),
-                n_pending: 0,
+                pending: BTreeSet::new(),
                 done: FxSet::default(),
                 handoffs_seen: FxSet::default(),
                 by_reservation: FxMap::default(),
@@ -575,7 +577,7 @@ impl<H: Hooks> Scheduler<H> {
         let start = out.len();
         self.hooks.maybe_start_round(&mut self.st, ctx, out);
         let st = &mut self.st;
-        if out.len() == start && !st.retry_armed && st.n_pending > 0 {
+        if out.len() == start && !st.retry_armed && !st.pending.is_empty() {
             if let Some(interval) = st.retry_interval {
                 st.retry_armed = true;
                 out.push(Action::set_timer(TimerKey::local(T_RETRY), interval));
@@ -590,7 +592,9 @@ impl<H: Hooks> Scheduler<H> {
                 continue;
             }
             let me = self.st.me;
-            if let Some(t) = self.st.jobs.get_mut(&id) {
+            // A job still on its lap (held, or waiting for a round) keeps its
+            // history: forgetting it can bounce the job between two nodes forever.
+            if let Some(t) = self.st.jobs.get_mut(&id).filter(|t| t.lap_over) {
                 State::set_visited_self(t, me);
             }
             out.push(Action::Observe(Metric::PlacementRetried { job_id: id, reason: reason("no capacity found") }));
@@ -646,9 +650,10 @@ impl<H: Hooks> Scheduler<H> {
                 let hold_until = self.st.hold_until(job);
                 let st = &mut self.st;
                 let t = st.jobs.get_mut(&job.job_id).unwrap();
-                State::set_phase_of(&mut st.n_pending, t, Phase::Pending);
+                State::set_phase_of(&mut st.pending, t, Phase::Pending);
                 t.handoff_id = None;
                 t.visited = visited;
+                t.lap_over = false;
                 t.hold_until = hold_until;
                 self.request_round(ctx, out);
             }
@@ -695,7 +700,7 @@ impl<H: Hooks> Scheduler<H> {
             let ci = *st.cand_idx.get(&a.node_id).expect("assignment to a node that is not a candidate");
             let gpu_type = candidates[ci].spec.gpus[a.group].gpu_type;
             let t = st.jobs.get_mut(&a.job_id).expect("assignment of an unknown job");
-            State::set_phase_of(&mut st.n_pending, t, Phase::Reserving);
+            State::set_phase_of(&mut st.pending, t, Phase::Reserving);
             t.worker = Some(a.node_id);
             t.group = Some(a.group);
             t.gpu_type = Some(gpu_type);
@@ -734,7 +739,7 @@ impl<H: Hooks> Scheduler<H> {
         }
         for a in plan {
             let ci = st.cand_idx[&a.node_id];
-            let need = st.jobs[&a.job_id].job.gpu_count;
+            let need = st.jobs[&a.job_id].job.gpus_on(candidates[ci].spec.gpus[a.group].gpu_type);
             let slot = &mut free[offsets[ci] + a.group];
             *slot = slot.saturating_sub(need); // saturate: only `>= gpu_count` matters
         }
@@ -744,6 +749,7 @@ impl<H: Hooks> Scheduler<H> {
         for id in pending {
             let t = &st.jobs[id];
             // Assigned by the plan (no longer pending), or has room.
+            // Assigned by the plan (no longer pending), or has room.
             if t.phase != Phase::Pending || has_room(&t.job, candidates, &offsets, &free) {
                 continue;
             }
@@ -752,12 +758,15 @@ impl<H: Hooks> Scheduler<H> {
                 continue;
             }
             let hop = st.forwarding.as_mut().unwrap().next_hop(&t.job, &t.visited, neighbors, live, links);
-            let Some(hop) = hop else { continue }; // lap over; wait for the retry timer
+            let Some(hop) = hop else {
+                st.jobs.get_mut(id).unwrap().lap_over = true; // wait for the retry timer
+                continue;
+            };
             // Keep the job until the hop acknowledges it, in case this is lost.
             st.next_id += 1;
             let handoff = Tag::new(st.me, (st.incarnation << 40) | st.next_id);
             let t = st.jobs.get_mut(id).unwrap();
-            State::set_phase_of(&mut st.n_pending, t, Phase::Forwarding);
+            State::set_phase_of(&mut st.pending, t, Phase::Forwarding);
             t.handoff_id = Some(handoff);
             let msg = ForwardJob { job: t.job.clone(), visited: t.visited.clone(), handoff_id: handoff };
             st.outbox.send(RtKey::tag(RT_FORWARD, handoff), hop, msg.into(), out);
@@ -794,9 +803,9 @@ impl<H: Hooks> Scheduler<H> {
             let group = reply.group.or(t.group).expect("grant names a group");
             let order_key = reply.order_key.expect("grant carries an order key");
             t.group = Some(group);
-            State::set_phase_of(&mut st.n_pending, t, Phase::Starting);
+            State::set_phase_of(&mut st.pending, t, Phase::Starting);
             t.reservation_id = Some(reservation_id);
-            let gpu_count = t.job.gpu_count;
+            let gpu_count = t.job.gpus_on(t.gpu_type.expect("reserving job has a gpu type"));
             st.by_reservation
                 .insert(reservation_id, Held { job_id, worker: sender, group, gpu_count, incarnation: order_key.0 });
             // Assume the reservation only now, keyed to the grant's version.
@@ -833,20 +842,20 @@ impl<H: Hooks> Scheduler<H> {
             // The reservation expired before the start arrived; try again.
             st.by_reservation.remove(&reply.reservation_id);
             let t = st.jobs.get_mut(&held.job_id).unwrap();
-            State::set_phase_of(&mut st.n_pending, t, Phase::Pending);
+            State::set_phase_of(&mut st.pending, t, Phase::Pending);
             t.reservation_id = None;
             self.request_round(ctx, out);
             return;
         }
         let t = st.jobs.get_mut(&held.job_id).unwrap();
-        State::set_phase_of(&mut st.n_pending, t, Phase::Running);
+        State::set_phase_of(&mut st.pending, t, Phase::Running);
         t.last_heard = now;
         out.push(Action::Observe(Metric::JobStarted {
             job_id: held.job_id,
             worker: t.worker.expect("running job has a worker"),
             group: t.group.expect("running job has a group"),
             gpu_type: t.gpu_type.expect("running job has a gpu type"),
-            gpu_count: t.job.gpu_count,
+            gpu_count: t.job.gpus_on(t.gpu_type.expect("running job has a gpu type")),
         }));
         if let Some(hb) = st.heartbeat_timeout {
             if !st.liveness_armed {
@@ -949,7 +958,7 @@ impl<H: Hooks> Scheduler<H> {
         // run twice; the first run to finish counts.
         let me = st.me;
         let t = st.jobs.get_mut(&job_id).unwrap();
-        State::set_phase_of(&mut st.n_pending, t, Phase::Pending);
+        State::set_phase_of(&mut st.pending, t, Phase::Pending);
         t.reservation_id = None;
         State::set_visited_self(t, me);
         out.push(Action::Observe(Metric::RequestAbandoned {
@@ -1054,7 +1063,7 @@ impl<H: Hooks> Scheduler<H> {
             if phase == Phase::Reserving {
                 t.request_id = None;
             }
-            State::set_phase_of(&mut self.st.n_pending, t, Phase::Pending);
+            State::set_phase_of(&mut self.st.pending, t, Phase::Pending);
             t.reservation_id = None;
         }
         self.st.hand_off_pending(ctx, out);
@@ -1143,8 +1152,9 @@ mod tests {
             'jobs: for job in pending {
                 for (ci, s) in candidates.iter().enumerate() {
                     for gi in s.fitting_groups(job) {
-                        if free[ci][gi] >= job.gpu_count {
-                            free[ci][gi] -= job.gpu_count;
+                        let need = job.gpus_on(s.spec.gpus[gi].gpu_type);
+                        if free[ci][gi] >= need {
+                            free[ci][gi] -= need;
                             plan.push(Assignment { job_id: job.job_id, node_id: s.node_id(), group: gi });
                             continue 'jobs;
                         }
@@ -1190,7 +1200,7 @@ mod tests {
         Tag::new(n(node), i)
     }
     fn job(id: &str, gpus: u32) -> Arc<Job> {
-        Arc::new(Job { job_id: JobId::new(id), gpu_count: gpus, min_vram_gb: 40.0, runtime_by_gpu: vec![(GpuType::new("A100"), 1.0)] })
+        Arc::new(Job { job_id: JobId::new(id), gpu_count: gpus, min_vram_gb: 40.0, runtime_by_gpu: vec![(GpuType::new("A100"), 1.0)], gpus_by_type: Vec::new() })
     }
     fn spec(id: &str, count: u32) -> NodeSpec {
         NodeSpec::new(n(id), vec![GpuGroup { gpu_type: GpuType::new("A100"), count, vram_gb: 80.0 }])
@@ -1245,7 +1255,7 @@ mod tests {
         }
         fn check(&self) {
             let scan = self.sched.st.jobs.values().filter(|t| t.phase == Phase::Pending).count();
-            assert_eq!(scan, self.sched.st.n_pending);
+            assert_eq!(scan, self.sched.st.pending.len());
         }
     }
 
@@ -1509,6 +1519,23 @@ mod tests {
     }
 
     #[test]
+    fn retry_timer_keeps_the_history_of_a_lap_still_in_progress() {
+        let mut h = fwd_harness("b", 0.1);
+        h.recv("a", ForwardJob { job: job("big", 2), visited: vec![n("a")], handoff_id: tag("a", 1) });
+        assert!(forwards(&h.answer(vec![rec2("b", 0)])).is_empty()); // held
+        h.now = 0.05;
+        h.feed(Event::TimerFired(TimerKey::local(T_RETRY)));
+        assert!(forwards(&h.answer(vec![rec2("b", 0)])).is_empty());
+        h.now = 0.1;
+        h.feed(Event::TimerFired(TimerKey::local(T_HOLD)));
+        let a = h.answer(vec![rec2("b", 0)]);
+        let f = forwards(&a);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].0, n("c"));
+        assert_eq!(f[0].1.visited, vec![n("a"), n("b")]);
+    }
+
+    #[test]
     fn without_a_forwarding_policy_jobs_stay_put() {
         let mut h = Harness::new("a", 0, RING, None, Some(0.25), 5);
         h.submit(job("big", 2));
@@ -1630,7 +1657,7 @@ mod tests {
         let a = h.feed(Event::TimerFired(TimerKey::local(T_LIVENESS)));
         assert!(observed(&a).iter().any(|m| matches!(m, Metric::JobInterrupted { reason, .. } if reason == "no heartbeat")));
         assert!(has_lookup(&a));
-        assert_eq!(h.sched.st.n_pending, 1);
+        assert_eq!(h.sched.st.pending.len(), 1);
         h.check();
         // The late finish of the interrupted run still counts.
         let a = finish(&mut h, "j1", res, 3);
@@ -1662,7 +1689,7 @@ mod tests {
         let obs = observed(&a);
         assert!(obs.iter().any(|m| matches!(m, Metric::JobInterrupted { reason, .. } if reason == "member dead")));
         assert!(obs.iter().any(|m| matches!(m, Metric::RequestAbandoned { request: "ReserveRequest", .. })));
-        assert_eq!(h.sched.st.n_pending, 2);
+        assert_eq!(h.sched.st.pending.len(), 2);
         assert!(has_lookup(&a));
         h.check();
     }
@@ -1676,7 +1703,7 @@ mod tests {
         let f = forwards(&a);
         assert_eq!(f.len(), 1 + 1);
         assert!(f.iter().all(|(to, _)| *to == n("b")));
-        assert_eq!(h.sched.st.n_pending, 0);
+        assert_eq!(h.sched.st.pending.len(), 0);
         h.check();
     }
 
@@ -1774,7 +1801,7 @@ mod tests {
         h.feed(Event::TimerFired(key));
         let a = h.feed(Event::TimerFired(key));
         assert!(observed(&a).iter().any(|m| matches!(m, Metric::RequestAbandoned { request: "ReserveRequest", .. })));
-        assert_eq!(h.sched.st.n_pending, 1);
+        assert_eq!(h.sched.st.pending.len(), 1);
         let late = grant(&mut h, &req, 2);
         assert!(late.is_empty());
         assert_eq!(h.sched.jobs()[&jid("j1")].phase, Phase::Pending);

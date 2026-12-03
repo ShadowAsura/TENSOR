@@ -5,13 +5,12 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::clusters::{
-    self, BeehiveOptions, CentralizedMembership, CentralizedOptions, ForwardingSpec, Layout, NodeBuilder,
-    PeerOptions, PlacementKind, SwimSetup, TopologyKind,
+    self, BeehiveOptions, CellTopology, CentralizedMembership, CentralizedOptions, ForwardingSpec, Layout,
+    NodeBuilder, PeerOptions, PlacementKind, SwimSetup, TopologyKind,
 };
-use crate::forwarding::cells::DEFAULT_CELL_HOPS;
 use crate::types::ids::{JobId, NodeId};
 use crate::types::metrics::Metric;
 use crate::node::Node;
@@ -20,7 +19,7 @@ use crate::runtime::sim::{ServiceModel, Simulator};
 use crate::topology;
 use crate::types::{GpuGroup, NodeSpec};
 use crate::util::{FxMap, FxSet};
-use crate::workloads::{heterogeneous_workload, poisson_workload, PROFILES};
+use crate::workloads::{ingress_order, load_trace, Arrivals, Replay, Submission, FLEET, FLEET_NODE_GPUS};
 
 pub const DESIGNS: [&str; 6] = ["centralized", "global-gossip", "gossip", "periodic", "sampling", "beehive"];
 /// Each runs its base design (the name after "cells-") inside linked cells.
@@ -41,8 +40,11 @@ pub const ALL_DESIGNS: [&str; 11] = [
     "cells-beehive",
     GLOBAL_PERIODIC,
 ];
-pub const PLACEMENTS: [&str; 3] = ["strict", "backfill", "sia"];
-pub const DEFAULT_PLACEMENTS: [&str; 2] = ["strict", "backfill"];
+pub const PLACEMENTS: [&str; 5] = ["strict", "backfill", "sia", "fastest", "random"];
+/// What `--placement` runs when not given.
+pub const DEFAULT_PLACEMENT: &str = "fastest";
+/// What `--placement both` runs.
+pub const BOTH_PLACEMENTS: [&str; 2] = ["strict", "backfill"];
 /// "dynamic" is SWIM for peer-to-peer designs and the registry for centralized.
 pub const MEMBERSHIPS: [&str; 2] = ["static", "dynamic"];
 
@@ -65,20 +67,20 @@ pub fn sweep_parameter(name: &str) -> Option<&'static str> {
         "forward-hold" => "forward_hold",
         "forward-jitter" => "forward_jitter",
         "nodes" => "nodes",
-        "arrival-rate" => "arrival_rate",
-        "jobs" => "jobs",
+        "load" => "load",
         "latency" => "latency",
         "service-event" => "service_event",
         "service-status" => "service_status",
         "cell-size" => "cell_size",
         "contacts" => "contacts",
         "cell-hops" => "cell_hops",
+        "inner-radius" => "inner_radius",
         _ => return None,
     })
 }
 
 pub fn is_integer_parameter(parameter: &str) -> bool {
-    matches!(parameter, "radius" | "sample_size" | "nodes" | "jobs" | "cell_size" | "contacts" | "cell_hops")
+    matches!(parameter, "radius" | "sample_size" | "nodes" | "cell_size" | "contacts" | "cell_hops" | "inner_radius")
 }
 
 fn is_cell_design(d: &str) -> bool {
@@ -103,10 +105,10 @@ pub fn parameter_applies(parameter: &str, design: &str) -> bool {
         "sample_size" => matches!(design, "sampling" | "cells-sampling"),
         "radius" => matches!(design, "gossip" | "periodic" | "sampling" | "beehive") || is_cell_design(design),
         "forward_hold" | "forward_jitter" => forwarding.contains(&design),
-        "nodes" | "arrival_rate" | "jobs" | "latency" | "service_event" | "service_status" => {
+        "nodes" | "load" | "latency" | "service_event" | "service_status" => {
             ALL_DESIGNS.contains(&design)
         }
-        "cell_size" | "contacts" | "cell_hops" => is_cell_design(design),
+        "cell_size" | "contacts" | "cell_hops" | "inner_radius" => is_cell_design(design),
         _ => false,
     }
 }
@@ -118,10 +120,21 @@ pub fn known_parameter(parameter: &str) -> bool {
 /// Workload, cluster, network, and protocol settings shared by cases.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Setup {
-    pub jobs: usize,
-    pub arrival_rate: f64,
-    pub l40_nodes: usize,
-    pub a100_nodes: usize,
+    /// Offered load as a share of the cluster's GPU capacity; it sets the
+    /// arrival rate. Must be set (positive).
+    pub load: f64,
+    /// Seconds of Poisson arrivals.
+    pub duration: f64,
+    /// Jobs arriving before this many seconds are run but not measured.
+    pub warmup: f64,
+    /// Workers in the cluster, split over the GPU types of `FLEET` by share.
+    pub nodes: usize,
+    /// The serving trace jobs are taken from. Must be set.
+    pub trace: String,
+    /// "poisson" or "full": see [`Arrivals`].
+    pub trace_arrivals: String,
+    /// Speed gained each time a model is split over twice as many GPUs.
+    pub parallel_speedup: f64,
     pub latency: f64,
     pub interval: f64,
     pub max_staleness: f64,
@@ -134,23 +147,27 @@ pub struct Setup {
     pub contacts: usize,
     /// Nodes of its cell a job visits before leaving. `None`: the design's default.
     pub cell_hops: Option<usize>,
+    /// Neighbors inside a cell: "full" or "ring".
+    pub cell_topology: String,
+    /// Ring radius inside a cell, when `cell_topology` is "ring".
+    pub inner_radius: usize,
     pub forward_hold: f64,
     pub forward_jitter: f64,
-    /// When sweeping `nodes`, scale `jobs` and `arrival_rate` with the cluster.
-    pub scale_load: bool,
     pub service_event: f64,
     pub service_status: f64,
     pub time_limit: f64,
-    pub workload: String,
 }
 
 impl Default for Setup {
     fn default() -> Self {
         Setup {
-            jobs: 100,
-            arrival_rate: 5.0,
-            l40_nodes: 6,
-            a100_nodes: 6,
+            load: 0.0,
+            duration: 120.0,
+            warmup: 0.0,
+            nodes: 12,
+            trace: String::new(),
+            trace_arrivals: "poisson".into(),
+            parallel_speedup: 1.8,
             latency: 0.02,
             interval: 0.5,
             max_staleness: 3.0,
@@ -160,40 +177,31 @@ impl Default for Setup {
             cell_size: 8,
             contacts: 5,
             cell_hops: None,
-            forward_hold: 0.0,
+            cell_topology: "full".into(),
+            inner_radius: 1,
+            forward_hold: 0.1,
             forward_jitter: 0.0,
-            scale_load: false,
-            service_event: 0.0,
-            service_status: 0.0,
+            // Measured on AWS; see "Node service time" in experiments/README.md.
+            service_event: 0.0003,
+            service_status: 0.000005,
             time_limit: 10_000.0,
-            workload: "legacy".into(),
         }
     }
 }
 
 impl Setup {
     pub fn validate(&self) -> Result<(), String> {
-        if self.workload != "legacy" && self.workload != "heterogeneous" {
-            return Err(format!("unknown workload {:?}", self.workload));
-        }
-        if self.jobs < 1 {
-            return Err("jobs must be positive".into());
-        }
-        if self.arrival_rate <= 0.0 {
-            return Err("arrival_rate must be positive".into());
-        }
-        if self.l40_nodes + self.a100_nodes < 1 {
+        if self.nodes < 1 {
             return Err("the cluster needs at least one worker".into());
         }
-        let specs = cluster(self.l40_nodes, self.a100_nodes);
-        let groups: Vec<&GpuGroup> = specs.iter().flat_map(|s| s.gpus.iter()).collect();
-        for (gpu_count, min_vram, _, _) in PROFILES {
-            if !groups.iter().any(|g| gpu_count <= g.count && min_vram <= g.vram_gb) {
-                return Err("the cluster cannot run every workload profile".into());
-            }
+        if self.trace.is_empty() || !(self.load > 0.0 && self.load.is_finite()) {
+            return Err("a run needs a trace file and a positive, finite load".into());
+        }
+        let arrivals = Arrivals::parse(&self.trace_arrivals)?;
+        if !(1.0..=2.0).contains(&self.parallel_speedup) {
+            return Err("parallel_speedup must be between 1 and 2".into());
         }
         for v in [
-            self.arrival_rate,
             self.latency,
             self.interval,
             self.max_staleness,
@@ -239,28 +247,55 @@ impl Setup {
         if self.contacts < 1 {
             return Err("contacts must be at least 1".into());
         }
+        if !(self.duration > 0.0 && self.duration.is_finite()) {
+            return Err("duration must be positive and finite".into());
+        }
+        if !(self.warmup >= 0.0 && self.warmup.is_finite()) {
+            return Err("warmup must be finite and nonnegative".into());
+        }
+        if arrivals == Arrivals::Poisson && self.warmup >= self.duration {
+            return Err("warmup must be shorter than duration".into());
+        }
+        if self.inner_radius < 1 {
+            return Err("inner_radius must be at least 1".into());
+        }
+        CellTopology::parse(&self.cell_topology, self.inner_radius)?;
         Ok(())
     }
 
     /// Nodes of its cell a cell design passes a job to before it leaves.
     pub fn hops_in_cell(&self, design: &str) -> usize {
         self.cell_hops
-            .unwrap_or_else(|| clusters::default_cell_hops(design.strip_prefix("cells-").unwrap_or(design)))
+            .unwrap_or_else(|| self.inner_topology().default_hops(design.strip_prefix("cells-").unwrap_or(design)))
+    }
+
+    /// The topology inside each cell (the setup must be valid).
+    pub fn inner_topology(&self) -> CellTopology {
+        CellTopology::parse(&self.cell_topology, self.inner_radius).expect("validated cell topology")
     }
 
     /// How many cells the cell designs split the cluster into.
     pub fn cells(&self) -> usize {
-        let n = (self.l40_nodes + self.a100_nodes) as f64 / self.cell_size as f64;
+        let n = self.nodes as f64 / self.cell_size as f64;
         (n.round_ties_even() as usize).max(1)
     }
 
-    pub fn nodes(&self) -> usize {
-        self.l40_nodes + self.a100_nodes
+    /// How the trace is replayed (the setup must be valid).
+    pub fn replay(&self) -> Replay {
+        Replay {
+            nodes: fleet_counts(self.nodes),
+            speedup: self.parallel_speedup,
+            load: self.load,
+            duration: self.duration,
+            arrivals: Arrivals::parse(&self.trace_arrivals).expect("validated arrivals"),
+        }
+    }
+
+    /// The cluster's workers.
+    pub fn specs(&self) -> Vec<NodeSpec> {
+        fleet_cluster(self.nodes)
     }
 }
-
-// Silence the unused import when DEFAULT_CELL_HOPS is only used in docs.
-const _: &[(&str, usize); 4] = &DEFAULT_CELL_HOPS;
 
 /// A swept value: integer parameters stay integers in the output.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -299,16 +334,29 @@ pub struct Case {
     pub setup: Setup,
 }
 
-/// The standard experiment cluster: L40 nodes first, then A100 nodes.
-pub fn cluster(l40_nodes: usize, a100_nodes: usize) -> Vec<NodeSpec> {
-    let mut out = Vec::new();
-    for (gpu_type, count, vram) in [("L40", l40_nodes, 48.0), ("A100", a100_nodes, 80.0)] {
+/// How many of `nodes` each `FLEET` model gets: its share, with the leftover
+/// nodes going to the largest remainders.
+pub fn fleet_counts(nodes: usize) -> [usize; 6] {
+    let exact = FLEET.map(|m| m.share * nodes as f64);
+    let mut counts = exact.map(|x| (x + 1e-9) as usize);
+    let mut by_remainder: Vec<usize> = (0..FLEET.len()).collect();
+    by_remainder.sort_by(|&a, &b| (exact[b] - counts[b] as f64).total_cmp(&(exact[a] - counts[a] as f64)));
+    let left = nodes - counts.iter().sum::<usize>();
+    for &i in by_remainder.iter().take(left) {
+        counts[i] += 1;
+    }
+    counts
+}
+
+/// The six-type cluster: `FLEET_NODE_GPUS`-GPU nodes named like "t4-1".
+pub fn fleet_cluster(nodes: usize) -> Vec<NodeSpec> {
+    let mut out = Vec::with_capacity(nodes);
+    for (m, count) in FLEET.iter().zip(fleet_counts(nodes)) {
         for i in 0..count {
-            let group = GpuGroup::new(crate::types::ids::GpuType::new(gpu_type), 2, vram).expect("valid group");
-            out.push(
-                NodeSpec::checked(NodeId::new(&format!("{}-{}", gpu_type.to_lowercase(), i + 1)), vec![group])
-                    .expect("valid spec"),
-            );
+            let gpu_type = crate::types::ids::GpuType::new(m.name);
+            let group = GpuGroup::new(gpu_type, FLEET_NODE_GPUS, m.vram_gb).expect("valid group");
+            let name = format!("{}-{}", m.name.to_lowercase(), i + 1);
+            out.push(NodeSpec::checked(NodeId::new(&name), vec![group]).expect("valid spec"));
         }
     }
     out
@@ -324,6 +372,8 @@ pub struct Built {
 fn placement_kind(name: &str) -> PlacementKind {
     match name {
         "sia" => PlacementKind::Sia,
+        "fastest" => PlacementKind::Fastest,
+        "random" => PlacementKind::Random,
         "backfill" => PlacementKind::Backfill,
         _ => PlacementKind::Strict,
     }
@@ -332,14 +382,14 @@ fn placement_kind(name: &str) -> PlacementKind {
 /// Build a case's nodes, using ring forwarding for peer-to-peer designs.
 ///
 /// Static membership uses a fixed ring with shortcuts (or a full mesh)
-/// over the configured order. SWIM uses a stable ring over the live members
+/// in the hashed order of [`topology::ring_order`]. SWIM uses a stable ring over the live members
 /// (or a full mesh), with ring forwarding in the same hashed order; every
 /// node starts knowing the cluster. The cell designs split the cluster into
-/// `setup.cells()` cells, each a full mesh of its own (with its own SWIM, if
-/// dynamic), linked through a few contacts per neighboring cell.
+/// `setup.cells()` cells, each a full mesh or a ring of its own
+/// (`setup.cell_topology`; with its own SWIM, if dynamic), linked through a few contacts per neighboring cell.
 pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
     let setup = &case.setup;
-    let specs = cluster(setup.l40_nodes, setup.a100_nodes);
+    let specs = setup.specs();
     let placement = placement_kind(&case.placement);
     if case.design == "centralized" {
         let membership = match case.membership.as_str() {
@@ -361,7 +411,7 @@ pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
     let (hold, jitter) = (setup.forward_hold, setup.forward_jitter);
     let cell_fwd = ForwardingSpec::Cells { cells, seed, hops, hold, jitter };
     let (layout, forwarding) = if celled && case.membership == "swim" {
-        let mut s = SwimSetup::new(TopologyKind::FullMesh, None, ids.clone());
+        let mut s = SwimSetup::new(setup.inner_topology().policy(seed), None, ids.clone());
         s.cells = Some(cells);
         s.cell_seed = seed;
         s.cell_radius = setup.radius;
@@ -369,14 +419,7 @@ pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
         (Layout::Dynamic(clusters::swim(s)?), cell_fwd)
     } else if celled && case.membership == "static" {
         let groups = topology::cell_members(&ids, cells, seed)?;
-        let neighborhoods = groups
-            .iter()
-            .map(|(n, cell)| {
-                let mut c = cell.clone();
-                c.shift_remove(n);
-                (*n, c)
-            })
-            .collect();
+        let neighborhoods = setup.inner_topology().neighborhoods(&groups, seed)?;
         let links = topology::cell_contacts(&ids, cells, setup.radius, setup.contacts, seed)?;
         (Layout::Static { neighborhoods, members: Some(groups), links: Some(links) }, cell_fwd)
     } else if case.membership == "swim" {
@@ -385,20 +428,24 @@ pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
         } else {
             TopologyKind::StableRing { radius: setup.radius, seed }
         };
-        let s = SwimSetup::new(topo, Some(ids[..1.min(ids.len())].to_vec()), ids.clone());
+        let introducers = ids.iter().take(clusters::DEFAULT_INTRODUCERS).copied().collect();
+        let s = SwimSetup::new(topo, Some(introducers), ids.clone());
         (
             Layout::Dynamic(clusters::swim(s)?),
             ForwardingSpec::Ring { order: None, seed, hold, jitter },
         )
     } else if case.membership == "static" {
+        // Hashed, as with SWIM: the configured order groups nodes by GPU type,
+        // which would make a job walk past every node of the wrong type.
+        let order = topology::ring_order(ids.iter().copied(), seed);
         let neighborhoods = if FULL_MESH_DESIGNS.contains(&case.design.as_str()) {
             topology::full_mesh(&ids)
         } else {
-            topology::ring_with_shortcuts(&ids, setup.radius, seed)?
+            topology::ring_with_shortcuts(&order, setup.radius, seed)?
         };
         (
             Layout::Static { neighborhoods, members: None, links: None },
-            ForwardingSpec::Ring { order: Some(ids.clone()), seed, hold, jitter },
+            ForwardingSpec::Ring { order: Some(order), seed, hold, jitter },
         )
     } else {
         return Err(format!("{} cannot use {:?} membership", case.design, case.membership));
@@ -465,10 +512,15 @@ pub struct Row {
     pub sweep: String,
     pub value: Option<SweepValue>,
     pub seed: u64,
+    /// Jobs the seed generated, and their mean arrival rate.
     pub jobs: usize,
     pub arrival_rate: f64,
-    pub l40_nodes: usize,
-    pub a100_nodes: usize,
+    pub load: f64,
+    /// Seconds of arrivals.
+    pub duration: f64,
+    pub warmup: f64,
+    /// Workers in the cluster.
+    pub nodes: usize,
     pub latency: f64,
     pub interval: f64,
     pub max_staleness: f64,
@@ -479,18 +531,44 @@ pub struct Row {
     pub contacts: usize,
     /// The hops this design actually used (None for non-cell designs).
     pub cell_hops: Option<usize>,
+    /// None for non-cell designs.
+    pub cell_topology: Option<String>,
+    /// None unless the design has a ring inside its cells.
+    pub inner_radius: Option<usize>,
     pub forward_hold: f64,
     pub forward_jitter: f64,
-    pub scale_load: bool,
     pub service_event: f64,
     pub service_status: f64,
     pub time_limit: f64,
-    pub workload: String,
+    pub trace_arrivals: String,
+    pub parallel_speedup: f64,
     pub completed: usize,
+    /// Completed jobs the delay and completion times cover.
+    pub measured: usize,
     pub delay: f64,
+    pub min_delay: f64,
+    pub p25_delay: f64,
+    pub p50_delay: f64,
+    pub p75_delay: f64,
     pub p95_delay: f64,
+    pub p99_delay: f64,
+    pub max_delay: f64,
     pub completion_time: f64,
+    pub min_completion_time: f64,
+    pub p25_completion_time: f64,
+    pub p50_completion_time: f64,
+    pub p75_completion_time: f64,
     pub p95_completion_time: f64,
+    pub p99_completion_time: f64,
+    pub max_completion_time: f64,
+    /// Means by request length (see [`length_groups`]); None for a group with
+    /// no measured job.
+    pub delay_short: Option<f64>,
+    pub delay_medium: Option<f64>,
+    pub delay_long: Option<f64>,
+    pub completion_time_short: Option<f64>,
+    pub completion_time_medium: Option<f64>,
+    pub completion_time_long: Option<f64>,
     pub makespan: f64,
     pub throughput: f64,
     pub utilization: f64,
@@ -515,7 +593,7 @@ pub struct Row {
 }
 
 /// The columns of `rows.csv` (experiments/stats.py `ROW_FIELDS`).
-pub const ROW_FIELDS: [&str; 46] = [
+pub const ROW_FIELDS: [&str; 73] = [
     "case_index",
     "design",
     "placement",
@@ -525,27 +603,54 @@ pub const ROW_FIELDS: [&str; 46] = [
     "seed",
     "jobs",
     "arrival_rate",
-    "l40_nodes",
-    "a100_nodes",
+    "load",
+    "duration",
+    "warmup",
+    "nodes",
     "latency",
     "interval",
     "max_staleness",
     "retry_interval",
     "radius",
     "sample_size",
+    "cell_size",
+    "contacts",
+    "cell_hops",
+    "cell_topology",
+    "inner_radius",
     "forward_hold",
     "forward_jitter",
     "service_event",
     "service_status",
     "time_limit",
-    "workload",
+    "trace_arrivals",
+    "parallel_speedup",
     "completed",
+    "measured",
     "lost",
     "interrupted",
     "delay",
+    "min_delay",
+    "p25_delay",
+    "p50_delay",
+    "p75_delay",
     "p95_delay",
+    "p99_delay",
+    "max_delay",
     "completion_time",
+    "min_completion_time",
+    "p25_completion_time",
+    "p50_completion_time",
+    "p75_completion_time",
     "p95_completion_time",
+    "p99_completion_time",
+    "max_completion_time",
+    "delay_short",
+    "delay_medium",
+    "delay_long",
+    "completion_time_short",
+    "completion_time_medium",
+    "completion_time_long",
     "makespan",
     "throughput",
     "utilization",
@@ -602,6 +707,21 @@ pub fn rows_to_csv(rows: &[Row]) -> String {
     out
 }
 
+/// Each job's length group: 0 (short, the shortest half), 1 (medium, up to the
+/// 90th percentile) or 2 (long, the top tenth). A job's length is its runtime
+/// on the fastest GPU type that can serve it. The cuts come from the whole
+/// workload, so every design run on a seed groups its jobs alike.
+fn length_groups(workload: &[Submission]) -> FxMap<JobId, usize> {
+    let length = |s: &Submission| s.job.runtime_by_gpu.iter().map(|&(_, t)| t).fold(f64::INFINITY, f64::min);
+    let lengths: Vec<f64> = workload.iter().map(length).collect();
+    let (half, tail) = (percentile(&lengths, 50.0), percentile(&lengths, 90.0));
+    workload
+        .iter()
+        .zip(&lengths)
+        .map(|(s, &t)| (s.job.job_id, usize::from(t > half) + usize::from(t > tail)))
+        .collect()
+}
+
 /// Run one seeded workload once and return flat metrics plus traffic by type.
 ///
 /// With a `scenario`, its faults are applied, jobs are submitted only to
@@ -615,11 +735,8 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         .then(|| ServiceModel { per_event: setup.service_event, per_status: setup.service_status });
     let Built { nodes, joiner } = build_nodes(case, seed)?;
     let mut sim = Simulator::new(nodes, setup.latency, seed, service);
-    let workload = if setup.workload == "heterogeneous" {
-        heterogeneous_workload(seed, setup.jobs, setup.arrival_rate)
-    } else {
-        poisson_workload(seed, setup.jobs, setup.arrival_rate)
-    };
+    let replay = setup.replay();
+    let workload = load_trace(&setup.trace)?.workload(seed, &replay)?;
     let mut ids: Vec<NodeId> = sim.nodes.keys().copied().collect();
     let workers: Vec<NodeId> = ids.iter().copied().filter(|n| n.name() != "coordinator").collect();
     let mut resolved = None;
@@ -635,6 +752,7 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
     if ids.is_empty() {
         return Err("the scenario leaves no node to submit jobs to".into());
     }
+    let ids = ingress_order(seed, &ids);
     let coordinator = NodeId::new("coordinator");
     let mut arrivals: FxMap<JobId, f64> = FxMap::default();
     let mut order: Vec<JobId> = Vec::with_capacity(workload.len());
@@ -651,18 +769,16 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         });
         sim.apply(r, build.as_ref().map(|b| b as &dyn Fn(&NodeSpec) -> Node), 2.0).map_err(|e| e.0)?;
     }
-    let time_limit = setup.time_limit;
-    sim.run(Some(time_limit), true);
+    let last_arrival = workload.last().expect("a workload has jobs").at;
+    let full = replay.arrivals == Arrivals::Full;
+    sim.busy_window = (setup.warmup, last_arrival);
+    sim.run(Some(setup.time_limit + if full { last_arrival } else { 0.0 }), true);
     let result = &sim.result;
 
-    let mut started: FxMap<JobId, f64> = FxMap::default();
     let mut completed: FxMap<JobId, f64> = FxMap::default();
     let (mut rejected, mut retries, mut interrupted) = (0usize, 0usize, 0usize);
     for o in &result.observations {
         match &o.metric {
-            Metric::JobStarted { job_id, .. } => {
-                started.entry(*job_id).or_insert(o.time);
-            }
             Metric::JobCompleted { job_id, .. } => {
                 completed.entry(*job_id).or_insert(o.time);
             }
@@ -690,15 +806,50 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
     if kept.is_empty() {
         return Err("no job completed".into());
     }
-    let delays: Vec<f64> = kept.iter().map(|j| started[j] - arrivals[j]).collect();
-    let completion_times: Vec<f64> = kept.iter().map(|j| completed[j] - arrivals[j]).collect();
+    // The cluster starts empty, so jobs arriving during the warm-up see
+    // unrealistically free GPUs and are left out.
+    let measured: Vec<JobId> = kept.iter().copied().filter(|j| arrivals[j] >= setup.warmup).collect();
+    if measured.is_empty() {
+        return Err(format!("no completed job arrived after the {} s warm-up", setup.warmup));
+    }
+    // To when the job first ran, not when its scheduler heard that it had.
+    let delays: Vec<f64> = measured.iter().map(|j| result.first_starts[j] - arrivals[j]).collect();
+    let completion_times: Vec<f64> = measured.iter().map(|j| completed[j] - arrivals[j]).collect();
+    let groups = length_groups(&workload);
+    let by_length = |values: &[f64]| -> [Option<f64>; 3] {
+        std::array::from_fn(|group| {
+            let of: Vec<f64> = measured.iter().zip(values).filter(|(j, _)| groups[j] == group).map(|(_, &v)| v).collect();
+            (!of.is_empty()).then(|| mean(&of))
+        })
+    };
+    let [delay_short, delay_medium, delay_long] = by_length(&delays);
+    let [completion_time_short, completion_time_medium, completion_time_long] = by_length(&completion_times);
     let first_arrival = kept.iter().map(|j| arrivals[j]).fold(f64::INFINITY, f64::min);
     let makespan = result.end_time - first_arrival;
     let busy_gpu_seconds: f64 = result.executions.iter().map(|e| e.gpu_count as f64 * (e.end - e.start)).sum();
-    let gpu_capacity: u32 = cluster(setup.l40_nodes, setup.a100_nodes).iter().map(|s| s.gpu_count()).sum();
-    let utilization = busy_gpu_seconds / (gpu_capacity as f64 * makespan);
-    let max_node_busy = result.busy_seconds.values().copied().fold(0.0, f64::max) / result.end_time;
-    let mean_node_busy = result.busy_seconds.values().sum::<f64>() / (sim.nodes.len() as f64 * result.end_time);
+    let gpu_capacity: u32 = setup.specs().iter().map(|s| s.gpu_count()).sum();
+    let mut utilization = busy_gpu_seconds / (gpu_capacity as f64 * makespan);
+    let mut throughput = completed.len() as f64 / makespan;
+    if setup.warmup > 0.0 {
+        // The steady window: after the warm-up, while jobs are still arriving.
+        let (from, to) = (setup.warmup, workload.last().expect("a workload has jobs").at);
+        if to <= from {
+            return Err(format!("arrivals end before the {from} s warm-up does"));
+        }
+        let busy: f64 = result
+            .executions
+            .iter()
+            .map(|e| e.gpu_count as f64 * (e.end.min(to) - e.start.max(from)).max(0.0))
+            .sum();
+        utilization = busy / (gpu_capacity as f64 * (to - from));
+        throughput = completed.values().filter(|&&t| t >= from && t <= to).count() as f64 / (to - from);
+    }
+    // Over the arrival window only: the drain after the last arrival is nearly
+    // idle and would hide a node that could not keep up.
+    let window = sim.busy_window.1 - sim.busy_window.0;
+    let share = |busy: f64| if window > 0.0 { busy / window } else { 0.0 };
+    let max_node_busy = share(result.window_busy_seconds.values().copied().fold(0.0, f64::max));
+    let mean_node_busy = share(result.window_busy_seconds.values().sum::<f64>() / sim.nodes.len() as f64);
     let sizes: Vec<_> = sim.nodes.values().map(|n| n.state_size()).collect();
     let state: Vec<usize> = sizes.iter().map(|s| s.total()).collect();
     let n = sizes.len() as f64;
@@ -712,10 +863,12 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         sweep: case.sweep.clone(),
         value: case.value,
         seed,
-        jobs: setup.jobs,
-        arrival_rate: setup.arrival_rate,
-        l40_nodes: setup.l40_nodes,
-        a100_nodes: setup.a100_nodes,
+        jobs: workload.len(),
+        arrival_rate: workload.len() as f64 / if full { last_arrival } else { setup.duration },
+        load: setup.load,
+        duration: if full { last_arrival } else { setup.duration },
+        warmup: setup.warmup,
+        nodes: setup.nodes,
         latency: setup.latency,
         interval: setup.interval,
         max_staleness: setup.max_staleness,
@@ -725,20 +878,41 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         cell_size: setup.cell_size,
         contacts: setup.contacts,
         cell_hops: is_cell_design(&case.design).then(|| setup.hops_in_cell(&case.design)),
+        cell_topology: is_cell_design(&case.design).then(|| setup.cell_topology.clone()),
+        inner_radius: (is_cell_design(&case.design) && setup.cell_topology == "ring").then_some(setup.inner_radius),
         forward_hold: setup.forward_hold,
         forward_jitter: setup.forward_jitter,
-        scale_load: setup.scale_load,
         service_event: setup.service_event,
         service_status: setup.service_status,
         time_limit: setup.time_limit,
-        workload: setup.workload.clone(),
+        trace_arrivals: setup.trace_arrivals.clone(),
+        parallel_speedup: setup.parallel_speedup,
         completed: completed.len(),
+        measured: measured.len(),
         delay: mean(&delays),
+        min_delay: percentile(&delays, 0.0),
+        p25_delay: percentile(&delays, 25.0),
+        p50_delay: percentile(&delays, 50.0),
+        p75_delay: percentile(&delays, 75.0),
         p95_delay: percentile(&delays, 95.0),
+        p99_delay: percentile(&delays, 99.0),
+        max_delay: percentile(&delays, 100.0),
         completion_time: mean(&completion_times),
+        min_completion_time: percentile(&completion_times, 0.0),
+        p25_completion_time: percentile(&completion_times, 25.0),
+        p50_completion_time: percentile(&completion_times, 50.0),
+        p75_completion_time: percentile(&completion_times, 75.0),
         p95_completion_time: percentile(&completion_times, 95.0),
+        p99_completion_time: percentile(&completion_times, 99.0),
+        max_completion_time: percentile(&completion_times, 100.0),
+        delay_short,
+        delay_medium,
+        delay_long,
+        completion_time_short,
+        completion_time_medium,
+        completion_time_long,
         makespan,
-        throughput: completed.len() as f64 / makespan,
+        throughput,
         utilization,
         rejected,
         retries,
@@ -765,7 +939,7 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
 /// `cell_hops` is the design's own default unless the setup sets it).
 pub fn current_value(setup: &Setup, parameter: &str, design: &str) -> f64 {
     match parameter {
-        "nodes" => setup.nodes() as f64,
+        "nodes" => setup.nodes as f64,
         "cell_hops" if is_cell_design(design) => setup.hops_in_cell(design) as f64,
         "cell_hops" => setup.cell_hops.map_or(f64::NAN, |h| h as f64),
         "interval" => setup.interval,
@@ -774,49 +948,36 @@ pub fn current_value(setup: &Setup, parameter: &str, design: &str) -> f64 {
         "radius" => setup.radius as f64,
         "forward_hold" => setup.forward_hold,
         "forward_jitter" => setup.forward_jitter,
-        "arrival_rate" => setup.arrival_rate,
-        "jobs" => setup.jobs as f64,
+        "load" => setup.load,
         "latency" => setup.latency,
         "service_event" => setup.service_event,
         "service_status" => setup.service_status,
         "cell_size" => setup.cell_size as f64,
         "contacts" => setup.contacts as f64,
+        "inner_radius" => setup.inner_radius as f64,
         _ => f64::NAN,
     }
 }
 
 /// The setup with one sweep parameter changed.
-///
-/// `nodes` resizes the cluster keeping its L40/A100 ratio. With
-/// `scale_load`, it also scales `jobs` and `arrival_rate` by the same factor.
 pub fn vary(setup: &Setup, parameter: &str, value: f64) -> Setup {
     let mut s = setup.clone();
     match parameter {
-        "nodes" => {
-            let base = setup.nodes();
-            let total = value as usize;
-            let l40 = (total as f64 * setup.l40_nodes as f64 / base as f64).round_ties_even() as usize;
-            s.l40_nodes = l40;
-            s.a100_nodes = total - l40;
-            if setup.scale_load {
-                s.jobs = ((setup.jobs as f64 * total as f64 / base as f64).round_ties_even() as usize).max(1);
-                s.arrival_rate = setup.arrival_rate * total as f64 / base as f64;
-            }
-        }
+        "nodes" => s.nodes = value as usize,
         "interval" => s.interval = value,
         "max_staleness" => s.max_staleness = value,
         "sample_size" => s.sample_size = value as usize,
         "radius" => s.radius = value as usize,
         "forward_hold" => s.forward_hold = value,
         "forward_jitter" => s.forward_jitter = value,
-        "arrival_rate" => s.arrival_rate = value,
-        "jobs" => s.jobs = value as usize,
+        "load" => s.load = value,
         "latency" => s.latency = value,
         "service_event" => s.service_event = value,
         "service_status" => s.service_status = value,
         "cell_size" => s.cell_size = value as usize,
         "contacts" => s.contacts = value as usize,
         "cell_hops" => s.cell_hops = Some(value as usize),
+        "inner_radius" => s.inner_radius = value as usize,
         other => panic!("unknown sweep parameter {other:?}"),
     }
     s
@@ -942,14 +1103,32 @@ pub struct Summary {
     pub means: BTreeMap<&'static str, f64>,
 }
 
-pub const SUMMARY_METRICS: [&str; 23] = [
+pub const SUMMARY_METRICS: [&str; 41] = [
     "completed",
     "lost",
     "interrupted",
     "delay",
+    "min_delay",
+    "p25_delay",
+    "p50_delay",
+    "p75_delay",
     "p95_delay",
+    "p99_delay",
+    "max_delay",
     "completion_time",
+    "min_completion_time",
+    "p25_completion_time",
+    "p50_completion_time",
+    "p75_completion_time",
     "p95_completion_time",
+    "p99_completion_time",
+    "max_completion_time",
+    "delay_short",
+    "delay_medium",
+    "delay_long",
+    "completion_time_short",
+    "completion_time_medium",
+    "completion_time_long",
     "makespan",
     "throughput",
     "utilization",
@@ -998,9 +1177,4 @@ pub fn summarize(rows: &[Row]) -> Vec<Summary> {
             }
         })
         .collect()
-}
-
-#[allow(dead_code)]
-fn _json_used() -> Value {
-    json!(null)
 }

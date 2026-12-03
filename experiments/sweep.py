@@ -3,15 +3,15 @@ Run every scheduling design on paired seeded workloads and sweep protocol parame
 
 This is the reporting front end for the Rust `torch-sweep` binary, which runs
 the simulations (build it with `cargo build --release --manifest-path
-torchsched/Cargo.toml`). The default run compares every design with strict FIFO
-and backfill placement, on static and dynamic membership (SWIM for peer-to-peer
+torchsched/Cargo.toml`). The default run compares every design with "fastest"
+placement, on static and dynamic membership (SWIM for peer-to-peer
 designs, the registry for centralized), on the same seeds. `--sweep` varies one
 parameter at a time while every other setting stays at its baseline; repeat it
 for several parameters:
 
-    python -m experiments.sweep --out results/baseline
-    python -m experiments.sweep --out results/sweeps --seeds 100 \
-        --sweep max-staleness=0.5,1,3 --sweep interval=0.25,0.5,1 \
+    python -m experiments.sweep --out results/baseline --trace trace.tsv --load 0.9
+    python -m experiments.sweep --out results/sweeps --trace trace.tsv --load 0.9 --seeds 100 \\
+        --sweep max-staleness=0.5,1,3 --sweep interval=0.25,0.5,1 \\
         --sweep sample-size=2,3,4 --sweep radius=1,2,3
 
 The output directory gets raw per-seed rows, per-case summary statistics, an
@@ -41,9 +41,11 @@ from experiments.charts import (
     write_line_chart,
     write_stacked_percentage_chart,
 )
+from experiments.paired import format_table, paired_differences, write_paired_csv
 from experiments.stats import (
     METRICS,
     ROW_FIELDS,
+    SETTINGS,
     SUMMARY_FIELDS,
     applicable_designs,
     summarize,
@@ -52,8 +54,8 @@ from experiments.stats import (
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_HINT = "cargo build --release --manifest-path torchsched/Cargo.toml"
-DEFAULT_PLACEMENTS = ("strict", "backfill")
-ALL_PLACEMENTS = ("strict", "backfill", "sia")
+BOTH_PLACEMENTS = ("strict", "backfill")
+ALL_PLACEMENTS = ("strict", "backfill", "sia", "fastest", "random")
 MEMBERSHIPS = ("static", "dynamic")
 
 
@@ -107,18 +109,24 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--designs", nargs="+", help="designs to compare (default: every design but "
         "the cell designs cells-gossip, cells-periodic, cells-sampling and "
         "cells-beehive, and global-periodic, periodic on a full mesh)")
-    add("--placement", choices=("strict", "backfill", "sia", "both", "all"), default="both",
-        help="placement queue discipline (default: both)")
+    add("--placement", choices=("strict", "backfill", "sia", "fastest", "random", "both", "all"), default="fastest",
+        help="placement policy; both runs strict and backfill (default: fastest)")
     add("--membership", choices=("static", "dynamic", "both"), default="both",
         help="static membership, dynamic (SWIM for peer-to-peer designs, the "
         "registry for centralized), or both (default: both)")
     add("--seeds", type=int, default=30, help="number of seeds")
     add("--first-seed", type=int, default=0)
-    add("--jobs", type=int, help="jobs per seed (default 100)")
-    add("--workload", choices=("legacy", "heterogeneous"))
-    add("--arrival-rate", type=float)
-    add("--l40-nodes", type=int)
-    add("--a100-nodes", type=int)
+    add("--nodes", type=int, help="cluster size: 8-GPU nodes of six GPU types (default 12)")
+    add("--trace", help="the serving trace (see experiments/prepare_trace.py; required)")
+    add("--trace-arrivals", choices=("poisson", "full"),
+        help="poisson (default): requests drawn at random with Poisson arrivals; "
+        "full: the whole trace sped up to offer --load")
+    add("--parallel-speedup", type=float,
+        help="speed gained per doubling of a model's GPUs (default 1.8)")
+    add("--load", type=float, help="offered load as a share of GPU capacity (required); "
+        "sets the arrival rate for each cluster size")
+    add("--duration", type=float, help="seconds of Poisson arrivals (default 120)")
+    add("--warmup", type=float, help="do not measure jobs arriving before this many seconds")
     add("--latency", type=float)
     add("--interval", type=float)
     add("--max-staleness", type=float)
@@ -129,14 +137,18 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--contacts", type=int, help="links per neighboring cell (cells-* designs)")
     add("--cell-hops", type=int, help="nodes of its cell a job is passed to before it "
         "leaves for another cell (cells-* designs)")
-    add("--scale-load", action="store_true",
-        help="when sweeping nodes, scale jobs and arrival rate with the cluster")
+    add("--cell-topology", choices=("full", "ring"),
+        help="neighbors inside a cell (cells-* designs; default full)")
+    add("--inner-radius", type=int, help="ring radius inside a cell, with --cell-topology ring")
     add("--service-event", type=float,
-        help="seconds a node is busy handling any event (default: instantaneous)")
+        help="seconds a node is busy handling a message from another node or a "
+        "submitted job (default 0.0003, measured on AWS; 0 for none)")
     add("--service-status", type=float,
-        help="extra seconds per status record an event carries or scans")
+        help="extra seconds per status record a received message carries "
+        "(default 0.000005, measured on AWS; 0 for none)")
     add("--forward-hold", type=float,
-        help="seconds a node keeps a job it cannot place before forwarding it")
+        help="seconds a node keeps a job it cannot place before forwarding it "
+        "(default 0.1; 0 for none)")
     add("--forward-jitter", type=float,
         help="fraction (0-1) by which each hold varies, uniformly")
     add("--time-limit", type=float)
@@ -146,6 +158,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--sweep", action="append", default=[], metavar="NAME=VALUES",
         help="one-factor-at-a-time values, for example interval=0.25,0.5,1")
     add("--processes", type=int, help="parallel threads (default: all cores)")
+    add("--compare-to", metavar="DESIGN", help="report paired differences of every "
+        "design against this one (default: each cells-* design against its flat design)")
     add("--out", type=Path, required=True, help="output directory")
 
 
@@ -158,17 +172,12 @@ def binary_arguments(args: argparse.Namespace) -> list[str]:
         out += ["--designs", *args.designs]
     out += ["--placement", args.placement, "--membership", args.membership]
     out += ["--seeds", str(args.seeds), "--first-seed", str(args.first_seed)]
-    for name in (
-        "jobs", "workload", "arrival_rate", "l40_nodes", "a100_nodes", "latency",
-        "interval", "max_staleness", "retry_interval", "radius", "sample_size",
-        "cell_size", "contacts", "cell_hops", "service_event", "service_status",
-        "forward_hold", "forward_jitter", "time_limit", "processes", "scenario",
-    ):
-        value = getattr(args, name)
-        if value is not None:
+    # Every other option takes one value and is passed through under its own name.
+    handled = {"designs", "placement", "membership", "seeds", "first_seed",
+               "sweep", "compare_to", "out"}
+    for name, value in vars(args).items():
+        if name not in handled and value is not None:
             out += ["--" + name.replace("_", "-"), str(value)]
-    if args.scale_load:
-        out.append("--scale-load")
     for sweep in args.sweep:
         out += ["--sweep", sweep]
     return out
@@ -184,7 +193,7 @@ def build_config(args: argparse.Namespace, rows: list[dict]) -> dict:
     return {
         "designs": designs,
         "placements": list(
-            {"both": DEFAULT_PLACEMENTS, "all": ALL_PLACEMENTS}.get(
+            {"both": BOTH_PLACEMENTS, "all": ALL_PLACEMENTS}.get(
                 args.placement, (args.placement,)
             )
         ),
@@ -192,16 +201,7 @@ def build_config(args: argparse.Namespace, rows: list[dict]) -> dict:
         "seeds": args.seeds,
         "first_seed": args.first_seed,
         "processes": args.processes,
-        **{
-            key: first[key]
-            for key in (
-                "jobs", "workload", "arrival_rate", "l40_nodes", "a100_nodes", "latency",
-                "interval", "max_staleness", "retry_interval", "radius", "sample_size",
-                "cell_size", "contacts", "cell_hops", "forward_hold", "forward_jitter",
-            )
-        },
-        "scale_load": args.scale_load,
-        **{key: first[key] for key in ("service_event", "service_status", "time_limit")},
+        **{key: first[key] for key in SETTINGS},
         "scenario": str(args.scenario) if args.scenario else None,
         "sweeps": sweeps_in(rows),
     }
@@ -269,8 +269,6 @@ def write_baseline_charts(chart_dir: Path, summaries: list[dict]) -> list[str]:
 
 
 def baseline_value(summary: dict, parameter: str) -> float:
-    if parameter == "nodes":
-        return summary["l40_nodes"] + summary["a100_nodes"]
     return summary[parameter]
 
 
@@ -340,6 +338,7 @@ def write_html_report(
     summaries: list[dict],
     chart_names: list[str],
     config: dict,
+    paired: list[dict] = (),
 ) -> None:
     baseline = [summary for summary in summaries if summary["sweep"] == "baseline"]
     columns = (
@@ -404,6 +403,14 @@ def write_html_report(
         for key, value in sorted(config.items())
         if key != "sweeps"
     )
+    paired_section = ""
+    if paired:
+        paired_section = (
+            "<h2>Paired differences</h2><p>Design minus reference, seed by seed on the "
+            "same jobs, with 95% confidence intervals. Every metric is in "
+            "<code>paired.csv</code>.</p>"
+            f"<pre>{escape(format_table(paired))}</pre>"
+        )
     html = f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>TORCH experiment sweep</title>
 <style>
@@ -418,6 +425,7 @@ figcaption {{ color: #6b7280; font-size: 0.85rem; margin-top: 0.25rem; }}
 <p>Means over seeds; raw rows and confidence intervals are in <code>results.json</code>.</p>
 <h2>Configuration</h2><ul>{config_items}</ul>
 <h2>Baseline comparison</h2>{table(baseline)}
+{paired_section}
 <h2>Parameter sweep results</h2>{table(sweep_rows, include_sweep=True) if sweep_rows else "<p>No parameter sweeps requested.</p>"}
 <h2>Charts</h2>{images}
 </body></html>
@@ -431,6 +439,7 @@ def write_outputs(
     summaries: list[dict],
     sweeps: dict[str, list[float | int]],
     config: dict,
+    paired: list[dict] = (),
 ) -> None:
     out.mkdir(parents=True, exist_ok=True)
     (out / "results.json").write_text(
@@ -442,7 +451,9 @@ def write_outputs(
     chart_dir = out / "charts"
     chart_names = write_baseline_charts(chart_dir, summaries)
     chart_names += write_sweep_charts(chart_dir, summaries, sweeps)
-    write_html_report(out / "index.html", summaries, chart_names, config)
+    if paired:
+        write_paired_csv(out / "paired.csv", paired)
+    write_html_report(out / "index.html", summaries, chart_names, config, paired)
 
 
 def print_baseline(summaries: list[dict]) -> None:
@@ -472,13 +483,20 @@ def main() -> None:
         rows = run_sweep(binary, binary_arguments(args), Path(work))
     summaries = summarize(rows)
     config = build_config(args, rows)
-    write_outputs(args.out, rows, summaries, config["sweeps"], config)
+    if args.compare_to and args.compare_to not in config["designs"]:
+        sys.exit(f"error: --compare-to {args.compare_to} is not one of the designs run")
+    paired = paired_differences(rows, compare_to=args.compare_to)
+    write_outputs(args.out, rows, summaries, config["sweeps"], config, paired)
     elapsed = time.perf_counter() - started
     print(
         f"{len(rows)} runs ({len(summaries)} cases x {args.seeds} seeds) "
         f"in {elapsed:.1f} s; wrote {args.out}\n"
     )
     print_baseline(summaries)
+    baseline_pairs = [record for record in paired if record["sweep"] == "baseline"]
+    if baseline_pairs:
+        print()
+        print(format_table(baseline_pairs))
 
 
 if __name__ == "__main__":

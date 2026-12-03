@@ -3,7 +3,7 @@
     {"node": "a100-1", "at": 5, "restart_at": 30}
   ],
   "partitions": [
-    {"nodes": ["l40-2"], "at": 10, "heal_at": 40}
+    {"nodes": ["l40s-1"], "at": 10, "heal_at": 40}
   ],
   "losses": [
     {"probability": 0.02},

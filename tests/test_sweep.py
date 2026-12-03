@@ -28,6 +28,8 @@ from experiments.stats import (
     summarize,
     sweeps_in,
 )
+from experiments import prepare_trace
+from experiments.paired import paired_differences
 from experiments.sweep import find_binary, write_outputs
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,7 +40,7 @@ def make_row(case_index, design, seed, *, sweep="baseline", value=None, membersh
     row = {key: 1 for key in ROW_FIELDS}
     row.update(
         case_index=case_index, design=design, placement="backfill", membership=membership,
-        sweep=sweep, value=value, seed=seed, workload="legacy", delay=delay,
+        sweep=sweep, value=value, seed=seed, delay=delay,
         completion_time=delay + 1, utilization=0.5, interval=0.5, cell_size=8, contacts=5, cell_hops=None,
         message_counts={"Ping": 3, "StatusPush": 2}, message_bytes={"Ping": 30, "StatusPush": 40},
     )
@@ -148,12 +150,14 @@ def test_write_outputs_creates_machine_readable_results_and_report(tmp_path):
 @pytest.mark.skipif(find_binary() is None, reason="torch-sweep is not built")
 def test_driver_runs_the_real_binary_on_a_tiny_sweep(tmp_path):
     out = tmp_path / "out"
+    trace = tmp_path / "trace.tsv"  # made up: 8B, 32B and 70B requests a second apart
+    trace.write_text("".join(f"{i}\t{(8, 32, 70)[i % 3]}\t400\t100\n" for i in range(3000)))
     result = subprocess.run(
         [
             sys.executable, "-m", "experiments.sweep", "--out", str(out),
             "--designs", "centralized", "gossip", "--placement", "backfill",
-            "--membership", "dynamic", "--seeds", "2", "--jobs", "8",
-            "--l40-nodes", "1", "--a100-nodes", "1", "--sweep", "interval=1",
+            "--membership", "dynamic", "--seeds", "2", "--trace", str(trace),
+            "--load", "0.5", "--duration", "5", "--nodes", "6", "--sweep", "interval=1",
         ],
         cwd=ROOT, capture_output=True, text=True,
     )
@@ -168,3 +172,53 @@ def test_driver_runs_the_real_binary_on_a_tiny_sweep(tmp_path):
     assert (out / "index.html").exists()
     assert (out / "charts" / "baseline_delay.svg").exists()
     assert not (out / "rows.json").exists()
+
+
+def paired_rows(design, delays, membership="static", **extra):
+    rows = []
+    for seed, delay in enumerate(delays):
+        row = make_row(0, design, seed, membership=membership, delay=delay)
+        row.update(lost=0, **extra)
+        rows.append(row)
+    return rows
+
+
+def test_paired_differences_subtract_seed_by_seed():
+    # Seeds differ a lot from each other, but the gap between designs does not.
+    rows = paired_rows("gossip", [1.0, 5.0, 9.0]) + paired_rows("cells-gossip", [0.5, 4.5, 8.5])
+    (record,) = paired_differences(rows)
+    assert (record["design"], record["reference"], record["seeds"]) == ("cells-gossip", "gossip", 3)
+    assert record["delay_diff"] == -0.5 and record["delay_diff_ci95"] == 0.0
+    assert (record["delay_reference"], record["delay_design"]) == (5.0, 4.5)
+
+
+def test_paired_differences_need_the_same_workload():
+    rows = paired_rows("gossip", [1.0, 2.0]) + paired_rows("cells-gossip", [1.0, 2.0], jobs=2)
+    assert paired_differences(rows) == []
+
+
+def test_paired_differences_against_a_chosen_design_and_across_runs():
+    rows = paired_rows("centralized", [1.0, 2.0], membership="registry")
+    rows += paired_rows("gossip", [3.0, 4.0], membership="swim")
+    (record,) = paired_differences(rows, compare_to="centralized")
+    assert (record["design"], record["membership"], record["delay_diff"]) == ("gossip", "dynamic", 2.0)
+    ring, full = paired_rows("cells-gossip", [3.0, 4.0]), paired_rows("cells-gossip", [2.0, 2.0])
+    (record,) = paired_differences(ring, full)
+    assert (record["reference"], record["delay_diff"]) == ("cells-gossip", 1.5)
+
+
+def test_prepare_trace_keeps_sized_requests_in_time_order():
+    def record(at, model, tokens_in=10, tokens_out=5):
+        return json.dumps({"created_at": at, "model": model, "reported_token_input": tokens_in,
+                           "reported_token_output": tokens_out})
+
+    rows, dropped = prepare_trace.convert([
+        record("2025-01-01T00:00:02.000Z", "meta-llama/Llama-3.3-70B-Instruct"),
+        record("2025-01-01T00:00:01.000Z", "swissai/apertus3-8b-6.3T-sft"),
+        record("2025-01-01T00:00:03.000Z", "some-model"),
+        record("2025-01-01T00:00:04.000Z", "Llama-405B"),
+        record("2025-01-01T00:00:05.000Z", "Qwen3-32B", tokens_out=-1),
+        record("\\N", "Qwen3-32B"),
+    ], max_billions=200)
+    assert [row[1] for row in rows] == [8.0, 70.0]
+    assert dropped == {"no usable model size": 2, "no token counts": 1, "no timestamp": 1}

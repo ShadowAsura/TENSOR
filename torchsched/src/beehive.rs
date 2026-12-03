@@ -223,7 +223,7 @@ impl Hooks for BeeHooks {
         if self.attempt.is_some() || !st.dirty {
             return;
         }
-        let first = st.pending_ids().into_iter().find(|id| !self.blocked.contains(id));
+        let first = st.pending().find(|id| !self.blocked.contains(id));
         let Some(job_id) = first else {
             st.dirty = false;
             return;
@@ -241,22 +241,22 @@ impl Hooks for BeeHooks {
 
     fn on_track(&mut self, st: &mut State, job_id: JobId) {
         self.arrived.insert(job_id, st.now);
-        self.blocked.shift_remove(&job_id);
+        self.blocked.swap_remove(&job_id);
     }
 
     fn retry_job(&mut self, st: &mut State, job_id: JobId) -> bool {
         if self.route_pending.contains(&job_id) {
             return false;
         }
-        self.blocked.shift_remove(&job_id);
+        self.blocked.swap_remove(&job_id);
         self.arrived.insert(job_id, st.now);
         true
     }
 
     fn on_job_removed(&mut self, _st: &mut State, job_id: JobId, out: &mut Vec<Action>) {
         self.arrived.remove(&job_id);
-        self.blocked.shift_remove(&job_id);
-        if self.route_pending.shift_remove(&job_id) {
+        self.blocked.swap_remove(&job_id);
+        if self.route_pending.swap_remove(&job_id) {
             out.push(Action::cancel_timer(route_key(job_id)));
         }
     }
@@ -512,7 +512,7 @@ impl BeehiveScheduler {
 
     fn route(&mut self, job_id: JobId, ctx: &Ctx<'_>, out: &mut Vec<Action>) {
         let Scheduler { st, hooks } = &mut self.inner;
-        hooks.route_pending.shift_remove(&job_id);
+        hooks.route_pending.swap_remove(&job_id);
         let ok = st.jobs.get(&job_id).map_or(false, |t| t.phase == Phase::Pending);
         if !hooks.blocked.contains(&job_id) || !ok {
             return;
@@ -527,8 +527,11 @@ impl BeehiveScheduler {
                 ctx.links(),
             )
         };
-        let Some(hop) = hop else { return };
-        hooks.blocked.shift_remove(&job_id);
+        let Some(hop) = hop else {
+            st.jobs.get_mut(&job_id).expect("checked above").lap_over = true;
+            return;
+        };
+        hooks.blocked.swap_remove(&job_id);
         st.set_phase(job_id, Phase::Forwarding);
         let handoff = st.new_id();
         let t = st.jobs.get_mut(&job_id).unwrap();
@@ -615,7 +618,7 @@ mod tests {
         NodeSpec::new(n(node), vec![GpuGroup { gpu_type: GpuType::new(kind), count: 2, vram_gb: vram }])
     }
     fn job(id: &str, vram: f64, rt: f64) -> Arc<Job> {
-        Arc::new(Job { job_id: JobId::new(id), gpu_count: 1, min_vram_gb: vram, runtime_by_gpu: vec![(GpuType::new("A100"), rt)] })
+        Arc::new(Job { job_id: JobId::new(id), gpu_count: 1, min_vram_gb: vram, runtime_by_gpu: vec![(GpuType::new("A100"), rt)], gpus_by_type: Vec::new() })
     }
 
     /// A node's scheduler and worker, driven by hand (what `Node` routes).
@@ -776,6 +779,38 @@ mod tests {
             .is_none());
     }
 
+    /// Hand node "b" the job `id`, already tried by "a".
+    fn forwarded_from_a(b: &mut Peer, id: &str) -> Vec<Action> {
+        let handoff = crate::types::ids::Tag::new(n("a"), id.len() as u64);
+        let msg = ForwardJob { job: job(id, 80.0, 1.0), visited: vec![n("a")], handoff_id: handoff };
+        b.recv("a", msg.into(), 0.0)
+    }
+    fn retry_timer() -> Event {
+        Event::TimerFired(TimerKey::local(crate::scheduler::T_RETRY))
+    }
+
+    #[test]
+    fn retry_timer_keeps_the_history_of_a_job_waiting_its_turn() {
+        let mut b = Peer::new(spec("b", "L40"), &["a", "b"], &["a"], BeehiveConfig::default());
+        b.boot();
+        forwarded_from_a(&mut b, "first");
+        forwarded_from_a(&mut b, "second"); // queued behind the open attempt
+        b.handle(retry_timer(), 0.25);
+        assert_eq!(b.sched.jobs()[&JobId::new("second")].visited, vec![n("a"), n("b")]);
+    }
+
+    #[test]
+    fn retry_timer_starts_a_new_lap_once_routing_runs_out_of_nodes() {
+        let mut b = Peer::new(spec("b", "L40"), &["a", "b"], &[], BeehiveConfig::default());
+        b.boot();
+        let local = sends(&forwarded_from_a(&mut b, "j"), MsgKind::ReserveRequest)[0].1.clone();
+        let denied = sends(&b.recv("b", local, 0.0), MsgKind::ReserveReply)[0].1.clone();
+        b.recv("b", denied, 0.0);
+        assert!(sends(&b.handle(Event::TimerFired(route_key(JobId::new("j"))), 0.1), MsgKind::ForwardJob).is_empty());
+        b.handle(retry_timer(), 0.25);
+        assert_eq!(b.sched.jobs()[&JobId::new("j")].visited, vec![n("b")]);
+    }
+
     // ---- BeeCellForwarding ----
 
     const CELLS: usize = 3;
@@ -873,11 +908,24 @@ mod tests {
         vec![spec("a", "L40"), spec("b", "A100"), spec("c", "A100")]
     }
 
+    /// Jobs half a second apart: one or two GPUs, some too big for an L40.
+    fn mixed_jobs(count: usize) -> Vec<crate::workloads::Submission> {
+        (0..count)
+            .map(|i| {
+                let (gpus, vram) = [(1, 24.0), (1, 64.0), (2, 48.0)][i % 3];
+                let runtime = 2.0 + (i % 7) as f64;
+                let runtimes = vec![(GpuType::new("L40"), runtime), (GpuType::new("A100"), 0.75 * runtime)];
+                let job = Job::checked(JobId::new(&format!("job-{}", i + 1)), gpus, vram, runtimes).unwrap();
+                crate::workloads::Submission { at: 0.5 * i as f64, job: std::sync::Arc::new(job) }
+            })
+            .collect()
+    }
+
     #[test]
     fn simulation_completes_heterogeneous_workload_without_overbooking() {
         let run = || {
             let mut sim = Simulator::new(cluster(&three(), BeehiveConfig::default()), 0.02, 0, None);
-            let workload = crate::workloads::poisson_workload(7, 30, 2.0);
+            let workload = mixed_jobs(30);
             let ids = [n("a"), n("b"), n("c")];
             for (i, s) in workload.iter().enumerate() {
                 sim.submit(s.job.clone(), s.at, ids[i % 3]);

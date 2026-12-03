@@ -15,7 +15,6 @@ use torch::runtime::sim::{SimResult, Simulator};
 use torch::topology;
 use torch::types::{Job, NodeSpec};
 use torch::util::Rng;
-use torch::workloads::poisson_workload;
 
 fn submit_round_robin(sim: &mut Simulator, jobs: &[(Arc<Job>, f64)], ids: &[NodeId]) {
     for (i, (j, at)) in jobs.iter().enumerate() {

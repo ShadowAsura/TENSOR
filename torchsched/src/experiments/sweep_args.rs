@@ -66,8 +66,8 @@ mod tests {
     #[test]
     fn accepts_scaling_and_cell_parameters() {
         assert_eq!(parse_sweep("nodes=24,96").unwrap(), ("nodes".into(), vec![24.0, 96.0]));
-        assert_eq!(parse_sweep("arrival-rate=2.5,5").unwrap(), ("arrival_rate".into(), vec![2.5, 5.0]));
-        assert_eq!(parse_sweep("jobs=100,200").unwrap().0, "jobs");
+        assert_eq!(parse_sweep("load=0.9,1.8").unwrap(), ("load".into(), vec![0.9, 1.8]));
+        assert!(parse_sweep("jobs=100,200").is_err());
         assert!(parse_sweep("nodes=24.5").is_err());
         assert_eq!(parse_sweep("cell-size=4,8").unwrap().0, "cell_size");
         assert_eq!(parse_sweep("contacts=3,5").unwrap().0, "contacts");

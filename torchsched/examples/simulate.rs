@@ -1,22 +1,20 @@
-//! Simulate a six-node gossip cluster under a seeded workload.
+//! Simulate a six-node gossip cluster running a few hand-made jobs.
 //!
 //!     cargo run --release --example simulate
 
+use std::sync::Arc;
+
 use torch::clusters::{self, ForwardingSpec, Layout, PeerOptions, PlacementKind};
-use torch::topology;
-use torch::types::ids::NodeId;
-use torch::types::metrics::Metric;
-use torch::types::{GpuGroup, NodeSpec};
+use torch::experiments::runner::fleet_cluster;
 use torch::runtime::sim::Simulator;
-use torch::workloads::poisson_workload;
+use torch::topology;
+use torch::types::ids::{GpuType, JobId, NodeId};
+use torch::types::metrics::Metric;
+use torch::types::Job;
 
 fn main() -> Result<(), String> {
-    let group = |kind: &str, vram_gb: f64| GpuGroup { gpu_type: kind.into(), count: 2, vram_gb };
-    let mut specs = Vec::new();
-    for i in 1..=3 {
-        specs.push(NodeSpec::new(NodeId::new(&format!("l40-{i}")), vec![group("L40", 48.0)]));
-        specs.push(NodeSpec::new(NodeId::new(&format!("a100-{i}")), vec![group("A100", 80.0)]));
-    }
+    // Six 8-GPU nodes, one or two of each of most GPU types.
+    let specs = fleet_cluster(6);
     let ids: Vec<NodeId> = specs.iter().map(|s| s.node_id).collect();
 
     let forwarding = ForwardingSpec::Ring { order: Some(ids.clone()), seed: 0, hold: 0.0, jitter: 0.0 };
@@ -29,8 +27,17 @@ fn main() -> Result<(), String> {
     let nodes = clusters::gossip(&specs, layout, &options, 0.5, 3.0)?;
 
     let mut sim = Simulator::new(nodes, 0.02, 0, None);
-    for (i, submission) in poisson_workload(0, 50, 3.0).into_iter().enumerate() {
-        sim.submit(submission.job, submission.at, ids[i % ids.len()]);
+    // 50 one-GPU jobs, one every third of a second, faster on faster GPUs.
+    for i in 0..50 {
+        let runtimes: Vec<(GpuType, f64)> = specs
+            .iter()
+            .zip([4.0, 3.0, 2.5, 2.0, 1.5, 1.0].into_iter().cycle())
+            .map(|(spec, runtime)| (spec.gpus[0].gpu_type, runtime))
+            .collect();
+        let mut distinct = runtimes.clone();
+        distinct.dedup_by_key(|r| r.0);
+        let job = Job::checked(JobId::new(&format!("job-{i}")), 1, 0.0, distinct)?;
+        sim.submit(Arc::new(job), i as f64 / 3.0, ids[i % ids.len()]);
     }
     let result = sim.run(Some(10_000.0), true);
 

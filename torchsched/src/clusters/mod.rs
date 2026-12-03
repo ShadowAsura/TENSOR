@@ -27,12 +27,16 @@ use crate::membership::coordinator::{CoordinatorConfig, CoordinatorMembership};
 use crate::membership::static_::StaticMembership;
 use crate::membership::swim::{CellsConfig, SwimConfig, SwimMembership};
 use crate::node::{Node, NodeInfo};
+use crate::placement::fastest_fit::FastestFit;
+use crate::placement::random::RandomFit;
 use crate::placement::first_fit::FirstFit;
 use crate::placement::sia::SiaPlacement;
 use crate::scheduler::{Scheduler, SchedulerConfig};
-use crate::topology::{cell_groups, cell_links, cell_of, node_contacts, FullMesh, StableRing};
+use crate::topology::{
+    cell_groups, cell_links, cell_of, node_contacts, ring_order, ring_with_shortcuts, FullMesh, StableRing,
+};
 use crate::types::NodeSpec;
-use crate::util::{ord_set, FxSet, OrdMap};
+use crate::util::{ord_set, FxSet, OrdMap, Rng};
 use crate::worker::{Worker, WorkerConfig};
 
 pub type NodeSet = crate::interfaces::NodeSet;
@@ -53,20 +57,95 @@ pub fn default_cell_hops(base: &str) -> usize {
 
 // ---- policy specs -------------------------------------------------------
 
+/// Which nodes of its own cell a node is a neighbor of. Membership still
+/// covers the whole cell either way; only the neighborhood differs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CellTopology {
+    /// Every other node of the cell.
+    #[default]
+    Full,
+    /// A ring of `radius` nodes either side plus shortcuts, as in a flat
+    /// ring, over the cell's members in hashed order.
+    Ring { radius: usize },
+}
+
+impl CellTopology {
+    /// `"full"` or `"ring"`; `radius` only matters for a ring.
+    pub fn parse(name: &str, radius: usize) -> Result<CellTopology, String> {
+        match name {
+            "full" => Ok(CellTopology::Full),
+            "ring" if radius < 1 => Err("inner_radius must be positive".into()),
+            "ring" => Ok(CellTopology::Ring { radius }),
+            other => Err(format!("unknown cell topology {other:?}")),
+        }
+    }
+
+    /// Fixed neighborhoods for static membership. `cells` maps each node to
+    /// its whole cell, itself included (see [`crate::topology::cell_members`]).
+    pub fn neighborhoods(
+        self,
+        cells: &OrdMap<NodeId, NodeSet>,
+        seed: u64,
+    ) -> Result<OrdMap<NodeId, NodeSet>, String> {
+        let mut out: OrdMap<NodeId, NodeSet> = crate::util::ord_map();
+        for (&node, cell) in cells {
+            match self {
+                CellTopology::Full => {
+                    out.insert(node, cell.iter().copied().filter(|&n| n != node).collect());
+                }
+                CellTopology::Ring { radius } if !out.contains_key(&node) => {
+                    let order = ring_order(cell.iter().copied(), seed);
+                    out.extend(ring_with_shortcuts(&order, radius, seed)?);
+                }
+                CellTopology::Ring { .. } => {} // laid out with its cell-mate
+            }
+        }
+        Ok(out)
+    }
+
+    /// The neighbor policy SWIM applies to a cell's live members.
+    pub fn policy(self, seed: u64) -> TopologyKind {
+        match self {
+            CellTopology::Full => TopologyKind::FullMesh,
+            CellTopology::Ring { radius } => TopologyKind::StableRing { radius, seed },
+        }
+    }
+
+    /// Default hops inside a cell for a base design. In a ring no node sees
+    /// its whole cell, so every design takes at least one hop: a job then
+    /// moves round the ring on successive laps even with no cell to cross to.
+    pub fn default_hops(self, base: &str) -> usize {
+        match self {
+            CellTopology::Full => default_cell_hops(base),
+            CellTopology::Ring { .. } => default_cell_hops(base).max(1),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlacementKind {
     /// Strict FIFO first fit.
     Strict,
     Backfill,
     Sia,
+    /// Backfill, taking the group that runs the job fastest.
+    Fastest,
+    /// Backfill, on a node picked at random among those with room.
+    Random,
 }
 
 impl PlacementKind {
-    pub fn make(self) -> Box<dyn PlacementPolicy> {
+    /// The policy for the scheduler on `info`'s node.
+    pub fn make(self, info: &NodeInfo) -> Box<dyn PlacementPolicy> {
         match self {
             PlacementKind::Strict => Box::new(FirstFit::new(false)),
             PlacementKind::Backfill => Box::new(FirstFit::new(true)),
             PlacementKind::Sia => Box::new(SiaPlacement::new()),
+            PlacementKind::Fastest => Box::new(FastestFit),
+            PlacementKind::Random => {
+                let parts = [info.spec.node_id.hash(), info.incarnation];
+                Box::new(RandomFit::new(Rng::seeded(info.seed, &parts, "random-placement")))
+            }
         }
     }
 }
@@ -112,7 +191,7 @@ impl DisseminationSpec {
             DisseminationSpec::Sampling { sample_size, probe_timeout } => {
                 Box::new(SamplingDissemination::new(info, *sample_size, *probe_timeout))
             }
-            DisseminationSpec::Centralized { coordinator } => Box::new(CentralizedDissemination::new(*coordinator)),
+            DisseminationSpec::Centralized { coordinator } => Box::new(CentralizedDissemination::new(*coordinator, info.seed)),
         }
     }
 }
@@ -257,14 +336,14 @@ pub fn centralized(
         let info = info(&coordinator_spec, incarnation, seed, &addresses);
         let scheduler = Scheduler::new(
             &info,
-            placement.make(),
+            placement.make(&info),
             None,
             SchedulerConfig { heartbeat_timeout: if registry { None } else { Some(3.0) }, ..SchedulerConfig::default() },
         );
         Ok(Node::new(
             info.clone(),
             coordinator_member(&info)?,
-            Box::new(CentralizedDissemination::new(coordinator)),
+            Box::new(CentralizedDissemination::new(coordinator, info.seed)),
             Some(Box::new(scheduler) as Box<dyn SchedulerRole>),
             None,
         ))
@@ -313,7 +392,7 @@ fn centralized_worker_try(
             Ok(Node::new(
                 info.clone(),
                 membership(&info)?,
-                Box::new(CentralizedDissemination::new(coordinator)),
+                Box::new(CentralizedDissemination::new(coordinator, info.seed)),
                 None,
                 Some(Box::new(worker)),
             ))
@@ -354,7 +433,7 @@ fn make_scheduler(
     };
     Ok(Box::new(Scheduler::new(
         info,
-        spec.placement.make(),
+        spec.placement.make(info),
         forwarding,
         SchedulerConfig {
             retry_interval: Some(spec.retry_interval),
@@ -589,6 +668,9 @@ impl TopologyKind {
     }
 }
 
+/// Introducers a cluster (or each cell) gets when none are named.
+pub const DEFAULT_INTRODUCERS: usize = 3;
+
 /// How to wire [`swim`]. `cells` splits the cluster into cells, each running
 /// SWIM on its own.
 #[derive(Clone)]
@@ -650,7 +732,7 @@ pub fn swim(setup: SwimSetup) -> Result<MembershipFactory, String> {
     }
     let initial: FxSet<NodeId> = seeds.iter().copied().collect();
     let entry_points: Vec<NodeId> = match &introducers {
-        None => seeds.iter().take(3).copied().collect(),
+        None => seeds.iter().take(DEFAULT_INTRODUCERS).copied().collect(),
         Some(i) => i.clone(),
     };
     let cell_fn: Rc<dyn Fn(NodeId) -> u32> =
@@ -665,7 +747,7 @@ pub fn swim(setup: SwimSetup) -> Result<MembershipFactory, String> {
         };
         let local: Vec<NodeId> = groups.get(&mine).cloned().unwrap_or_default();
         let mut entry: Vec<NodeId> = match &introducers {
-            None => local.iter().take(3).copied().collect(),
+            None => local.iter().take(DEFAULT_INTRODUCERS).copied().collect(),
             Some(list) => list.iter().copied().filter(|i| same_cell(*i)).collect(),
         };
         if !initial.contains(&me) {

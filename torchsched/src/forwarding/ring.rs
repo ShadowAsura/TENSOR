@@ -2,7 +2,7 @@
 
 use crate::interfaces::{ForwardingPolicy, NodeSet};
 use crate::types::ids::NodeId;
-use crate::topology::ring_order;
+use crate::topology::ring_successor;
 use crate::types::Job;
 use crate::util::{FxMap, Rng};
 
@@ -87,11 +87,7 @@ impl ForwardingPolicy for RingForwarding {
         let here = *visited.last()?;
         let successor = match &self.successor {
             Some(map) => map.get(&here).copied(),
-            None => {
-                let order = ring_order(live.iter().copied().chain(std::iter::once(here)), self.seed);
-                let at = order.iter().position(|&n| n == here).unwrap();
-                Some(order[(at + 1) % order.len()])
-            }
+            None => Some(ring_successor(live.iter().copied(), here, self.seed)),
         }?;
         if visited.contains(&successor) || !neighbors.contains(&successor) {
             return None;
@@ -103,6 +99,7 @@ impl ForwardingPolicy for RingForwarding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::topology::ring_order;
     use crate::interfaces::TopologyPolicy;
     use crate::types::ids::{GpuType, JobId};
     use crate::topology::StableRing;
@@ -114,7 +111,7 @@ mod tests {
         s
     }
     fn job() -> Job {
-        Job { job_id: JobId::new("j"), gpu_count: 1, min_vram_gb: 1.0, runtime_by_gpu: vec![(GpuType::new("A100"), 1.0)] }
+        Job { job_id: JobId::new("j"), gpu_count: 1, min_vram_gb: 1.0, runtime_by_gpu: vec![(GpuType::new("A100"), 1.0)], gpus_by_type: Vec::new() }
     }
     fn ids(n: usize) -> Vec<NodeId> {
         (0..n).map(|i| NodeId::new(&format!("n{i}"))).collect()
