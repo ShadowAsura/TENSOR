@@ -5,6 +5,7 @@ mod common;
 use common::trace_file;
 use torch::experiments::runner::*;
 use torch::runtime::sim::Simulator;
+use torch::scenarios::from_json;
 
 /// The fixture trace at half load on the default cluster.
 fn base() -> Setup {
@@ -81,6 +82,18 @@ fn dynamic_membership_runs_complete_without_job_heartbeats() {
         assert_eq!(row.message_counts.get("Heartbeat").copied().unwrap_or(0), 0, "{design}");
         let probe = if design == "centralized" { "Alive" } else { "Ping" };
         assert!(row.message_counts.get(probe).copied().unwrap_or(0) > 0, "{design}");
+    }
+}
+
+#[test]
+fn delay_runs_to_the_first_start_whether_or_not_the_scheduler_hears_of_it() {
+    let lost = from_json(r#"{"losses": [{"probability": 1.0, "kinds": ["StartReply"]}]}"#).unwrap();
+    for design in ["centralized", "gossip"] {
+        let case = one(&tiny(), design, "static");
+        let plain = simulate(&case, 1, None).unwrap();
+        let row = simulate(&case, 1, Some(&lost)).unwrap();
+        assert_eq!(row.completed, row.jobs, "{design}");
+        assert!((row.delay - plain.delay).abs() < 1e-9, "{design}: {} against {}", row.delay, plain.delay);
     }
 }
 

@@ -77,6 +77,10 @@ statically or dynamically:
 | `swim` | peer-to-peer | SWIM failure detection: random probes, indirect probes through other members, suspicion that a live node can refute, and updates piggybacked on probes. Nodes join through introducers and can leave gracefully. |
 | `registry` | centralized | Workers register with the coordinator and renew a lease; a lapsed lease marks the worker dead. |
 
+With static membership, the centralized coordinator asks a worker it has never
+heard from to report its status, once a second until it does. Otherwise a lost
+first report would leave that worker idle for the whole run.
+
 Dynamic membership replaces job heartbeats. When a node dies or leaves,
 schedulers interrupt the jobs running there and give up on requests to it
 at once. Neighborhoods follow the live members:

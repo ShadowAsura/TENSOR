@@ -289,6 +289,15 @@ fn unconfirmed_start_is_abandoned_but_its_finish_still_counts() {
 }
 
 #[test]
+fn a_worker_whose_first_report_is_lost_is_asked_again() {
+    // Both the boot report (t=0) and the answer to the first ask (t=1) are lost.
+    let r = lossy_centralized(vec![loss(&["StatusPush"], Some(1.5))], 10.0, None);
+    assert_eq!(r.dropped.named(), vec![("StatusPush", 2)]);
+    assert_eq!(r.messages.get(MsgKind::ReportStatus), 2);
+    assert_eq!(completed_by(&r), vec![("j1".to_string(), "w".to_string())]);
+}
+
+#[test]
 fn lost_job_finished_is_resent_until_acknowledged() {
     let r = lossy_centralized(vec![loss(&["JobFinished"], Some(11.5))], 10.0, None);
     assert_eq!(r.dropped.named(), vec![("JobFinished", 1)]);

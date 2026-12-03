@@ -5,11 +5,15 @@ use std::sync::Arc;
 use super::gained_capacity;
 use crate::interfaces::{Component, Ctx, DisseminationRole};
 use crate::topology::stable_hash;
-use crate::types::events::{Action, Event, EventKind};
+use crate::types::events::{Action, Event, EventKind, TimerKey};
 use crate::types::ids::NodeId;
-use crate::types::messages::{CapacityAvailable, LookupReply, Message, MsgKind, StatusPush};
+use crate::types::messages::{CapacityAvailable, LookupReply, Message, MsgKind, ReportStatus, StatusPush};
 use crate::types::Status;
 use crate::util::{ord_map, OrdMap};
+
+const KIND_ASK: u8 = 0;
+/// Seconds the coordinator waits before asking for reports it never got.
+const ASK_AFTER: f64 = 1.0;
 
 /// Workers push their status to `coordinator` on boot and on every change.
 ///
@@ -19,6 +23,11 @@ use crate::util::{ord_map, OrdMap};
 /// was listed or started would favor whichever GPU type came first. Every
 /// other node only forwards its own changes (and re-reports on
 /// `ReportStatus`).
+///
+/// A worker whose first report is lost would otherwise stay unknown until its
+/// GPUs changed, which without any job never happens. So while the
+/// coordinator lacks a record of a live member, it sends that member
+/// `ReportStatus` every `ASK_AFTER` seconds.
 pub struct CentralizedDissemination {
     coordinator: NodeId,
     view: OrdMap<NodeId, Arc<Status>>,
@@ -40,6 +49,12 @@ impl CentralizedDissemination {
         } else {
             out.push(Action::send(self.coordinator, StatusPush { statuses: vec![status] }));
         }
+    }
+
+    /// The live members, other than this node, that have never reported.
+    fn unheard<'a>(&'a self, ctx: &Ctx<'a>) -> impl Iterator<Item = NodeId> + 'a {
+        let me = ctx.node_id();
+        ctx.live().iter().copied().filter(move |id| *id != me && !self.view.contains_key(id))
     }
 
     fn store(&mut self, statuses: &[Arc<Status>], ctx: &Ctx<'_>, out: &mut Vec<Action>) {
@@ -80,6 +95,17 @@ impl Component for CentralizedDissemination {
             Event::Boot | Event::Received { msg: Message::ReportStatus(_), .. } => {
                 if let Some(status) = ctx.local_status(now) {
                     self.report(status, ctx, out);
+                }
+                // Also after a restart, which empties the view.
+                if matches!(event, Event::Boot) && ctx.node_id() == self.coordinator && self.unheard(ctx).next().is_some() {
+                    out.push(Action::set_timer(TimerKey::local(KIND_ASK), ASK_AFTER));
+                }
+            }
+            Event::TimerFired(key) if key.kind == KIND_ASK => {
+                let before = out.len();
+                out.extend(self.unheard(ctx).map(|id| Action::send(id, ReportStatus {})));
+                if out.len() > before {
+                    out.push(Action::set_timer(TimerKey::local(KIND_ASK), ASK_AFTER));
                 }
             }
             Event::Received { msg: Message::StatusChanged(m), .. } => self.report(m.status.clone(), ctx, out),
@@ -202,6 +228,31 @@ mod tests {
         assert_eq!(order, listed(backward));
         assert_eq!(order, crate::topology::ring_order(forward.iter().map(|n| nid(n)), 0));
         assert_ne!(order, forward.iter().map(|n| nid(n)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn coordinator_asks_unheard_members_until_all_have_reported() {
+        let mut r = rig("coord", &["coord", "w1", "w2"]);
+        let asked = |a: &[Action]| {
+            let mut to: Vec<&str> = a
+                .iter()
+                .filter_map(|x| match x {
+                    Action::Send { to, msg: Message::ReportStatus(_) } => Some(to.name()),
+                    _ => None,
+                })
+                .collect();
+            to.sort_unstable();
+            to
+        };
+        let armed = |a: &[Action]| a.iter().any(|x| matches!(x, Action::SetTimer { delay, .. } if *delay == ASK_AFTER));
+        let tick = Event::TimerFired(TimerKey::local(KIND_ASK));
+        assert!(armed(&r.send(Event::Boot, 0.0)));
+        r.recv("w1", StatusPush { statuses: vec![record("w1", 1, 0, 0.0, 1)] });
+        let out = r.send(tick.clone(), 1.0);
+        assert_eq!(asked(&out), ["w2"]);
+        assert!(armed(&out));
+        r.recv("w2", StatusPush { statuses: vec![record("w2", 1, 0, 0.0, 1)] });
+        assert!(r.send(tick, 2.0).is_empty());
     }
 
     #[test]

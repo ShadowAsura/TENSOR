@@ -70,6 +70,9 @@ pub struct SimResult {
     pub observations: Vec<Observation>,
     /// In finish order.
     pub executions: Vec<Execution>,
+    /// When each job first began running on a worker, including runs still
+    /// going when the simulation stopped.
+    pub first_starts: FxMap<JobId, f64>,
     /// Network messages by type (includes dropped ones).
     pub messages: KindCounter,
     /// Encoded size of network messages by type.
@@ -499,6 +502,10 @@ impl Simulator {
                 Action::Execute { reservation_id, job, group, gpu_type } => {
                     let runtime = job.runtime_on(gpu_type).expect("job runs on its group's GPU type");
                     let gpus = job.gpus_on(gpu_type);
+                    // Not always the first one seen: a busy node acts later
+                    // than events handled after it.
+                    let first = self.result.first_starts.entry(job.job_id).or_insert(self.now);
+                    *first = first.min(self.now);
                     self.running.insert((node_id, reservation_id), (job, group, gpus, self.now));
                     self.schedule(
                         self.now + runtime,

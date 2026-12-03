@@ -294,7 +294,8 @@ The output directory contains:
 | `index.html` | report tables with the generated charts |
 | `charts/` | dependency-free SVG bar charts for the baseline, traffic composition, and line charts for sweeps |
 
-Metrics are mean scheduling delay (submission to first start), mean job
+Metrics are mean scheduling delay (submission until the job first runs on a
+worker, not until its scheduler hears that it has), mean job
 completion time (submission to first completion), makespan (first
 submission to last completion), throughput (completions per makespan
 second), GPU utilization (busy GPU-seconds over capacity GPU-seconds during

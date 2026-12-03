@@ -722,14 +722,10 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
     sim.run(Some(setup.time_limit + if full { last_arrival } else { 0.0 }), true);
     let result = &sim.result;
 
-    let mut started: FxMap<JobId, f64> = FxMap::default();
     let mut completed: FxMap<JobId, f64> = FxMap::default();
     let (mut rejected, mut retries, mut interrupted) = (0usize, 0usize, 0usize);
     for o in &result.observations {
         match &o.metric {
-            Metric::JobStarted { job_id, .. } => {
-                started.entry(*job_id).or_insert(o.time);
-            }
             Metric::JobCompleted { job_id, .. } => {
                 completed.entry(*job_id).or_insert(o.time);
             }
@@ -763,7 +759,8 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
     if measured.is_empty() {
         return Err(format!("no completed job arrived after the {} s warm-up", setup.warmup));
     }
-    let delays: Vec<f64> = measured.iter().map(|j| started[j] - arrivals[j]).collect();
+    // To when the job first ran, not when its scheduler heard that it had.
+    let delays: Vec<f64> = measured.iter().map(|j| result.first_starts[j] - arrivals[j]).collect();
     let completion_times: Vec<f64> = measured.iter().map(|j| completed[j] - arrivals[j]).collect();
     let first_arrival = kept.iter().map(|j| arrivals[j]).fold(f64::INFINITY, f64::min);
     let makespan = result.end_time - first_arrival;
