@@ -29,7 +29,7 @@ METRICS = (
 # Two rows are comparable only if the workload and environment match.
 SAME = (
     "jobs", "arrival_rate", "warmup", "load", "trace_arrivals", "parallel_speedup", "nodes",
-    "latency", "service_event", "service_status",
+    "latency", "service_event", "service_status", "service_check",
 )
 
 FIELDS = (

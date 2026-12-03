@@ -172,6 +172,8 @@ pub struct State {
     pub(crate) me: NodeId,
     pub(crate) incarnation: u64,
     pub(crate) placement: Box<dyn PlacementPolicy>,
+    /// Candidates examined outside `placement`; see `take_checks`.
+    checks: u64,
     pub(crate) forwarding: Option<Box<dyn ForwardingPolicy>>,
     pub(crate) retry_interval: Option<f64>,
     pub(crate) heartbeat_timeout: Option<f64>,
@@ -471,8 +473,9 @@ impl State {
     }
 }
 
-fn has_room(job: &Job, candidates: &[Arc<Status>], offsets: &[usize], free: &[u32]) -> bool {
+fn has_room(job: &Job, candidates: &[Arc<Status>], offsets: &[usize], free: &[u32], checks: &mut u64) -> bool {
     candidates.iter().enumerate().any(|(ci, status)| {
+        *checks += 1;
         status
             .spec
             .gpus
@@ -532,6 +535,7 @@ impl<H: Hooks> Scheduler<H> {
                 me: info.spec.node_id,
                 incarnation: info.incarnation,
                 placement,
+                checks: 0,
                 forwarding,
                 retry_interval: config.retry_interval,
                 heartbeat_timeout: config.heartbeat_timeout,
@@ -695,6 +699,8 @@ impl<H: Hooks> Scheduler<H> {
         st.check_restarts(&reply.candidates, out);
         let candidates = st.apply_assumed(&reply.candidates);
         let pending = st.pending_ids();
+        // Preparing the round touches every candidate and every waiting job once.
+        st.checks += (reply.candidates.len() + pending.len()) as u64;
         let pending_jobs: Vec<Arc<Job>> = pending.iter().map(|id| st.jobs[id].job.clone()).collect();
         let plan = st.placement.plan(&pending_jobs, &candidates, now);
 
@@ -752,7 +758,7 @@ impl<H: Hooks> Scheduler<H> {
         for id in pending {
             let t = &st.jobs[id];
             // Assigned by the plan (no longer pending), or has room.
-            if t.phase != Phase::Pending || has_room(&t.job, candidates, &offsets, &free) {
+            if t.phase != Phase::Pending || has_room(&t.job, candidates, &offsets, &free, &mut st.checks) {
                 continue;
             }
             if t.hold_until > now {
@@ -1130,6 +1136,10 @@ impl<H: Hooks> Component for Scheduler<H> {
 impl<H: Hooks> SchedulerRole for Scheduler<H> {
     fn owned_jobs(&self) -> Vec<JobId> {
         self.st.jobs.keys().copied().collect()
+    }
+
+    fn take_checks(&mut self) -> u64 {
+        std::mem::take(&mut self.st.checks) + self.st.placement.take_checks()
     }
 }
 

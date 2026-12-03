@@ -52,6 +52,7 @@ SETTINGS = (
     "forward_jitter",
     "service_event",
     "service_status",
+    "service_check",
     "time_limit",
     "trace_arrivals",
     "parallel_speedup",

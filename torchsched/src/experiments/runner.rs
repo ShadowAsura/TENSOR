@@ -41,7 +41,10 @@ pub const ALL_DESIGNS: [&str; 11] = [
     GLOBAL_PERIODIC,
 ];
 pub const PLACEMENTS: [&str; 4] = ["strict", "backfill", "sia", "fastest"];
-pub const DEFAULT_PLACEMENTS: [&str; 2] = ["strict", "backfill"];
+/// What `--placement` runs when not given.
+pub const DEFAULT_PLACEMENT: &str = "fastest";
+/// What `--placement both` runs.
+pub const BOTH_PLACEMENTS: [&str; 2] = ["strict", "backfill"];
 /// "dynamic" is SWIM for peer-to-peer designs and the registry for centralized.
 pub const MEMBERSHIPS: [&str; 2] = ["static", "dynamic"];
 
@@ -68,6 +71,7 @@ pub fn sweep_parameter(name: &str) -> Option<&'static str> {
         "latency" => "latency",
         "service-event" => "service_event",
         "service-status" => "service_status",
+        "service-check" => "service_check",
         "cell-size" => "cell_size",
         "contacts" => "contacts",
         "cell-hops" => "cell_hops",
@@ -102,7 +106,7 @@ pub fn parameter_applies(parameter: &str, design: &str) -> bool {
         "sample_size" => matches!(design, "sampling" | "cells-sampling"),
         "radius" => matches!(design, "gossip" | "periodic" | "sampling" | "beehive") || is_cell_design(design),
         "forward_hold" | "forward_jitter" => forwarding.contains(&design),
-        "nodes" | "load" | "latency" | "service_event" | "service_status" => {
+        "nodes" | "load" | "latency" | "service_event" | "service_status" | "service_check" => {
             ALL_DESIGNS.contains(&design)
         }
         "cell_size" | "contacts" | "cell_hops" | "inner_radius" => is_cell_design(design),
@@ -152,6 +156,7 @@ pub struct Setup {
     pub forward_jitter: f64,
     pub service_event: f64,
     pub service_status: f64,
+    pub service_check: f64,
     pub time_limit: f64,
 }
 
@@ -178,8 +183,10 @@ impl Default for Setup {
             inner_radius: 1,
             forward_hold: 0.0,
             forward_jitter: 0.0,
-            service_event: 0.0,
-            service_status: 0.0,
+            // Measured on AWS; see "Node service time" in experiments/README.md.
+            service_event: 0.0003,
+            service_status: 0.000005,
+            service_check: 0.0,
             time_limit: 10_000.0,
         }
     }
@@ -225,10 +232,10 @@ impl Setup {
         if !self.forward_hold.is_finite() || self.forward_hold < 0.0 {
             return Err("forward_hold must be finite and nonnegative".into());
         }
-        if self.service_event < 0.0 || self.service_status < 0.0 {
+        if self.service_event < 0.0 || self.service_status < 0.0 || self.service_check < 0.0 {
             return Err("service times must be nonnegative".into());
         }
-        if !(self.service_event + self.service_status).is_finite() {
+        if !(self.service_event + self.service_status + self.service_check).is_finite() {
             return Err("service times must be finite".into());
         }
         if !(0.0..=1.0).contains(&self.forward_jitter) {
@@ -533,6 +540,7 @@ pub struct Row {
     pub forward_jitter: f64,
     pub service_event: f64,
     pub service_status: f64,
+    pub service_check: f64,
     pub time_limit: f64,
     pub trace_arrivals: String,
     pub parallel_speedup: f64,
@@ -567,7 +575,7 @@ pub struct Row {
 }
 
 /// The columns of `rows.csv` (experiments/stats.py `ROW_FIELDS`).
-pub const ROW_FIELDS: [&str; 55] = [
+pub const ROW_FIELDS: [&str; 56] = [
     "case_index",
     "design",
     "placement",
@@ -596,6 +604,7 @@ pub const ROW_FIELDS: [&str; 55] = [
     "forward_jitter",
     "service_event",
     "service_status",
+    "service_check",
     "time_limit",
     "trace_arrivals",
     "parallel_speedup",
@@ -672,8 +681,12 @@ pub fn rows_to_csv(rows: &[Row]) -> String {
 pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<Row, String> {
     case.setup.validate()?;
     let setup = &case.setup;
-    let service = (setup.service_event != 0.0 || setup.service_status != 0.0)
-        .then(|| ServiceModel { per_event: setup.service_event, per_status: setup.service_status });
+    let service = (setup.service_event != 0.0 || setup.service_status != 0.0 || setup.service_check != 0.0)
+        .then(|| ServiceModel {
+            per_event: setup.service_event,
+            per_status: setup.service_status,
+            per_check: setup.service_check,
+        });
     let Built { nodes, joiner } = build_nodes(case, seed)?;
     let mut sim = Simulator::new(nodes, setup.latency, seed, service);
     let replay = setup.replay();
@@ -814,6 +827,7 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         forward_jitter: setup.forward_jitter,
         service_event: setup.service_event,
         service_status: setup.service_status,
+        service_check: setup.service_check,
         time_limit: setup.time_limit,
         trace_arrivals: setup.trace_arrivals.clone(),
         parallel_speedup: setup.parallel_speedup,
@@ -864,6 +878,7 @@ pub fn current_value(setup: &Setup, parameter: &str, design: &str) -> f64 {
         "latency" => setup.latency,
         "service_event" => setup.service_event,
         "service_status" => setup.service_status,
+        "service_check" => setup.service_check,
         "cell_size" => setup.cell_size as f64,
         "contacts" => setup.contacts as f64,
         "inner_radius" => setup.inner_radius as f64,
@@ -886,6 +901,7 @@ pub fn vary(setup: &Setup, parameter: &str, value: f64) -> Setup {
         "latency" => s.latency = value,
         "service_event" => s.service_event = value,
         "service_status" => s.service_status = value,
+        "service_check" => s.service_check = value,
         "cell_size" => s.cell_size = value as usize,
         "contacts" => s.contacts = value as usize,
         "cell_hops" => s.cell_hops = Some(value as usize),

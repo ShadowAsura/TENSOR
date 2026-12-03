@@ -12,6 +12,11 @@ use crate::types::{Assignment, Job, Status};
 pub trait PlacementPolicy {
     fn name(&self) -> &'static str;
     fn plan(&mut self, pending: &[Arc<Job>], candidates: &[Arc<Status>], now: f64) -> Vec<Assignment>;
+    /// How many times `plan` examined a candidate since the last call, for the
+    /// simulator's cost of planning. A policy that does not count costs nothing.
+    fn take_checks(&mut self) -> u64 {
+        0
+    }
 }
 
 /// Choose the next scheduler for a job this node cannot place. `visited`

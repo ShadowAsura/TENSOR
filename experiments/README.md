@@ -41,9 +41,9 @@ python -m experiments.sweep --out results/sweeps --trace trace.tsv --load 0.9 --
 ```
 
 The default compares centralized, global gossip, ring gossip, periodic,
-sampling and Beehive. The first five use strict FIFO and backfill placement;
-Beehive uses its own local-first scheduling strategy, each on static and
-dynamic membership. Every case uses the
+sampling and Beehive. The first five use `fastest` placement (backfill, taking
+the group with room that runs the job fastest); Beehive uses its own
+local-first scheduling strategy. Each runs on static and dynamic membership. Every case uses the
 same workload for a given seed: centralized jobs enter through the
 coordinator, while peer-to-peer jobs enter round-robin over the workers in a
 seeded random order (the Docker demo uses the same order).
@@ -54,18 +54,14 @@ records; values much larger than the interval mostly measure the baseline.
 Independent runs
 use every core by default; limit that with `--processes`.
 
-Use `--placement sia` to run the Sia-style fixed-size placement policy, or
-`--placement all` to include it alongside strict FIFO and backfill. The
-default `--placement both` retains the original comparison. Beehive always
-uses its own policy. For example:
+`--placement` selects `strict`, `backfill`, `sia`, `fastest` (default), `both`
+(strict and backfill) or `all`. Beehive always uses its own policy. Sia's
+solver has no search limit and is slow on large clusters. For example:
 
 ```sh
 python -m experiments.sweep --designs centralized gossip --placement all \
     --trace trace.tsv --load 0.9 --out results/sia
 ```
-
-`--placement fastest` is a cheap speed-aware alternative: backfill, taking the
-group with room that runs the job fastest. Beehive ignores it.
 
 ### The workload
 
@@ -78,7 +74,7 @@ gives only "other" as the license. Download `trace.jsonl` (7 GB), then:
 ```sh
 python -m experiments.prepare_trace trace.jsonl trace.tsv
 python -m experiments.sweep --trace trace.tsv --nodes 96 \
-    --load 0.9 --duration 120 --warmup 24 --placement fastest --out results/trace
+    --load 0.9 --duration 120 --warmup 24 --out results/trace
 ```
 
 **Cluster.** `--nodes N` (default 12) 8-GPU nodes:
@@ -229,27 +225,56 @@ number that does not grow with `nodes`.
 
 ### Node service time
 
-By default a node handles an event instantly, so a centralized coordinator
-looks free at any scale. `--service-event` and `--service-status` give every
-node a single-server queue. A message from another node or a submitted job
-takes `service-event` seconds, and any event takes `service-status` for each
-`Status` record it carries or scans (a pushed or reported status, or each
-candidate in a lookup reply). A node's timers and messages to itself stay in
-process, as in the HTTP runtime, so they cost nothing beyond their records,
-but they still wait in the queue. The
-coordinator therefore pays for every update it ingests and for scanning
-every worker when it plans, while a node with a small neighborhood pays for
-its neighbors only. Messages a node sends leave when its work finishes.
+Every node has a single-server queue, so that a centralized coordinator does
+not look free at any scale. A message from another node or a submitted job
+takes `--service-event` seconds (default 0.0003), and any event takes
+`--service-status` (default 0.000005) for each `Status` record it carries or
+scans (a pushed or reported status, or each candidate in a lookup reply). Set
+both to 0 to make nodes instantaneous. A node's timers and messages to itself
+stay in process, as in the HTTP runtime, so they cost nothing beyond their
+records, but they still wait in the queue. The coordinator therefore pays for
+every update it ingests and for scanning every worker when it plans, while a
+node with a small neighborhood pays for its neighbors only. Messages a node
+sends leave when its work finishes.
 
 The report adds the busiest node's load: the share of the run it spent
 handling events (`mean_max_node_busy`). A value near 100% means a
 bottleneck.
 
-These costs are assumptions, not measurements. The simulator's own handlers
-take about 2 microseconds per event and 1 to 4 per status, because it does
-no HTTP or JSON work, so they cannot calibrate a real deployment. Sweep
-`service-event` and `service-status` and calibrate them against the HTTP
-runtime or the cloud deployment.
+**Where the defaults come from.** We measured them on our AWS deployment on
+2026-12-02: one `torch-node` container on a `t3.micro` (2 vCPUs, Xeon
+Platinum 8259CL), receiving `StatusPush` messages from a second VM, each on a
+new TCP connection as between real nodes. The figures are the node process's
+CPU time divided by the messages it received.
+
+| Records per message | Messages per second | CPU per message |
+| --- | --- | --- |
+| 1 | 20 | 0.36 ms |
+| 1 | 100 | 0.29 to 0.35 ms |
+| 1 | 400 | 0.21 ms |
+| 8 | 100 | 0.38 ms |
+| 32 | 100 | 0.42 ms |
+| 128 | 100 | 0.93 to 1.01 ms |
+| 512 | 100 | 2.85 ms |
+
+A line through the 100 messages per second rows gives 0.32 ms per message
+plus 5.0 microseconds per record. Limits of this measurement:
+
+* It is one run on one VM type.
+* Process CPU time leaves out some of the kernel's network handling, so the
+  real cost is somewhat higher.
+* Sending also costs CPU (0.16 to 0.19 ms per message sent), which the
+  simulator does not charge.
+* Only the cost of receiving records was measured. The same 5 microseconds
+  is assumed for records a node scans.
+
+So also report results at larger values (for example 0.001 and 0.00001) when
+a conclusion depends on them, as comparisons with `centralized` can.
+
+At 100 messages per second and above, the `t3.micro`'s connection tracking
+table filled (`nf_conntrack: table full` in the kernel log) and dropped up to
+1% of messages, because every message opens a connection. The simulator does
+not model this.
 
 The output directory contains:
 

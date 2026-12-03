@@ -136,6 +136,11 @@ impl Node {
         }
     }
 
+    /// Candidates the scheduler examined since the last call.
+    pub fn take_checks(&mut self) -> u64 {
+        self.scheduler.as_mut().map_or(0, |s| s.take_checks())
+    }
+
     /// Handle `event`, appending the actions to `out` in order.
     pub fn handle(&mut self, event: &Event, now: f64, out: &mut Vec<Action>) {
         match event {

@@ -129,18 +129,20 @@ fn status(name: &str) -> std::sync::Arc<Status> {
 }
 
 #[test]
-fn service_cost_is_per_network_request_plus_per_status_carried() {
-    let model = ServiceModel { per_event: 0.001, per_status: 0.0001 };
+fn service_cost_is_per_network_request_and_record_plus_per_candidate_examined() {
+    let model = ServiceModel { per_event: 0.001, per_status: 0.0001, per_check: 0.00001 };
     let (one, two) = (status("a"), status("b"));
-    let cost = |event: &Event| model.cost(id("me"), event);
+    let cost = |event: &Event| model.cost(id("me"), event, 0);
     let recv = |from: &str, msg: Message| Event::Received { sender: id(from), msg };
     assert_eq!(cost(&Event::JobSubmitted(a100_job("j", 1.0))), 0.001);
     assert!((cost(&recv("x", StatusChanged { status: one.clone() }.into())) - 0.0011).abs() < 1e-12);
     assert!((cost(&recv("x", StatusPush { statuses: vec![one.clone(), two] }.into())) - 0.0012).abs() < 1e-12);
     let lookup = || LookupReply { lookup_id: torch::types::ids::Tag::new(id("me"), 1), candidates: vec![one.clone(); 10] };
     assert!((cost(&recv("x", lookup().into())) - 0.002).abs() < 1e-12);
-    // In process: only the records are paid for.
-    assert!((cost(&recv("me", lookup().into())) - 0.001).abs() < 1e-12);
+    // In process: free, except for the scheduling done while handling it.
+    assert_eq!(cost(&recv("me", lookup().into())), 0.0);
+    assert!((model.cost(id("me"), &recv("me", lookup().into()), 30) - 0.0003).abs() < 1e-12);
+    assert!((model.cost(id("me"), &recv("x", lookup().into()), 30) - 0.0023).abs() < 1e-12);
     assert_eq!(cost(&Event::TimerFired(TimerKey::local(1))), 0.0);
     assert_eq!(cost(&Event::Boot), 0.0);
 }
@@ -165,7 +167,7 @@ fn no_service_model_means_instant_handling() {
 #[test]
 fn busy_node_queues_work_and_finishes_later_than_instant_handling() {
     let instant = run_service(4, 8, None);
-    let slow = run_service(4, 8, Some(ServiceModel { per_event: 0.02, per_status: 0.001 }));
+    let slow = run_service(4, 8, Some(ServiceModel { per_event: 0.02, per_status: 0.001, per_check: 0.0 }));
     assert!(slow.end_time > instant.end_time);
     assert!(slow.busy_seconds[&id("coordinator")] > 0.0);
     assert!(slow.busy_seconds.values().all(|s| *s <= slow.end_time));
@@ -173,15 +175,16 @@ fn busy_node_queues_work_and_finishes_later_than_instant_handling() {
 
 #[test]
 fn coordinator_scan_work_grows_with_the_cluster() {
-    let service = Some(ServiceModel { per_event: 0.0, per_status: 0.0001 });
-    let small = run_service(4, 16, service);
-    let large = run_service(32, 16, service);
+    let service = Some(ServiceModel { per_event: 0.0, per_status: 0.0, per_check: 0.0001 });
+    // Few enough jobs that neither cluster builds a queue.
+    let small = run_service(4, 4, service);
+    let large = run_service(32, 4, service);
     assert!(large.busy_seconds[&id("coordinator")] > 2.0 * small.busy_seconds[&id("coordinator")]);
 }
 
 #[test]
 fn service_model_runs_are_deterministic() {
-    let service = Some(ServiceModel { per_event: 0.001, per_status: 0.0001 });
+    let service = Some(ServiceModel { per_event: 0.001, per_status: 0.0001, per_check: 0.0 });
     let (a, b) = (run_service(6, 12, service), run_service(6, 12, service));
     assert_eq!(a.end_time, b.end_time);
     assert_eq!(a.busy_seconds, b.busy_seconds);
@@ -315,8 +318,9 @@ fn strict_fifo_keeps_its_invariants() {
 
 #[test]
 fn negative_service_times_are_rejected() {
-    assert!(ServiceModel::new(-1.0, 0.0).is_err());
-    assert!(ServiceModel::new(0.0, -1.0).is_err());
-    assert!(ServiceModel::new(f64::NAN, 0.0).is_err());
-    assert!(ServiceModel::new(0.0, 0.0).is_ok());
+    assert!(ServiceModel::new(-1.0, 0.0, 0.0).is_err());
+    assert!(ServiceModel::new(0.0, -1.0, 0.0).is_err());
+    assert!(ServiceModel::new(f64::NAN, 0.0, 0.0).is_err());
+    assert!(ServiceModel::new(0.0, 0.0, -1.0).is_err());
+    assert!(ServiceModel::new(0.0, 0.0, 0.0).is_ok());
 }

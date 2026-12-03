@@ -13,7 +13,7 @@ const USAGE: &str = "usage: torch-sweep --out DIR [options]
   --designs D...        designs (default: centralized global-gossip gossip periodic sampling beehive;
                         also cells-gossip cells-periodic cells-sampling cells-beehive
                         and global-periodic, periodic on a full mesh)
-  --placement P         strict | backfill | sia | fastest | both (default) | all
+  --placement P         strict | backfill | sia | fastest (default) | both (strict, backfill) | all
   --membership M        static | dynamic | both (default)
   --seeds N             number of seeds (default 30, at least 2)
   --first-seed N
@@ -34,7 +34,9 @@ const USAGE: &str = "usage: torch-sweep --out DIR [options]
   setup: --latency --interval
          --max-staleness --retry-interval --radius --sample-size --cell-size --contacts
          --cell-hops --cell-topology full|ring --inner-radius
-         --forward-hold --forward-jitter --service-event --service-status --time-limit";
+         --forward-hold --forward-jitter --service-event --service-status --service-check --time-limit
+  --service-event defaults to 0.0003 s and --service-status to 0.000005 s (measured on
+  a t3.micro); 0 turns either off";
 
 fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("torch-sweep: error: {msg}\n\n{USAGE}");
@@ -50,7 +52,7 @@ fn main() {
     let mut args = std::env::args().skip(1).peekable();
     let mut setup = Setup::default();
     let mut designs: Vec<String> = DESIGNS.iter().map(|s| s.to_string()).collect();
-    let (mut placement, mut membership) = ("both".to_string(), "both".to_string());
+    let (mut placement, mut membership) = (DEFAULT_PLACEMENT.to_string(), "both".to_string());
     let (mut seeds, mut first_seed) = (30usize, 0u64);
     let mut sweeps: Vec<(String, Vec<f64>)> = Vec::new();
     let mut scenario_path: Option<PathBuf> = None;
@@ -102,6 +104,7 @@ fn main() {
             "--forward-jitter" => setup.forward_jitter = parse(&flag, v),
             "--service-event" => setup.service_event = parse(&flag, v),
             "--service-status" => setup.service_status = parse(&flag, v),
+            "--service-check" => setup.service_check = parse(&flag, v),
             "--time-limit" => setup.time_limit = parse(&flag, v),
             "--sweep" => {
                 let (name, values) = parse_sweep(v).unwrap_or_else(|e| fail(e));
@@ -145,7 +148,7 @@ fn main() {
         }
     }
     let placements: Vec<&str> = match placement.as_str() {
-        "both" => DEFAULT_PLACEMENTS.to_vec(),
+        "both" => BOTH_PLACEMENTS.to_vec(),
         "all" => PLACEMENTS.to_vec(),
         p => vec![p],
     };

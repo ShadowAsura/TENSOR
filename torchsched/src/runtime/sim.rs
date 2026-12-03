@@ -85,35 +85,38 @@ pub struct SimResult {
     pub lost_jobs: OrdSet<JobId>,
 }
 
-/// How long a node is busy handling one event, in seconds: `per_event` for a
-/// request that arrives over the network (a message from another node, or a
-/// submitted job), plus `per_status` for every `Status` record the event
-/// carries or scans. A node's timers and messages to itself stay in process
-/// (as in the HTTP runtime), so they pay for their records only, though they
-/// still wait their turn on a busy node.
+/// How long a node is busy handling one event, in seconds. A request that
+/// arrives over the network (a message from another node, or a submitted job)
+/// takes `per_event`, plus `per_status` for every `Status` record it carries.
+/// Scheduling takes `per_check` for every time the node examined a candidate
+/// while handling the event. A node's timers and messages to itself stay in
+/// process (as in the HTTP runtime), so they pay for scheduling only, though
+/// they still wait their turn on a busy node.
 #[derive(Clone, Copy, Debug)]
 pub struct ServiceModel {
     pub per_event: f64,
     pub per_status: f64,
+    pub per_check: f64,
 }
 
 impl ServiceModel {
     /// Validated constructor (times must be nonnegative).
-    pub fn new(per_event: f64, per_status: f64) -> Result<ServiceModel, String> {
-        if !(per_event >= 0.0) || !(per_status >= 0.0) {
+    pub fn new(per_event: f64, per_status: f64, per_check: f64) -> Result<ServiceModel, String> {
+        if !(per_event >= 0.0) || !(per_status >= 0.0) || !(per_check >= 0.0) {
             return Err("service times must be non-negative".into());
         }
-        Ok(ServiceModel { per_event, per_status })
+        Ok(ServiceModel { per_event, per_status, per_check })
     }
 
-    pub fn cost(&self, node: NodeId, event: &Event) -> f64 {
+    pub fn cost(&self, node: NodeId, event: &Event, checks: u64) -> f64 {
         let remote = match event {
             Event::Received { sender, .. } => *sender != node,
             Event::JobSubmitted(_) => true,
             _ => false,
         };
-        let request = if remote { self.per_event } else { 0.0 };
-        request + self.per_status * status_count(event) as f64
+        let request =
+            if remote { self.per_event + self.per_status * status_count(event) as f64 } else { 0.0 };
+        request + self.per_check * checks as f64
     }
 }
 
@@ -303,9 +306,11 @@ impl Simulator {
             }
             let mut buf = std::mem::take(&mut self.buf);
             buf.clear();
-            self.nodes.get_mut(&node).expect("node exists").handle(&event, time, &mut buf);
+            let handler = self.nodes.get_mut(&node).expect("node exists");
+            handler.handle(&event, time, &mut buf);
+            let checks = handler.take_checks();
             if serviced {
-                let cost = self.service.unwrap().cost(node, &event);
+                let cost = self.service.unwrap().cost(node, &event, checks);
                 if cost > 0.0 {
                     // The node's output leaves when the work is done.
                     self.now = time + cost;

@@ -3,8 +3,8 @@ Run every scheduling design on paired seeded workloads and sweep protocol parame
 
 This is the reporting front end for the Rust `torch-sweep` binary, which runs
 the simulations (build it with `cargo build --release --manifest-path
-torchsched/Cargo.toml`). The default run compares every design with strict FIFO
-and backfill placement, on static and dynamic membership (SWIM for peer-to-peer
+torchsched/Cargo.toml`). The default run compares every design with "fastest"
+placement, on static and dynamic membership (SWIM for peer-to-peer
 designs, the registry for centralized), on the same seeds. `--sweep` varies one
 parameter at a time while every other setting stays at its baseline; repeat it
 for several parameters:
@@ -54,7 +54,7 @@ from experiments.stats import (
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_HINT = "cargo build --release --manifest-path torchsched/Cargo.toml"
-DEFAULT_PLACEMENTS = ("strict", "backfill")
+BOTH_PLACEMENTS = ("strict", "backfill")
 ALL_PLACEMENTS = ("strict", "backfill", "sia", "fastest")
 MEMBERSHIPS = ("static", "dynamic")
 
@@ -109,8 +109,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--designs", nargs="+", help="designs to compare (default: every design but "
         "the cell designs cells-gossip, cells-periodic, cells-sampling and "
         "cells-beehive, and global-periodic, periodic on a full mesh)")
-    add("--placement", choices=("strict", "backfill", "sia", "fastest", "both", "all"), default="both",
-        help="placement queue discipline (default: both)")
+    add("--placement", choices=("strict", "backfill", "sia", "fastest", "both", "all"), default="fastest",
+        help="placement policy; both runs strict and backfill (default: fastest)")
     add("--membership", choices=("static", "dynamic", "both"), default="both",
         help="static membership, dynamic (SWIM for peer-to-peer designs, the "
         "registry for centralized), or both (default: both)")
@@ -142,9 +142,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--inner-radius", type=int, help="ring radius inside a cell, with --cell-topology ring")
     add("--service-event", type=float,
         help="seconds a node is busy handling a message from another node or a "
-        "submitted job (default: instantaneous)")
+        "submitted job (default 0.0003, measured on AWS; 0 for none)")
     add("--service-status", type=float,
-        help="extra seconds per status record an event carries or scans")
+        help="extra seconds per status record an event carries or scans "
+        "(default 0.000005, measured on AWS; 0 for none)")
+    add("--service-check", type=float,
+        help="seconds per candidate a node examines while scheduling")
     add("--forward-hold", type=float,
         help="seconds a node keeps a job it cannot place before forwarding it")
     add("--forward-jitter", type=float,
@@ -191,7 +194,7 @@ def build_config(args: argparse.Namespace, rows: list[dict]) -> dict:
     return {
         "designs": designs,
         "placements": list(
-            {"both": DEFAULT_PLACEMENTS, "all": ALL_PLACEMENTS}.get(
+            {"both": BOTH_PLACEMENTS, "all": ALL_PLACEMENTS}.get(
                 args.placement, (args.placement,)
             )
         ),

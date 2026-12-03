@@ -41,9 +41,10 @@ It jointly chooses placements for waiting jobs using their known runtimes on
 each GPU type and a normalized utility inspired by Sia. Jobs keep their fixed
 GPU count and stay within one GPU group; there is no training goodput model,
 resizing, or migration. The optimizer uses the current capacity view, so
-workers still reject reservations based on stale information. It uses an
-integer solver with a 10,000-node search limit and falls back to first-fit
-backfill if no valid solution is available. The default remains first fit;
+workers still reject reservations based on stale information. Its integer
+solver has no search limit, so it gets slow on large clusters, and it falls
+back to first-fit backfill if no valid solution is available. A cluster
+config's default remains first fit;
 `{"backfill": true}` continues to select first-fit backfill.
 `{"kind": "fastest"}` backfills too, but gives each job the GPU group in view
 that runs it fastest, without waiting for a faster one to free up.

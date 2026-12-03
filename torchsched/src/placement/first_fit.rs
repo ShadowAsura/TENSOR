@@ -15,16 +15,23 @@ use crate::util::{FxMap, FxSet};
 /// are placed even when an earlier one does not.
 pub struct FirstFit {
     pub backfill: bool,
+    checks: u64,
 }
 
 impl FirstFit {
     /// `FirstFit::new(false)` is strict FIFO, `new(true)` backfills.
     pub fn new(backfill: bool) -> FirstFit {
-        FirstFit { backfill }
+        FirstFit { backfill, checks: 0 }
     }
 
-    fn first_fit(job: &Job, candidates: &[Arc<Status>], free: &FxMap<NodeId, Vec<u32>>) -> Option<(Assignment, u32)> {
+    fn first_fit(
+        job: &Job,
+        candidates: &[Arc<Status>],
+        free: &FxMap<NodeId, Vec<u32>>,
+        checks: &mut u64,
+    ) -> Option<(Assignment, u32)> {
         for status in candidates {
+            *checks += 1;
             let room = &free[&status.node_id()];
             for (index, group) in status.spec.gpus.iter().enumerate() {
                 // the cheap capacity check first: most groups are full
@@ -70,7 +77,7 @@ impl PlacementPolicy for FirstFit {
             let placed = if self.backfill && unplaceable.contains(&key()) {
                 None
             } else {
-                Self::first_fit(job, candidates, &free)
+                Self::first_fit(job, candidates, &free, &mut self.checks)
             };
             match placed {
                 Some((a, need)) => {
@@ -84,6 +91,10 @@ impl PlacementPolicy for FirstFit {
             }
         }
         assignments
+    }
+
+    fn take_checks(&mut self) -> u64 {
+        std::mem::take(&mut self.checks)
     }
 }
 
