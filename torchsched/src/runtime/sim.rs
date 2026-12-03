@@ -6,7 +6,7 @@
 //! counted as network traffic.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 
 use crate::types::events::{Action, Event, TimerKey};
@@ -91,7 +91,8 @@ pub struct SimResult {
 /// Scheduling takes `per_check` for every time the node examined a candidate
 /// while handling the event. A node's timers and messages to itself stay in
 /// process (as in the HTTP runtime), so they pay for scheduling only, though
-/// they still wait their turn on a busy node.
+/// they still wait their turn on a busy node: events are handled first come,
+/// first served.
 #[derive(Clone, Copy, Debug)]
 pub struct ServiceModel {
     pub per_event: f64,
@@ -137,6 +138,16 @@ enum Item {
     Restart,
     /// A node added with `add_node` comes up for the first time.
     Start,
+    /// A busy node is free to take the next event waiting in its line.
+    Wake,
+}
+
+/// The events waiting for a busy node, first come first served, each with its
+/// timer token.
+struct Line {
+    /// `seq` of the one `Item::Wake` that serves this line; others are stale.
+    wake: u64,
+    events: VecDeque<(Event, Option<u64>)>,
 }
 
 struct Queued {
@@ -182,6 +193,8 @@ pub struct Simulator {
     running: FxMap<(NodeId, ReservationId), (Arc<Job>, GroupIndex, u32, f64)>,
     down: OrdSet<NodeId>,
     busy: FxMap<NodeId, f64>,
+    /// Only nodes with events waiting; each has a wake-up in `pq`.
+    lines: FxMap<NodeId, Line>,
     buf: Vec<Action>,
 }
 
@@ -209,6 +222,7 @@ impl Simulator {
             running: FxMap::default(),
             down: ord_set(),
             busy: FxMap::default(),
+            lines: FxMap::default(),
             buf: Vec::new(),
         };
         let ids: Vec<NodeId> = sim.nodes.keys().copied().collect();
@@ -265,64 +279,111 @@ impl Simulator {
             if until_jobs_done && self.unfinished.is_empty() {
                 break;
             }
-            let Queued { time, node, item, timer_token, .. } = self.pq.pop().unwrap();
-            let serviced = self.service.is_some()
-                && matches!(&item, Item::Node(ev) if !matches!(ev, Event::ExecutionFinished { .. }));
-            if serviced {
-                if let Some(&b) = self.busy.get(&node) {
-                    if b > time {
-                        // The node is busy: wait in line, keeping arrival order.
-                        self.schedule(b, node, item, timer_token);
-                        continue;
-                    }
-                }
-            }
-            let event = match item {
-                Item::Node(Event::TimerFired(key)) => {
-                    let k = (node, key);
-                    if self.timers.get(&k) != timer_token.as_ref() {
-                        continue; // cancelled or replaced
-                    }
-                    self.timers.remove(&k);
-                    Event::TimerFired(key)
-                }
-                Item::Node(ev) => ev,
+            let Queued { time, seq, node, item, timer_token } = self.pq.pop().unwrap();
+            match item {
+                Item::Node(event) => self.arrive(time, node, event, timer_token),
+                Item::Wake => self.wake(time, node, seq),
                 other => {
                     self.now = time;
                     self.crash_or_restart(node, other);
-                    continue;
-                }
-            };
-            self.now = time;
-            if self.down.contains(&node) {
-                self.lost_while_down(&event);
-                continue;
-            }
-            if let Event::ExecutionFinished { reservation_id, .. } = &event {
-                if !self.running.contains_key(&(node, *reservation_id)) {
-                    continue; // a run that a crash already ended
-                }
-                self.record_execution(node, *reservation_id, false);
-            }
-            let mut buf = std::mem::take(&mut self.buf);
-            buf.clear();
-            let handler = self.nodes.get_mut(&node).expect("node exists");
-            handler.handle(&event, time, &mut buf);
-            let checks = handler.take_checks();
-            if serviced {
-                let cost = self.service.unwrap().cost(node, &event, checks);
-                if cost > 0.0 {
-                    // The node's output leaves when the work is done.
-                    self.now = time + cost;
-                    self.busy.insert(node, self.now);
-                    *self.result.busy_seconds.entry(node).or_insert(0.0) += cost;
                 }
             }
-            self.apply_actions(node, &mut buf);
-            self.buf = buf;
         }
         self.result.end_time = self.now;
         &self.result
+    }
+
+    /// Whether an event takes the node's time, and so waits while it is busy.
+    fn serviced(&self, event: &Event) -> bool {
+        self.service.is_some() && !matches!(event, Event::ExecutionFinished { .. })
+    }
+
+    fn cancelled(&self, node: NodeId, event: &Event, timer_token: Option<u64>) -> bool {
+        matches!(event, Event::TimerFired(key) if self.timers.get(&(node, *key)) != timer_token.as_ref())
+    }
+
+    /// Handle an event now, or put it in line if its node is busy.
+    fn arrive(&mut self, time: f64, node: NodeId, event: Event, timer_token: Option<u64>) {
+        if self.cancelled(node, &event, timer_token) {
+            return;
+        }
+        if self.serviced(&event) {
+            // Anything already in line goes first, even if the node just became free.
+            if let Some(line) = self.lines.get_mut(&node) {
+                line.events.push_back((event, timer_token));
+                return;
+            }
+            let free_at = self.free_at(node, time);
+            if free_at > time {
+                let wake = self.schedule(free_at, node, Item::Wake, None);
+                self.lines.insert(node, Line { wake, events: VecDeque::from([(event, timer_token)]) });
+                return;
+            }
+        }
+        self.handle(time, node, event, timer_token);
+    }
+
+    /// When `node` can next take an event, at `time` or later.
+    fn free_at(&self, node: NodeId, time: f64) -> f64 {
+        self.busy.get(&node).map_or(time, |&b| b.max(time))
+    }
+
+    /// Handle events from the front of `node`'s line until one keeps it busy,
+    /// then book the next wake-up if any are left.
+    fn wake(&mut self, time: f64, node: NodeId, seq: u64) {
+        if self.lines.get(&node).map_or(true, |line| line.wake != seq) {
+            return; // booked before a crash emptied the line
+        }
+        while self.free_at(node, time) <= time {
+            let Some(line) = self.lines.get_mut(&node) else { return };
+            let (event, timer_token) = line.events.pop_front().expect("a line is never empty");
+            if line.events.is_empty() {
+                self.lines.remove(&node);
+            }
+            self.handle(time, node, event, timer_token);
+        }
+        if self.lines.contains_key(&node) {
+            let wake = self.schedule(self.free_at(node, time), node, Item::Wake, None);
+            self.lines.get_mut(&node).expect("checked above").wake = wake;
+        }
+    }
+
+    fn handle(&mut self, time: f64, node: NodeId, event: Event, timer_token: Option<u64>) {
+        // A timer can be cancelled or replaced while it waits in line.
+        if self.cancelled(node, &event, timer_token) {
+            return;
+        }
+        if let Event::TimerFired(key) = &event {
+            self.timers.remove(&(node, *key));
+        }
+        self.now = time;
+        if self.down.contains(&node) {
+            self.lost_while_down(&event);
+            return;
+        }
+        if let Event::ExecutionFinished { reservation_id, .. } = &event {
+            if !self.running.contains_key(&(node, *reservation_id)) {
+                return; // a run that a crash already ended
+            }
+            self.record_execution(node, *reservation_id, false);
+        }
+        let serviced = self.serviced(&event);
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        let handler = self.nodes.get_mut(&node).expect("node exists");
+        handler.handle(&event, time, &mut buf);
+        let checks = handler.take_checks();
+        if serviced {
+            let cost = self.service.unwrap().cost(node, &event, checks);
+            if cost > 0.0 {
+                // The node's output leaves when the work is done.
+                self.now = time + cost;
+                self.busy.insert(node, self.now);
+                *self.result.busy_seconds.entry(node).or_insert(0.0) += cost;
+            }
+        }
+        self.apply_actions(node, &mut buf);
+        self.buf = buf;
     }
 
     fn crash_or_restart(&mut self, node_id: NodeId, item: Item) {
@@ -345,6 +406,12 @@ impl Simulator {
                 }
                 self.down.insert(node_id);
                 self.busy.remove(&node_id);
+                // Events waiting in line are lost with the node.
+                if let Some(line) = self.lines.remove(&node_id) {
+                    for (event, _) in line.events {
+                        self.lost_while_down(&event);
+                    }
+                }
                 self.timers.retain(|(n, _), _| *n != node_id);
                 let running: Vec<_> =
                     self.running.keys().filter(|(n, _)| *n == node_id).copied().collect();
@@ -362,7 +429,7 @@ impl Simulator {
                     self.schedule(r, node_id, Item::Restart, None);
                 }
             }
-            Item::Node(_) => unreachable!(),
+            Item::Node(_) | Item::Wake => unreachable!(),
         }
     }
 
@@ -378,10 +445,12 @@ impl Simulator {
         }
     }
 
-    fn schedule(&mut self, time: f64, node: NodeId, item: Item, timer_token: Option<u64>) {
+    /// Queue `item`, returning its `seq`.
+    fn schedule(&mut self, time: f64, node: NodeId, item: Item, timer_token: Option<u64>) -> u64 {
         let seq = self.seq;
         self.seq += 1;
         self.pq.push(Queued { time, seq, node, item, timer_token });
+        seq
     }
 
     fn apply_actions(&mut self, node_id: NodeId, actions: &mut Vec<Action>) {

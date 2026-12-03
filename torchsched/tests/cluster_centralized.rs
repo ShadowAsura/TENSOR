@@ -190,6 +190,49 @@ fn service_model_runs_are_deterministic() {
     assert_eq!(a.busy_seconds, b.busy_seconds);
 }
 
+/// Submit `jobs` to a coordinator that takes 1 s per submission, all at once
+/// but 1 ms apart, so that all but the first wait in line.
+fn backlogged_coordinator(jobs: usize) -> Simulator {
+    let worker = spec("w", vec![gpu("A100", 1, 80.0)]);
+    let nodes = centralized(&[worker], PlacementKind::Strict, &CentralizedOptions::default()).unwrap();
+    let service = ServiceModel { per_event: 1.0, per_status: 0.0, per_check: 0.0 };
+    let mut sim = Simulator::new(nodes, 0.01, 0, Some(service));
+    for i in 0..jobs {
+        sim.submit(a100_job(&format!("j{i}"), 1.0), 0.001 * i as f64, id("coordinator"));
+    }
+    sim
+}
+
+#[test]
+fn events_waiting_for_a_busy_node_are_handled_in_arrival_order() {
+    let mut sim = backlogged_coordinator(20);
+    sim.run(Some(1000.0), true);
+    let accepted: Vec<(String, f64)> = sim
+        .result
+        .observations
+        .iter()
+        .filter_map(|o| match &o.metric {
+            Metric::JobAccepted { job_id, .. } => Some((job_id.name().to_string(), o.time)),
+            _ => None,
+        })
+        .collect();
+    let names: Vec<&str> = accepted.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, (0..20).map(|i| format!("j{i}")).collect::<Vec<_>>());
+    // One submission per second of service time.
+    assert!(accepted.windows(2).all(|w| w[1].1 - w[0].1 >= 1.0 - 1e-9));
+}
+
+#[test]
+fn a_crash_loses_waiting_events_even_if_the_node_restarts_before_it_was_free() {
+    let mut sim = backlogged_coordinator(5);
+    // Down and up again while still inside the first submission's second.
+    sim.crash(id("coordinator"), 0.1, Some(0.2));
+    sim.run(Some(100.0), false);
+    let lost: Vec<&str> = sim.result.lost_jobs.iter().map(|j| j.name()).collect();
+    assert!(["j1", "j2", "j3", "j4"].iter().all(|j| lost.contains(j)), "{lost:?}");
+    assert!(completed(&sim.result).len() <= 1);
+}
+
 // ---- lost messages: one coordinator, one worker -------------------------------
 
 fn loss(kinds: &[&'static str], end: Option<f64>) -> MessageLoss {
