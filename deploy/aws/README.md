@@ -118,7 +118,8 @@ python -m deploy.demo --backend ssh --ssh-key $KEY --cluster $CFG --design gossi
     --results results/aws/gossip-s1.json
 ```
 
-`launch` waits for every VM to finish its setup first, including its
+`launch` pulls the latest pushed image, so after changing the code run
+`./push-image.sh` and then `launch` again. It waits for every VM to finish its setup first, including its
 certificate (if it times out, see `sudo docker logs torch-proxy` on the VM). Use
 `--execution-scale 1` for anything you compare with the simulator: times are
 wall-clock seconds, so a scaled run is not comparable. Add

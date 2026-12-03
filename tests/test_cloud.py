@@ -80,6 +80,24 @@ def test_launch_runs_chosen_nodes_and_clears_the_rest():
     assert "docker rm -f torch" in by_host["ec2-user@10.0.0.9"]
 
 
+def test_launch_pulls_the_image_before_replacing_the_container():
+    run = FakeRun()
+    image = "123456789012.dkr.ecr.us-west-2.amazonaws.com/torch:latest"
+    SshControl({"w1": "h"}, run=run).launch(["w1"], image=image, design="gossip")
+    command = run.calls[0][-1]
+    login = command.index("aws ecr get-login-password --region us-west-2")
+    pull = command.index(f"sudo docker pull -q {image}")
+    assert login < pull < command.index("docker rm -f") < command.index("docker run")
+    # A failed login or pull leaves the old container alone.
+    assert ">/dev/null && { sudo docker rm" in command
+
+
+def test_launch_does_not_log_in_to_other_registries():
+    run = FakeRun()
+    SshControl({"w1": "h"}, run=run).launch(["w1"], image="repo/torch:1", design="gossip")
+    assert run.calls[0][-1].startswith("sudo docker pull -q repo/torch:1 ")
+
+
 def test_launch_sends_the_bearer_token_on_stdin_only():
     run = FakeRun()
     control = SshControl(HOSTS, run=run)

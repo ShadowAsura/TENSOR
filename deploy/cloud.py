@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -120,12 +121,22 @@ class SshControl:
         # With `auth`, the environment (the token) arrives on stdin. `cat` gives
         # Docker a pipe, since /dev/stdin cannot be opened if sshd uses a socket.
         feed, environment = ("cat | ", "--env-file /dev/stdin ") if auth else ("", "")
+        # `docker run` would reuse the image the VM already has, so pull first.
+        # The old container keeps running if that fails.
+        pull = f"sudo docker pull -q {shlex.quote(image)} >/dev/null"
+        registry = image.split("/", 1)[0]
+        if ecr := re.fullmatch(r"\d+\.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com", registry):
+            # ECR logins expire after 12 hours; the VM's role gives a new one.
+            pull = (
+                f"aws ecr get-login-password --region {ecr[1]} | "
+                f"sudo docker login --username AWS --password-stdin {registry} >/dev/null && {pull}"
+            )
         return (
-            f"sudo docker rm -f {CONTAINER} >/dev/null 2>&1; "
+            f"{pull} && {{ sudo docker rm -f {CONTAINER} >/dev/null 2>&1; "
             f"{feed}sudo docker run -d --name {CONTAINER} --network host "
             f"{environment}"
             f"-v {CLUSTER_FILE}:{CLUSTER_FILE}:ro "
-            f"{shlex.quote(image)} {' '.join(shlex.quote(a) for a in arguments)}"
+            f"{shlex.quote(image)} {' '.join(shlex.quote(a) for a in arguments)}; }}"
         )
 
     def launch(
@@ -141,8 +152,8 @@ class SshControl:
         admin_token: str | None = None,
     ) -> None:
         """
-        Replace the containers on every VM: `nodes` run `design`, and every
-        other VM runs nothing.
+        Replace the containers on every VM: `nodes` pull `image` and run
+        `design`, and every other VM runs nothing.
         """
         running = set(nodes)
         unknown = running - set(self.hosts)
