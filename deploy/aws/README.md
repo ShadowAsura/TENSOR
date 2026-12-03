@@ -97,6 +97,27 @@ Centralized is the same either way.
 
 ## Run
 
+From the repository root:
+
+```sh
+deploy/aws/up.sh      # Terraform, image push and launch (--design gossip)
+deploy/aws/down.sh    # destroy everything
+```
+
+`up.sh` creates the SSH key (`~/.ssh/torch_aws`) and both tokens (in
+`deploy/aws/out/`) if they are missing, and allows SSH from this machine's
+public IP. It passes its arguments to `deploy.cloud launch`, for example
+`up.sh --design centralized`. Put Terraform settings in
+`deploy/aws/out/run.tfvars`, so that both scripts use them:
+
+```
+public_api = true
+region     = "us-east-1"
+```
+
+Do not change `region` while a cluster exists. To run the steps by hand
+instead:
+
 ```sh
 export TORCH_AUTH_TOKEN=$(openssl rand -hex 32)
 export TORCH_ADMIN_TOKEN=$(openssl rand -hex 32)
