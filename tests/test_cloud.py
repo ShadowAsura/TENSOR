@@ -77,6 +77,20 @@ def test_launch_runs_chosen_nodes_and_clears_the_rest():
     assert "docker rm -f torch" in by_host["ec2-user@10.0.0.9"]
 
 
+def test_launch_passes_the_bearer_token_as_container_environment():
+    run = FakeRun()
+    control = SshControl(HOSTS, run=run)
+    control.launch(
+        ["w1"],
+        image="repo/torch:1",
+        design="gossip",
+        auth_token="0123456789abcdef",
+    )
+    command = remote_commands(run)[0][1]
+    assert "-e TORCH_AUTH_TOKEN=0123456789abcdef" in command
+    assert "--auth-token" not in command  # avoid exposing it in the process arguments
+
+
 def test_launch_rejects_unknown_nodes_and_reports_remote_failures():
     control = SshControl(HOSTS, run=FakeRun())
     with pytest.raises(ValueError):

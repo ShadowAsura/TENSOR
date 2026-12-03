@@ -280,7 +280,10 @@ def new_client() -> httpx.Client:
     connections after a few seconds, and over a real network a request that
     reuses one just as it closes fails with "Server disconnected".
     """
-    return httpx.Client(timeout=5, limits=httpx.Limits(max_keepalive_connections=0))
+    headers = {}
+    if token := os.environ.get("TORCH_AUTH_TOKEN"):
+        headers["Authorization"] = f"Bearer {token}"
+    return httpx.Client(timeout=5, limits=httpx.Limits(max_keepalive_connections=0), headers=headers)
 
 
 def fail(message: str) -> None:

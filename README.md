@@ -308,11 +308,13 @@ worked examples.
 
 `deploy/` has one cluster config and one Compose file for every design;
 `TORCH_DESIGN` picks the design. Every node is its own container, built
-from one image. Published ports bind to 127.0.0.1 only, because the HTTP API
-has no authentication.
+from one image. Published ports bind to 127.0.0.1 only. The HTTP API uses a
+shared bearer token: generate one in `TORCH_AUTH_TOKEN` before starting the
+cluster; the same environment variable lets the demo authenticate. If the token contains shell-special characters such as `$`, quote it when exporting it.
 
 ```sh
 export TORCH_DESIGN=gossip
+export TORCH_AUTH_TOKEN=$(openssl rand -hex 32)
 docker compose -f deploy/compose.yaml up --build -d
 python -m deploy.demo --cluster deploy/cluster.json --design $TORCH_DESIGN --trace trace.tsv
 docker compose -f deploy/compose.yaml down
@@ -373,13 +375,23 @@ Each node serves `GET /health`, `POST /messages` (node-to-node),
 `POST /jobs`, `GET /jobs` (jobs its scheduler holds), `GET /status`,
 `GET /observations`, `GET /metrics` (including its membership view) and
 `POST /leave` (leave gracefully; stopping the process does the same), and with `--allow-fault-injection`
-(set in compose.yaml for the demo) `PUT /faults`. To run a node outside
-Docker:
+(set in compose.yaml for the demo) `PUT /faults`. Every endpoint except
+`GET /health` requires `Authorization: Bearer $TORCH_AUTH_TOKEN`; node-to-node
+`/messages` requests carry the same token. Tokens are compared in constant
+time, are read from the environment rather than cluster files, and are never
+written to metrics or observations. Plain HTTP still does not encrypt traffic,
+so use this inside a trusted/private network or behind TLS.
+
+To run a node outside Docker:
 
 ```sh
+export TORCH_AUTH_TOKEN=$(openssl rand -hex 32)
 cargo run --release --manifest-path torchsched/Cargo.toml --bin torch-node -- \
     --cluster deploy/cluster.json --design gossip --node t4-1 --port 8000
 ```
+
+`torch-node` refuses to serve without a token unless given the explicit
+`--allow-insecure-no-auth` escape hatch for local tests.
 
 This is also what the Docker image runs (see
 [torchsched/README.md](torchsched/README.md)).

@@ -106,7 +106,13 @@ impl Cluster {
             urls,
             runtimes: BTreeMap::new(),
             servers: Vec::new(),
-            client: reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap(),
+            client: {
+                let mut headers = reqwest::header::HeaderMap::new();
+                if let Some(token) = &setup.options.auth_token {
+                    headers.insert(reqwest::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+                }
+                reqwest::Client::builder().timeout(Duration::from_secs(5)).default_headers(headers).build().unwrap()
+            },
         };
         let setup = std::sync::Arc::new(setup);
         for (id, listener) in listeners {
@@ -202,6 +208,37 @@ impl Cluster {
 
 async fn sleep(seconds: f64) {
     tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bearer_token_protects_the_http_api_and_node_messages() {
+    let mut setup = Setup::default();
+    setup.options.auth_token = Some("$2a$10$abcdefghijklmnopqrstuu9Qn1fMwDYWC/M4/MaPAj6qJUkJ/BCW".into());
+    let cluster = Cluster::start(centralized(), setup).await;
+    let unauthenticated = reqwest::Client::new();
+
+    let health = unauthenticated.get(format!("{}/health", cluster.url("coordinator"))).send().await.unwrap();
+    assert!(health.status().is_success(), "health stays available to orchestration");
+    for path in ["/metrics", "/jobs", "/status", "/observations"] {
+        let response = unauthenticated.get(format!("{}{path}", cluster.url("coordinator"))).send().await.unwrap();
+        assert_eq!(response.status(), 401, "{path} without a token");
+    }
+    let missing = unauthenticated.post(format!("{}/jobs", cluster.url("coordinator"))).json(&simple_job("j0")).send().await.unwrap();
+    assert_eq!(missing.status(), 401);
+    let wrong = unauthenticated
+        .post(format!("{}/jobs", cluster.url("coordinator")))
+        .bearer_auth("wrong-token-012345")
+        .json(&simple_job("j0"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401);
+
+    // The cluster test client carries the configured bearer token, and the
+    // runtime adds the same token to node-to-node /messages requests.
+    assert_eq!(cluster.submit("coordinator", &simple_job("j0")).await, 202);
+    cluster.wait_for_completions(1).await;
+    cluster.stop();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

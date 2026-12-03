@@ -3,6 +3,7 @@
 # One worker per GPU type (T4, A10G, L40S, A100, H100, B200), 8 GPUs each.
 #
 #   export TORCH_DESIGN=gossip            # or periodic, sampling
+#   export TORCH_AUTH_TOKEN=$(openssl rand -hex 32)
 #   docker compose -f deploy/compose.yaml up --build -d
 #   python -m deploy.demo --cluster deploy/cluster.json --design $TORCH_DESIGN --trace trace.tsv
 #   docker compose -f deploy/compose.yaml down
@@ -61,6 +62,8 @@ x-node: &node
     # The demo's scenarios drop messages through PUT /faults. Ports bind to
     # 127.0.0.1 only, but drop this flag for anything beyond a local demo.
     - --allow-fault-injection
+  environment:
+    TORCH_AUTH_TOKEN: ${TORCH_AUTH_TOKEN:?set TORCH_AUTH_TOKEN to a long random token}
   healthcheck:
     test: ["CMD", "torch-node", "--healthcheck", "--port=8000"]
     interval: 2s
