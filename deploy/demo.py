@@ -321,12 +321,16 @@ def counters(client: httpx.Client, url: str) -> dict[str, Counter]:
     One node's messages sent, bytes sent, send failures and injected drops,
     by kind.
     """
-    metrics = client.get(f"{url}/metrics").json()
+    response = client.get(f"{url}/metrics")
+    response.raise_for_status()
+    metrics = response.json()
     return {key: Counter(metrics[key]) for key in COUNTERS}
 
 
 def node_observations(client: httpx.Client, url: str) -> list[dict]:
-    return client.get(f"{url}/observations").json()["observations"]
+    response = client.get(f"{url}/observations")
+    response.raise_for_status()
+    return response.json()["observations"]
 
 
 class ScenarioRunner:
