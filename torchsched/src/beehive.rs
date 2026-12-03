@@ -223,7 +223,7 @@ impl Hooks for BeeHooks {
         if self.attempt.is_some() || !st.dirty {
             return;
         }
-        let first = st.pending_ids().into_iter().find(|id| !self.blocked.contains(id));
+        let first = st.pending().find(|id| !self.blocked.contains(id));
         let Some(job_id) = first else {
             st.dirty = false;
             return;
@@ -241,22 +241,22 @@ impl Hooks for BeeHooks {
 
     fn on_track(&mut self, st: &mut State, job_id: JobId) {
         self.arrived.insert(job_id, st.now);
-        self.blocked.shift_remove(&job_id);
+        self.blocked.swap_remove(&job_id);
     }
 
     fn retry_job(&mut self, st: &mut State, job_id: JobId) -> bool {
         if self.route_pending.contains(&job_id) {
             return false;
         }
-        self.blocked.shift_remove(&job_id);
+        self.blocked.swap_remove(&job_id);
         self.arrived.insert(job_id, st.now);
         true
     }
 
     fn on_job_removed(&mut self, _st: &mut State, job_id: JobId, out: &mut Vec<Action>) {
         self.arrived.remove(&job_id);
-        self.blocked.shift_remove(&job_id);
-        if self.route_pending.shift_remove(&job_id) {
+        self.blocked.swap_remove(&job_id);
+        if self.route_pending.swap_remove(&job_id) {
             out.push(Action::cancel_timer(route_key(job_id)));
         }
     }
@@ -512,7 +512,7 @@ impl BeehiveScheduler {
 
     fn route(&mut self, job_id: JobId, ctx: &Ctx<'_>, out: &mut Vec<Action>) {
         let Scheduler { st, hooks } = &mut self.inner;
-        hooks.route_pending.shift_remove(&job_id);
+        hooks.route_pending.swap_remove(&job_id);
         let ok = st.jobs.get(&job_id).map_or(false, |t| t.phase == Phase::Pending);
         if !hooks.blocked.contains(&job_id) || !ok {
             return;
@@ -531,7 +531,7 @@ impl BeehiveScheduler {
             st.jobs.get_mut(&job_id).expect("checked above").lap_over = true;
             return;
         };
-        hooks.blocked.shift_remove(&job_id);
+        hooks.blocked.swap_remove(&job_id);
         st.set_phase(job_id, Phase::Forwarding);
         let handoff = st.new_id();
         let t = st.jobs.get_mut(&job_id).unwrap();

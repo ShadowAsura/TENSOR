@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use crate::interfaces::PlacementPolicy;
-use crate::placement::first_fit::{requirements, JobKey};
+use crate::placement::first_fit::{total_free, Requirements};
 use crate::types::ids::NodeId;
 use crate::types::{Assignment, Job, Status};
 use crate::util::{FxMap, FxSet, Rng};
@@ -35,13 +35,16 @@ impl PlacementPolicy for RandomFit {
     fn plan(&mut self, pending: &[Arc<Job>], candidates: &[Arc<Status>], _now: f64) -> Vec<Assignment> {
         let mut free: FxMap<NodeId, Vec<u32>> =
             candidates.iter().map(|s| (s.node_id(), s.free_gpus.clone())).collect();
-        let mut unplaceable: FxSet<JobKey> = FxSet::default();
+        let mut unplaceable: FxSet<Requirements> = FxSet::default();
         let mut assignments = Vec::new();
         // each eligible node once: (node, its first fitting group, GPUs taken)
         let mut eligible: Vec<(NodeId, usize, u32)> = Vec::new();
+        let mut left = total_free(candidates);
         for job in pending {
-            let key = requirements(job);
-            if unplaceable.contains(&key) {
+            if left == 0 {
+                break;
+            }
+            if unplaceable.contains(&Requirements(job)) {
                 continue;
             }
             eligible.clear();
@@ -54,11 +57,12 @@ impl PlacementPolicy for RandomFit {
                 eligible.extend(fitting);
             }
             if eligible.is_empty() {
-                unplaceable.insert(key);
+                unplaceable.insert(Requirements(job));
                 continue;
             }
             let (node_id, group, need) = *self.rng.choice(&eligible);
             free.get_mut(&node_id).unwrap()[group] -= need;
+            left -= need as u64;
             assignments.push(Assignment { job_id: job.job_id, node_id, group });
         }
         assignments

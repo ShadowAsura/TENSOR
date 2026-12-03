@@ -1,11 +1,12 @@
 //! First-fit placement, with or without backfilling.
 
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::interfaces::PlacementPolicy;
 use crate::types::ids::{GpuType, NodeId};
 use crate::types::{Assignment, Job, Status};
-use crate::util::{FxMap, FxSet};
+use crate::util::{hash_combine, FxMap, FxSet};
 
 /// Place jobs in queue order on the first GPU group with room.
 ///
@@ -38,13 +39,45 @@ impl FirstFit {
     }
 }
 
-pub(super) type JobKey = (u32, u64, Vec<(GpuType, u32)>);
+/// A job as far as where it can go: its GPU count, VRAM floor, and the types
+/// it runs on with the GPUs it takes on each. Two jobs with equal
+/// `Requirements` fit the same groups. Borrows the job, so a policy can key
+/// every queued job without allocating.
+#[derive(Clone, Copy)]
+pub(super) struct Requirements<'a>(pub(super) &'a Job);
 
-/// What decides whether a job fits somewhere.
-pub(super) fn requirements(job: &Job) -> JobKey {
-    let mut types: Vec<(GpuType, u32)> = job.runtime_by_gpu.iter().map(|(t, _)| (*t, job.gpus_on(*t))).collect();
-    types.sort();
-    (job.gpu_count, job.min_vram_gb.to_bits(), types)
+impl Requirements<'_> {
+    fn types(&self) -> impl Iterator<Item = (GpuType, u32)> + '_ {
+        self.0.runtime_by_gpu.iter().map(|(t, _)| (*t, self.0.gpus_on(*t)))
+    }
+}
+
+impl PartialEq for Requirements<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        let (a, b) = (self.0, other.0);
+        a.gpu_count == b.gpu_count
+            && a.min_vram_gb.to_bits() == b.min_vram_gb.to_bits()
+            && a.runtime_by_gpu.len() == b.runtime_by_gpu.len()
+            && self.types().all(|(t, n)| b.runtime_on(t).is_some() && b.gpus_on(t) == n)
+    }
+}
+
+impl Eq for Requirements<'_> {}
+
+impl Hash for Requirements<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.gpu_count.hash(state);
+        self.0.min_vram_gb.to_bits().hash(state);
+        // a sum, so the order the types are listed in does not matter
+        let types = self.types().map(|(t, n)| hash_combine(t.0 as u64, n as u64));
+        types.fold(0u64, u64::wrapping_add).hash(state);
+    }
+}
+
+/// Free GPUs across all candidates. Every job takes at least one, so once a
+/// plan has used them all up no later job can be placed.
+pub(super) fn total_free(candidates: &[Arc<Status>]) -> u64 {
+    candidates.iter().flat_map(|s| s.free_gpus.iter()).map(|&free| free as u64).sum()
 }
 
 impl PlacementPolicy for FirstFit {
@@ -63,23 +96,26 @@ impl PlacementPolicy for FirstFit {
         }
         // Free GPUs only shrink during a plan, so a job that fits nowhere
         // stops any later job with the same requirements from scanning too.
-        let mut unplaceable: FxSet<JobKey> = FxSet::default();
+        let mut unplaceable: FxSet<Requirements> = FxSet::default();
         let mut assignments = Vec::new();
+        let mut left = total_free(candidates);
         for job in pending {
-            let key = || requirements(job);
-            let placed = if self.backfill && unplaceable.contains(&key()) {
-                None
-            } else {
-                Self::first_fit(job, candidates, &free)
-            };
+            if left == 0 {
+                break;
+            }
+            if self.backfill && unplaceable.contains(&Requirements(job)) {
+                continue;
+            }
+            let placed = Self::first_fit(job, candidates, &free);
             match placed {
                 Some((a, need)) => {
                     free.get_mut(&a.node_id).unwrap()[a.group] -= need;
                     assignments.push(a);
+                    left -= need as u64;
                 }
                 None if !self.backfill => break,
                 None => {
-                    unplaceable.insert(key());
+                    unplaceable.insert(Requirements(job));
                 }
             }
         }
@@ -116,6 +152,26 @@ mod tests {
 
     fn names(plan: &[Assignment]) -> Vec<(&'static str, &'static str, usize)> {
         plan.iter().map(|a| (a.job_id.name(), a.node_id.name(), a.group)).collect()
+    }
+
+    #[test]
+    fn requirements_ignore_names_runtimes_and_type_order() {
+        let base = job("a", 2, 40.0, &[("A", 1.0), ("B", 2.0)]);
+        let same = job("b", 2, 40.0, &[("B", 9.0), ("A", 9.0)]);
+        let mut seen: FxSet<Requirements> = FxSet::default();
+        seen.insert(Requirements(&base));
+        assert!(seen.contains(&Requirements(&same)));
+        let mut split = (*base).clone();
+        split.gpus_by_type = vec![(GpuType::new("B"), 4)];
+        for other in [
+            job("c", 1, 40.0, &[("A", 1.0), ("B", 2.0)]),
+            job("d", 2, 80.0, &[("A", 1.0), ("B", 2.0)]),
+            job("e", 2, 40.0, &[("A", 1.0)]),
+            job("f", 2, 40.0, &[("A", 1.0), ("C", 2.0)]),
+            Arc::new(split),
+        ] {
+            assert!(!seen.contains(&Requirements(&other)), "{other:?}");
+        }
     }
 
     #[test]

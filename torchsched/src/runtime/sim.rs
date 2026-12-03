@@ -426,7 +426,7 @@ impl Simulator {
                 }
                 if let Some(s) = &self.nodes[&node_id].scheduler {
                     for job_id in s.owned_jobs() {
-                        if self.unfinished.shift_remove(&job_id) {
+                        if self.unfinished.swap_remove(&job_id) {
                             self.result.lost_jobs.insert(job_id);
                         }
                     }
@@ -443,7 +443,7 @@ impl Simulator {
         match event {
             Event::Received { msg, .. } => self.result.dropped.add(msg.kind(), 1),
             Event::JobSubmitted(job) => {
-                if self.unfinished.shift_remove(&job.job_id) {
+                if self.unfinished.swap_remove(&job.job_id) {
                     self.result.lost_jobs.insert(job.job_id);
                 }
             }
@@ -509,7 +509,7 @@ impl Simulator {
                 }
                 Action::Observe(metric) => {
                     if let Metric::JobCompleted { job_id, .. } | Metric::JobFailed { job_id, .. } = &metric {
-                        self.unfinished.shift_remove(job_id);
+                        self.unfinished.swap_remove(job_id);
                         self.result.lost_jobs.shift_remove(job_id);
                     }
                     self.result.observations.push(Observation { time: self.now, node_id, metric });

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::interfaces::PlacementPolicy;
-use crate::placement::first_fit::{requirements, JobKey};
+use crate::placement::first_fit::{total_free, Requirements};
 use crate::types::ids::NodeId;
 use crate::types::{Assignment, Job, Status};
 use crate::util::{FxMap, FxSet};
@@ -21,11 +21,14 @@ impl PlacementPolicy for FastestFit {
     fn plan(&mut self, pending: &[Arc<Job>], candidates: &[Arc<Status>], _now: f64) -> Vec<Assignment> {
         let mut free: FxMap<NodeId, Vec<u32>> =
             candidates.iter().map(|s| (s.node_id(), s.free_gpus.clone())).collect();
-        let mut unplaceable: FxSet<JobKey> = FxSet::default();
+        let mut unplaceable: FxSet<Requirements> = FxSet::default();
         let mut assignments = Vec::new();
+        let mut left = total_free(candidates);
         for job in pending {
-            let key = requirements(job);
-            if unplaceable.contains(&key) {
+            if left == 0 {
+                break;
+            }
+            if unplaceable.contains(&Requirements(job)) {
                 continue;
             }
             // (runtime, GPUs taken, where)
@@ -48,9 +51,10 @@ impl PlacementPolicy for FastestFit {
                 Some((_, need, a)) => {
                     free.get_mut(&a.node_id).unwrap()[a.group] -= need;
                     assignments.push(a);
+                    left -= need as u64;
                 }
                 None => {
-                    unplaceable.insert(key);
+                    unplaceable.insert(Requirements(job));
                 }
             }
         }
