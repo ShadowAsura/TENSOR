@@ -281,7 +281,9 @@ def new_client() -> httpx.Client:
     reuses one just as it closes fails with "Server disconnected".
     """
     headers = {}
-    if token := os.environ.get("TORCH_AUTH_TOKEN"):
+    # The demo injects faults and makes nodes leave, which takes the admin
+    # token on clusters that have one.
+    if token := os.environ.get("TORCH_ADMIN_TOKEN") or os.environ.get("TORCH_AUTH_TOKEN"):
         headers["Authorization"] = f"Bearer {token}"
     return httpx.Client(timeout=5, limits=httpx.Limits(max_keepalive_connections=0), headers=headers)
 

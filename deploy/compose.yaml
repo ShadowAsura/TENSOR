@@ -64,6 +64,7 @@ x-node: &node
     - --allow-fault-injection
   environment:
     TORCH_AUTH_TOKEN: ${TORCH_AUTH_TOKEN:?set TORCH_AUTH_TOKEN to a long random token}
+    TORCH_ADMIN_TOKEN: ${TORCH_ADMIN_TOKEN:-}
   healthcheck:
     test: ["CMD", "torch-node", "--healthcheck", "--port=8000"]
     interval: 2s

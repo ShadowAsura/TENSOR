@@ -138,6 +138,7 @@ class SshControl:
         execution_scale: float = 1.0,
         fault_injection: bool = True,
         auth_token: str | None = None,
+        admin_token: str | None = None,
     ) -> None:
         """
         Replace the containers on every VM: `nodes` run `design`, and every
@@ -147,6 +148,9 @@ class SshControl:
         unknown = running - set(self.hosts)
         if unknown:
             raise ValueError(f"no ssh host for {sorted(unknown)}")
+
+        tokens = {"TORCH_AUTH_TOKEN": auth_token, "TORCH_ADMIN_TOKEN": admin_token}
+        environment = "".join(f"{name}={value}\n" for name, value in tokens.items() if value)
 
         def start(node: str) -> None:
             if node in running:
@@ -159,9 +163,9 @@ class SshControl:
                         membership=membership,
                         execution_scale=execution_scale,
                         fault_injection=fault_injection,
-                        auth=bool(auth_token),
+                        auth=bool(environment),
                     ),
-                    stdin=f"TORCH_AUTH_TOKEN={auth_token}\n" if auth_token else None,
+                    stdin=environment or None,
                 )
             else:
                 self.stop_node(node)
@@ -261,6 +265,16 @@ def main(argv: Sequence[str] | None = None) -> None:
             parser.error("set TORCH_AUTH_TOKEN to the cluster's bearer token before launch")
         if len(auth_token) < 16 or any(c.isspace() for c in auth_token):
             parser.error("TORCH_AUTH_TOKEN must be at least 16 characters and contain no whitespace")
+        admin_token = os.environ.get("TORCH_ADMIN_TOKEN")
+        if config.get("public_api") and not admin_token:
+            parser.error("this cluster's API is public: set TORCH_ADMIN_TOKEN before launch")
+        if admin_token and (
+            len(admin_token) < 16 or any(c.isspace() for c in admin_token) or admin_token == auth_token
+        ):
+            parser.error(
+                "TORCH_ADMIN_TOKEN must be at least 16 characters, contain no whitespace "
+                "and differ from TORCH_AUTH_TOKEN"
+            )
         if not args.no_wait:
             control.wait_ready()
         nodes = nodes_to_run(config, args.design)
@@ -272,6 +286,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             execution_scale=args.execution_scale,
             fault_injection=not args.no_fault_injection,
             auth_token=auth_token,
+            admin_token=admin_token,
         )
         print(f"launched {args.design} on {len(nodes)} nodes")
     elif args.command == "stop":

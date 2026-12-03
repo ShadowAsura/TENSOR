@@ -97,6 +97,29 @@ def test_launch_sends_the_bearer_token_on_stdin_only():
     assert not any("0123456789abcdef" in argument for call in run.calls for argument in call)
 
 
+def test_launch_sends_the_admin_token_on_stdin_too():
+    run = FakeRun()
+    SshControl({"w1": "h"}, run=run).launch(
+        ["w1"],
+        image="i",
+        design="gossip",
+        auth_token="0123456789abcdef",
+        admin_token="fedcba9876543210",
+    )
+    assert run.inputs == {"h": "TORCH_AUTH_TOKEN=0123456789abcdef\nTORCH_ADMIN_TOKEN=fedcba9876543210\n"}
+    assert not any("fedcba9876543210" in argument for call in run.calls for argument in call)
+
+
+def test_a_public_cluster_does_not_launch_without_an_admin_token(tmp_path, monkeypatch, capsys):
+    config = tmp_path / "cluster.json"
+    config.write_text(json.dumps({"ssh": {"w1": "h"}, "public_api": True}))
+    monkeypatch.setenv("TORCH_AUTH_TOKEN", "0123456789abcdef")
+    monkeypatch.delenv("TORCH_ADMIN_TOKEN", raising=False)
+    with pytest.raises(SystemExit):
+        main(["--config", str(config), "launch", "--design", "gossip"])
+    assert "set TORCH_ADMIN_TOKEN" in capsys.readouterr().err
+
+
 def test_launch_timeout_is_reported_without_the_command():
     def run(command, **options):
         raise subprocess.TimeoutExpired(command, 120)

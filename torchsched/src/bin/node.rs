@@ -107,7 +107,13 @@ async fn run(args: Args) -> Result<(), String> {
     if auth_token.is_some() && args.allow_insecure_no_auth {
         return Err("--allow-insecure-no-auth conflicts with an auth token".into());
     }
+    // Environment only, so that it never shows up in process arguments.
+    let admin_token = std::env::var("TORCH_ADMIN_TOKEN").ok().filter(|token| !token.is_empty());
+    if admin_token.is_some() && args.allow_insecure_no_auth {
+        return Err("--allow-insecure-no-auth conflicts with an admin token".into());
+    }
     let options = Options {
+        admin_token,
         execution_scale: args.execution_scale,
         fault_injection: args.allow_fault_injection,
         leave_grace: args.leave_grace,
