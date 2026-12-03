@@ -144,10 +144,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="seconds a node is busy handling a message from another node or a "
         "submitted job (default 0.0003, measured on AWS; 0 for none)")
     add("--service-status", type=float,
-        help="extra seconds per status record an event carries or scans "
+        help="extra seconds per status record a received message carries "
         "(default 0.000005, measured on AWS; 0 for none)")
-    add("--service-check", type=float,
-        help="seconds per candidate a node examines while scheduling")
     add("--forward-hold", type=float,
         help="seconds a node keeps a job it cannot place before forwarding it")
     add("--forward-jitter", type=float,

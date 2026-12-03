@@ -78,6 +78,8 @@ pub struct SimResult {
     pub undeliverable: u64,
     /// Seconds each node spent handling events, under a `ServiceModel`.
     pub busy_seconds: OrdMap<NodeId, f64>,
+    /// The part of `busy_seconds` that falls inside `Simulator::busy_window`.
+    pub window_busy_seconds: OrdMap<NodeId, f64>,
     /// Network messages dropped by loss/partition or a down receiver.
     pub dropped: KindCounter,
     /// Jobs lost with a crashed scheduler (or submitted to a down node),
@@ -85,39 +87,38 @@ pub struct SimResult {
     pub lost_jobs: OrdSet<JobId>,
 }
 
-/// How long a node is busy handling one event, in seconds. A request that
+/// How long a node is busy handling one event, in seconds: a request that
 /// arrives over the network (a message from another node, or a submitted job)
 /// takes `per_event`, plus `per_status` for every `Status` record it carries.
-/// Scheduling takes `per_check` for every time the node examined a candidate
-/// while handling the event. A node's timers and messages to itself stay in
-/// process (as in the HTTP runtime), so they pay for scheduling only, though
-/// they still wait their turn on a busy node: events are handled first come,
-/// first served.
+/// A node's timers and messages to itself stay in process (as in the HTTP
+/// runtime) and cost nothing, though they still wait their turn on a busy node.
+/// Scheduling itself is not charged.
 #[derive(Clone, Copy, Debug)]
 pub struct ServiceModel {
     pub per_event: f64,
     pub per_status: f64,
-    pub per_check: f64,
 }
 
 impl ServiceModel {
     /// Validated constructor (times must be nonnegative).
-    pub fn new(per_event: f64, per_status: f64, per_check: f64) -> Result<ServiceModel, String> {
-        if !(per_event >= 0.0) || !(per_status >= 0.0) || !(per_check >= 0.0) {
+    pub fn new(per_event: f64, per_status: f64) -> Result<ServiceModel, String> {
+        if !(per_event >= 0.0) || !(per_status >= 0.0) {
             return Err("service times must be non-negative".into());
         }
-        Ok(ServiceModel { per_event, per_status, per_check })
+        Ok(ServiceModel { per_event, per_status })
     }
 
-    pub fn cost(&self, node: NodeId, event: &Event, checks: u64) -> f64 {
+    pub fn cost(&self, node: NodeId, event: &Event) -> f64 {
         let remote = match event {
             Event::Received { sender, .. } => *sender != node,
             Event::JobSubmitted(_) => true,
             _ => false,
         };
-        let request =
-            if remote { self.per_event + self.per_status * status_count(event) as f64 } else { 0.0 };
-        request + self.per_check * checks as f64
+        if remote {
+            self.per_event + self.per_status * status_count(event) as f64
+        } else {
+            0.0
+        }
     }
 }
 
@@ -184,6 +185,8 @@ pub struct Simulator {
     pub now: f64,
     pub result: SimResult,
     pub service: Option<ServiceModel>,
+    /// Times over which `window_busy_seconds` is totalled (default: always).
+    pub busy_window: (f64, f64),
     loss_rng: Rng,
     pq: BinaryHeap<Queued>,
     seq: u64,
@@ -214,6 +217,7 @@ impl Simulator {
             now: 0.0,
             result: SimResult::default(),
             service,
+            busy_window: (0.0, f64::INFINITY),
             loss_rng: Rng::seeded(seed, &[], "loss"),
             pq: BinaryHeap::new(),
             seq: 0,
@@ -370,16 +374,18 @@ impl Simulator {
         let serviced = self.serviced(&event);
         let mut buf = std::mem::take(&mut self.buf);
         buf.clear();
-        let handler = self.nodes.get_mut(&node).expect("node exists");
-        handler.handle(&event, time, &mut buf);
-        let checks = handler.take_checks();
+        self.nodes.get_mut(&node).expect("node exists").handle(&event, time, &mut buf);
         if serviced {
-            let cost = self.service.unwrap().cost(node, &event, checks);
+            let cost = self.service.unwrap().cost(node, &event);
             if cost > 0.0 {
                 // The node's output leaves when the work is done.
                 self.now = time + cost;
                 self.busy.insert(node, self.now);
                 *self.result.busy_seconds.entry(node).or_insert(0.0) += cost;
+                let inside = self.now.min(self.busy_window.1) - time.max(self.busy_window.0);
+                if inside > 0.0 {
+                    *self.result.window_busy_seconds.entry(node).or_insert(0.0) += inside;
+                }
             }
         }
         self.apply_actions(node, &mut buf);

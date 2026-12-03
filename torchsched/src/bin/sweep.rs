@@ -34,7 +34,7 @@ const USAGE: &str = "usage: torch-sweep --out DIR [options]
   setup: --latency --interval
          --max-staleness --retry-interval --radius --sample-size --cell-size --contacts
          --cell-hops --cell-topology full|ring --inner-radius
-         --forward-hold --forward-jitter --service-event --service-status --service-check --time-limit
+         --forward-hold --forward-jitter --service-event --service-status --time-limit
   --service-event defaults to 0.0003 s and --service-status to 0.000005 s (measured on
   a t3.micro); 0 turns either off";
 
@@ -104,7 +104,6 @@ fn main() {
             "--forward-jitter" => setup.forward_jitter = parse(&flag, v),
             "--service-event" => setup.service_event = parse(&flag, v),
             "--service-status" => setup.service_status = parse(&flag, v),
-            "--service-check" => setup.service_check = parse(&flag, v),
             "--time-limit" => setup.time_limit = parse(&flag, v),
             "--sweep" => {
                 let (name, values) = parse_sweep(v).unwrap_or_else(|e| fail(e));

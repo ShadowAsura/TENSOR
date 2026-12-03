@@ -11,10 +11,7 @@ use crate::util::{FxMap, FxSet};
 /// Backfilling placement that knows GPU speeds: each job in queue order takes,
 /// among the groups with room, the one that runs it fastest (the first such in
 /// candidate order). It never holds a job back for a faster GPU to free up.
-#[derive(Default)]
-pub struct FastestFit {
-    checks: u64,
-}
+pub struct FastestFit;
 
 impl PlacementPolicy for FastestFit {
     fn name(&self) -> &'static str {
@@ -33,7 +30,6 @@ impl PlacementPolicy for FastestFit {
             }
             // (runtime, GPUs taken, where)
             let mut best: Option<(f64, u32, Assignment)> = None;
-            self.checks += candidates.len() as u64;
             for status in candidates {
                 let room = &free[&status.node_id()];
                 for (index, group) in status.spec.gpus.iter().enumerate() {
@@ -60,10 +56,6 @@ impl PlacementPolicy for FastestFit {
         }
         assignments
     }
-
-    fn take_checks(&mut self) -> u64 {
-        std::mem::take(&mut self.checks)
-    }
 }
 
 #[cfg(test)]
@@ -84,7 +76,7 @@ mod tests {
             Arc::new(Job::checked(crate::types::ids::JobId::new(id), 1, 16.0, runtimes).unwrap())
         };
         let candidates = [node("slow-1", "T4"), node("fast", "H100"), node("slow-2", "T4")];
-        let plan = FastestFit::default().plan(&[job("a"), job("b"), job("c"), job("d")], &candidates, 0.0);
+        let plan = FastestFit.plan(&[job("a"), job("b"), job("c"), job("d")], &candidates, 0.0);
         let nodes: Vec<&str> = plan.iter().map(|a| a.node_id.name()).collect();
         assert_eq!(nodes, ["fast", "slow-1", "slow-2"]);
     }

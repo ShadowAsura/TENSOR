@@ -74,11 +74,6 @@ pub trait DisseminationRole: Component {
 pub trait SchedulerRole: Component {
     /// Jobs this scheduler is responsible for and has not finished.
     fn owned_jobs(&self) -> Vec<JobId>;
-    /// Candidates examined while scheduling since the last call (see
-    /// `PlacementPolicy::take_checks`).
-    fn take_checks(&mut self) -> u64 {
-        0
-    }
 }
 
 /// Read-only facts and queries available while a component handles an

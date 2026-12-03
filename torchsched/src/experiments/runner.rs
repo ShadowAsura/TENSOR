@@ -71,7 +71,6 @@ pub fn sweep_parameter(name: &str) -> Option<&'static str> {
         "latency" => "latency",
         "service-event" => "service_event",
         "service-status" => "service_status",
-        "service-check" => "service_check",
         "cell-size" => "cell_size",
         "contacts" => "contacts",
         "cell-hops" => "cell_hops",
@@ -106,7 +105,7 @@ pub fn parameter_applies(parameter: &str, design: &str) -> bool {
         "sample_size" => matches!(design, "sampling" | "cells-sampling"),
         "radius" => matches!(design, "gossip" | "periodic" | "sampling" | "beehive") || is_cell_design(design),
         "forward_hold" | "forward_jitter" => forwarding.contains(&design),
-        "nodes" | "load" | "latency" | "service_event" | "service_status" | "service_check" => {
+        "nodes" | "load" | "latency" | "service_event" | "service_status" => {
             ALL_DESIGNS.contains(&design)
         }
         "cell_size" | "contacts" | "cell_hops" | "inner_radius" => is_cell_design(design),
@@ -156,7 +155,6 @@ pub struct Setup {
     pub forward_jitter: f64,
     pub service_event: f64,
     pub service_status: f64,
-    pub service_check: f64,
     pub time_limit: f64,
 }
 
@@ -186,7 +184,6 @@ impl Default for Setup {
             // Measured on AWS; see "Node service time" in experiments/README.md.
             service_event: 0.0003,
             service_status: 0.000005,
-            service_check: 0.0,
             time_limit: 10_000.0,
         }
     }
@@ -232,10 +229,10 @@ impl Setup {
         if !self.forward_hold.is_finite() || self.forward_hold < 0.0 {
             return Err("forward_hold must be finite and nonnegative".into());
         }
-        if self.service_event < 0.0 || self.service_status < 0.0 || self.service_check < 0.0 {
+        if self.service_event < 0.0 || self.service_status < 0.0 {
             return Err("service times must be nonnegative".into());
         }
-        if !(self.service_event + self.service_status + self.service_check).is_finite() {
+        if !(self.service_event + self.service_status).is_finite() {
             return Err("service times must be finite".into());
         }
         if !(0.0..=1.0).contains(&self.forward_jitter) {
@@ -540,7 +537,6 @@ pub struct Row {
     pub forward_jitter: f64,
     pub service_event: f64,
     pub service_status: f64,
-    pub service_check: f64,
     pub time_limit: f64,
     pub trace_arrivals: String,
     pub parallel_speedup: f64,
@@ -575,7 +571,7 @@ pub struct Row {
 }
 
 /// The columns of `rows.csv` (experiments/stats.py `ROW_FIELDS`).
-pub const ROW_FIELDS: [&str; 56] = [
+pub const ROW_FIELDS: [&str; 55] = [
     "case_index",
     "design",
     "placement",
@@ -604,7 +600,6 @@ pub const ROW_FIELDS: [&str; 56] = [
     "forward_jitter",
     "service_event",
     "service_status",
-    "service_check",
     "time_limit",
     "trace_arrivals",
     "parallel_speedup",
@@ -681,12 +676,8 @@ pub fn rows_to_csv(rows: &[Row]) -> String {
 pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<Row, String> {
     case.setup.validate()?;
     let setup = &case.setup;
-    let service = (setup.service_event != 0.0 || setup.service_status != 0.0 || setup.service_check != 0.0)
-        .then(|| ServiceModel {
-            per_event: setup.service_event,
-            per_status: setup.service_status,
-            per_check: setup.service_check,
-        });
+    let service = (setup.service_event != 0.0 || setup.service_status != 0.0)
+        .then(|| ServiceModel { per_event: setup.service_event, per_status: setup.service_status });
     let Built { nodes, joiner } = build_nodes(case, seed)?;
     let mut sim = Simulator::new(nodes, setup.latency, seed, service);
     let replay = setup.replay();
@@ -725,6 +716,7 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
     }
     let last_arrival = workload.last().expect("a workload has jobs").at;
     let full = replay.arrivals == Arrivals::Full;
+    sim.busy_window = (setup.warmup, last_arrival);
     sim.run(Some(setup.time_limit + if full { last_arrival } else { 0.0 }), true);
     let result = &sim.result;
 
@@ -791,8 +783,12 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         utilization = busy / (gpu_capacity as f64 * (to - from));
         throughput = completed.values().filter(|&&t| t >= from && t <= to).count() as f64 / (to - from);
     }
-    let max_node_busy = result.busy_seconds.values().copied().fold(0.0, f64::max) / result.end_time;
-    let mean_node_busy = result.busy_seconds.values().sum::<f64>() / (sim.nodes.len() as f64 * result.end_time);
+    // Over the arrival window only: the drain after the last arrival is nearly
+    // idle and would hide a node that could not keep up.
+    let window = sim.busy_window.1 - sim.busy_window.0;
+    let share = |busy: f64| if window > 0.0 { busy / window } else { 0.0 };
+    let max_node_busy = share(result.window_busy_seconds.values().copied().fold(0.0, f64::max));
+    let mean_node_busy = share(result.window_busy_seconds.values().sum::<f64>() / sim.nodes.len() as f64);
     let sizes: Vec<_> = sim.nodes.values().map(|n| n.state_size()).collect();
     let state: Vec<usize> = sizes.iter().map(|s| s.total()).collect();
     let n = sizes.len() as f64;
@@ -827,7 +823,6 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         forward_jitter: setup.forward_jitter,
         service_event: setup.service_event,
         service_status: setup.service_status,
-        service_check: setup.service_check,
         time_limit: setup.time_limit,
         trace_arrivals: setup.trace_arrivals.clone(),
         parallel_speedup: setup.parallel_speedup,
@@ -878,7 +873,6 @@ pub fn current_value(setup: &Setup, parameter: &str, design: &str) -> f64 {
         "latency" => setup.latency,
         "service_event" => setup.service_event,
         "service_status" => setup.service_status,
-        "service_check" => setup.service_check,
         "cell_size" => setup.cell_size as f64,
         "contacts" => setup.contacts as f64,
         "inner_radius" => setup.inner_radius as f64,
@@ -901,7 +895,6 @@ pub fn vary(setup: &Setup, parameter: &str, value: f64) -> Setup {
         "latency" => s.latency = value,
         "service_event" => s.service_event = value,
         "service_status" => s.service_status = value,
-        "service_check" => s.service_check = value,
         "cell_size" => s.cell_size = value as usize,
         "contacts" => s.contacts = value as usize,
         "cell_hops" => s.cell_hops = Some(value as usize),

@@ -137,7 +137,7 @@ impl PlacementKind {
             PlacementKind::Strict => Box::new(FirstFit::new(false)),
             PlacementKind::Backfill => Box::new(FirstFit::new(true)),
             PlacementKind::Sia => Box::new(SiaPlacement::new()),
-            PlacementKind::Fastest => Box::new(FastestFit::default()),
+            PlacementKind::Fastest => Box::new(FastestFit),
         }
     }
 }

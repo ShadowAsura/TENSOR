@@ -227,25 +227,23 @@ number that does not grow with `nodes`.
 
 Every node has a single-server queue, so that a centralized coordinator does
 not look free at any scale. A message from another node or a submitted job
-takes `--service-event` seconds (default 0.0003), and any event takes
-`--service-status` (default 0.000005) for each `Status` record it carries or
-scans (a pushed or reported status, or each candidate in a lookup reply). Set
-both to 0 to make nodes instantaneous. A node's timers and messages to itself
-stay in process, as in the HTTP runtime, so they cost nothing beyond their
-records, but they still wait in the queue. The coordinator therefore pays for
-every update it ingests and for scanning every worker when it plans, while a
-node with a small neighborhood pays for its neighbors only. Messages a node
-sends leave when its work finishes.
+takes `--service-event` seconds (default 0.0003), plus `--service-status`
+(default 0.000005) for each `Status` record it carries. Set both to 0 to make
+nodes instantaneous. A node's timers and messages to itself stay in process,
+as in the HTTP runtime, so they cost nothing, but they still wait in the
+queue. Messages a node sends leave when its work finishes. Scheduling itself
+is not charged (see below).
 
-The report adds the busiest node's load: the share of the run it spent
-handling events (`mean_max_node_busy`). A value near 100% means a
-bottleneck.
+The report adds the busiest node's load: the share of the arrival period (from
+`--warmup` to the last arrival) it spent handling events
+(`mean_max_node_busy`). A value near 100% means a bottleneck.
 
 **Where the defaults come from.** We measured them on our AWS deployment on
-2026-12-02: one `torch-node` container on a `t3.micro` (2 vCPUs, Xeon
-Platinum 8259CL), receiving `StatusPush` messages from a second VM, each on a
-new TCP connection as between real nodes. The figures are the node process's
-CPU time divided by the messages it received.
+2026-12-02 and 2026-12-03, on `t3.micro` VMs (2 vCPUs, Xeon Platinum 8259CL).
+
+*Messages.* One `torch-node` container received `StatusPush` messages from a
+second VM, each on a new TCP connection as between real nodes. The figures are
+the node process's CPU time divided by the messages it received.
 
 | Records per message | Messages per second | CPU per message |
 | --- | --- | --- |
@@ -258,18 +256,27 @@ CPU time divided by the messages it received.
 | 512 | 100 | 2.85 ms |
 
 A line through the 100 messages per second rows gives 0.32 ms per message
-plus 5.0 microseconds per record. Limits of this measurement:
+plus 5.0 microseconds per record.
 
-* It is one run on one VM type.
+*Why scheduling is not charged.* We also timed the simulator's scheduling on a
+`t3.micro`: about 36 ns for each candidate node or waiting job examined. We
+then charged that, and for the centralized coordinator at 1536 nodes and load
+1.8, where it was busy all the time, scheduling was only 1 to 3% of its busy
+time; receiving messages was the rest. So the simulator leaves it out. This
+slightly favors `centralized`, and the share would grow with larger clusters
+and longer queues. Sia's solver was not measured.
+
+Limits of these measurements:
+
+* Each is from one VM type, and the message costs from one run.
 * Process CPU time leaves out some of the kernel's network handling, so the
-  real cost is somewhat higher.
+  real cost of a message is somewhat higher.
 * Sending also costs CPU (0.16 to 0.19 ms per message sent), which the
   simulator does not charge.
-* Only the cost of receiving records was measured. The same 5 microseconds
-  is assumed for records a node scans.
 
-So also report results at larger values (for example 0.001 and 0.00001) when
-a conclusion depends on them, as comparisons with `centralized` can.
+So also report results at larger values (for example 0.001 and 0.00001 for
+messages) when a conclusion depends on them, as comparisons with
+`centralized` can.
 
 At 100 messages per second and above, the `t3.micro`'s connection tracking
 table filled (`nf_conntrack: table full` in the kernel log) and dropped up to
