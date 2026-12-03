@@ -86,11 +86,20 @@ resource "aws_security_group" "node" {
     cidr_blocks = [var.operator_cidr]
   }
   ingress {
-    description = "node API from the operator"
-    from_port   = 8000
-    to_port     = 8000
+    description = "node API over HTTPS from the operator and API users"
+    from_port   = 8443
+    to_port     = 8443
     protocol    = "tcp"
-    cidr_blocks = [var.operator_cidr]
+    cidr_blocks = concat([var.operator_cidr], var.api_cidrs)
+  }
+  # Let's Encrypt validates from addresses it does not publish. The proxy only
+  # answers its challenges here; nothing on this port reaches a node.
+  ingress {
+    description = "certificate validation"
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
   }
   ingress {
     description = "node API between nodes"
@@ -164,6 +173,7 @@ resource "aws_instance" "node" {
     registry       = split("/", aws_ecr_repository.torch.repository_url)[0]
     image          = "${aws_ecr_repository.torch.repository_url}:latest"
     region         = var.region
+    acme_directory = var.acme_directory
   })
   user_data_replace_on_change = true
 
@@ -185,7 +195,7 @@ resource "local_file" "cluster" {
   directory_permission = "0755"
   content = jsonencode(merge(local.cluster, {
     image     = "${aws_ecr_repository.torch.repository_url}:latest"
-    published = { for id, i in aws_instance.node : id => "http://${i.public_ip}:8000" }
+    published = { for id, i in aws_instance.node : id => "https://${i.public_ip}:8443" }
     ssh       = { for id, i in aws_instance.node : id => "ec2-user@${i.public_ip}" }
   }))
 }
