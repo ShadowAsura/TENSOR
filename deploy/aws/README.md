@@ -36,16 +36,21 @@ performance.
   about six days; Caddy renews them, which needs port 80 to stay open.
 * **Plain HTTP inside.** Nodes talk to each other on port 8000 over private
   addresses, unencrypted. Anything inside the VPC is trusted.
-* **One shared token.** Every request except `/health` needs
-  `TORCH_AUTH_TOKEN`. Generate one before launching (quote it if it contains
-  `$` or other shell-special characters). Anyone who has it can use the whole
-  API, including `/leave`, and `/faults` unless you launch with
-  `--no-fault-injection`. To revoke it, launch again with a new one.
+* **Two tokens.** Every request except `/health` needs one.
+  `TORCH_AUTH_TOKEN` is for users: submit jobs and read status and metrics.
+  `TORCH_ADMIN_TOKEN` also allows `/leave`, `/faults` and `/messages` (which
+  nodes use with each other). Generate both before launching, and give users
+  only the first. Without an admin token, the user token allows everything. To
+  revoke a token, launch again with a new one.
+* **Public access is opt-in.** `-var public_api=true` opens 8443 to everyone,
+  and `launch` then requires the admin token. There is no rate limit, so use it
+  for short demonstrations only. Apply it after launching with both tokens.
 * **Addresses are public.** Certificates are recorded in public transparency
   logs, so expect the nodes' IPs to be discovered. Keep `operator_cidr` and
   `api_cidrs` narrow.
 
-Someone who only uses the API needs their address in `api_cidrs`, the token and
+Someone who only uses the API needs their address in `api_cidrs` (unless the API
+is public), the user token and
 a node's `published` URL from `out/cluster.json`, but no SSH key:
 
 ```sh
@@ -94,6 +99,7 @@ Centralized is the same either way.
 
 ```sh
 export TORCH_AUTH_TOKEN=$(openssl rand -hex 32)
+export TORCH_ADMIN_TOKEN=$(openssl rand -hex 32)
 cd deploy/aws
 terraform init
 terraform apply -var operator_cidr="$(curl -s https://checkip.amazonaws.com)/32" \

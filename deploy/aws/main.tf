@@ -90,7 +90,7 @@ resource "aws_security_group" "node" {
     from_port   = 8443
     to_port     = 8443
     protocol    = "tcp"
-    cidr_blocks = concat([var.operator_cidr], var.api_cidrs)
+    cidr_blocks = var.public_api ? ["0.0.0.0/0"] : concat([var.operator_cidr], var.api_cidrs)
   }
   # Let's Encrypt validates from addresses it does not publish. The proxy only
   # answers its challenges here; nothing on this port reaches a node.
@@ -194,8 +194,9 @@ resource "local_file" "cluster" {
   file_permission      = "0600"
   directory_permission = "0755"
   content = jsonencode(merge(local.cluster, {
-    image     = "${aws_ecr_repository.torch.repository_url}:latest"
-    published = { for id, i in aws_instance.node : id => "https://${i.public_ip}:8443" }
-    ssh       = { for id, i in aws_instance.node : id => "ec2-user@${i.public_ip}" }
+    public_api = var.public_api
+    image      = "${aws_ecr_repository.torch.repository_url}:latest"
+    published  = { for id, i in aws_instance.node : id => "https://${i.public_ip}:8443" }
+    ssh        = { for id, i in aws_instance.node : id => "ec2-user@${i.public_ip}" }
   }))
 }

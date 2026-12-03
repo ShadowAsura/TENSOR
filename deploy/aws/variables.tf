@@ -28,8 +28,18 @@ variable "api_cidrs" {
 
   validation {
     condition     = !contains(var.api_cidrs, "0.0.0.0/0")
-    error_message = "The node API shares one token among all users; list their addresses."
+    error_message = "To open the API to everyone, set public_api = true instead."
   }
+}
+
+variable "public_api" {
+  description = <<-EOT
+    Open the HTTPS API (8443) to the whole internet. The tokens are then its only
+    protection, and `deploy.cloud launch` requires TORCH_ADMIN_TOKEN. SSH stays
+    restricted to `operator_cidr`.
+  EOT
+  type        = bool
+  default     = false
 }
 
 variable "acme_directory" {
