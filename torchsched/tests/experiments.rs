@@ -311,7 +311,18 @@ fn csv_has_the_report_columns_and_json_the_row_names() {
     assert!(header.ends_with("mean_node_statuses,mean_node_directory,max_node_directory"));
     assert_eq!(csv.lines().nth(1).unwrap().split(',').count(), ROW_FIELDS.len());
     let json = row.to_json();
-    for key in ["message_counts", "message_bytes", "lost", "interrupted", "p95_completion_time", "parallel_speedup"] {
+    let ordered = |values: [f64; 7]| values.windows(2).all(|pair| pair[0] <= pair[1]);
+    assert!(ordered([row.min_delay, row.p25_delay, row.p50_delay, row.p75_delay, row.p95_delay, row.p99_delay, row.max_delay]));
+    assert!(ordered([
+        row.min_completion_time,
+        row.p25_completion_time,
+        row.p50_completion_time,
+        row.p75_completion_time,
+        row.p95_completion_time,
+        row.p99_completion_time,
+        row.max_completion_time,
+    ]));
+    for key in ["message_counts", "message_bytes", "lost", "interrupted", "p95_completion_time", "completion_time_long", "parallel_speedup"] {
         assert!(json.get(key).is_some(), "{key}");
     }
 }

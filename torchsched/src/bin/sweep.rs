@@ -35,6 +35,7 @@ const USAGE: &str = "usage: torch-sweep --out DIR [options]
          --max-staleness --retry-interval --radius --sample-size --cell-size --contacts
          --cell-hops --cell-topology full|ring --inner-radius
          --forward-hold --forward-jitter --service-event --service-status --time-limit
+  --forward-hold defaults to 0.1 s; 0 forwards at once
   --service-event defaults to 0.0003 s and --service-status to 0.000005 s (measured on
   a t3.micro); 0 turns either off";
 

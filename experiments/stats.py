@@ -72,9 +72,27 @@ ROW_FIELDS = (
     "lost",
     "interrupted",
     "delay",
+    "min_delay",
+    "p25_delay",
+    "p50_delay",
+    "p75_delay",
     "p95_delay",
+    "p99_delay",
+    "max_delay",
     "completion_time",
+    "min_completion_time",
+    "p25_completion_time",
+    "p50_completion_time",
+    "p75_completion_time",
     "p95_completion_time",
+    "p99_completion_time",
+    "max_completion_time",
+    "delay_short",
+    "delay_medium",
+    "delay_long",
+    "completion_time_short",
+    "completion_time_medium",
+    "completion_time_long",
     "makespan",
     "throughput",
     "utilization",
@@ -99,9 +117,27 @@ SUMMARY_METRICS = (
     "lost",
     "interrupted",
     "delay",
+    "min_delay",
+    "p25_delay",
+    "p50_delay",
+    "p75_delay",
     "p95_delay",
+    "p99_delay",
+    "max_delay",
     "completion_time",
+    "min_completion_time",
+    "p25_completion_time",
+    "p50_completion_time",
+    "p75_completion_time",
     "p95_completion_time",
+    "p99_completion_time",
+    "max_completion_time",
+    "delay_short",
+    "delay_medium",
+    "delay_long",
+    "completion_time_short",
+    "completion_time_medium",
+    "completion_time_long",
     "makespan",
     "throughput",
     "utilization",
@@ -179,7 +215,9 @@ def summarize(rows: Sequence[dict]) -> list[dict]:
         summary = {key: rows_for_case[0][key] for key in CASE_KEYS}
         summary["seeds"] = len(rows_for_case)
         for metric in SUMMARY_METRICS:
-            center, half = confidence_interval([row[metric] for row in rows_for_case])
+            # A length group with no job in a seed has no value there.
+            values = [row[metric] for row in rows_for_case if row[metric] is not None]
+            center, half = confidence_interval(values) if values else (None, None)
             summary[f"mean_{metric}"] = center
             summary[f"{metric}_ci95"] = half
         types = sorted({kind for row in rows_for_case for kind in row["message_counts"]})

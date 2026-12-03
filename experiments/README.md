@@ -154,8 +154,19 @@ still cover the whole run. Without `--warmup` every metric is as before.
 ```sh
 python -m experiments.sweep --out results/load --trace trace.tsv \
     --designs centralized gossip cells-gossip --placement backfill \
-    --load 0.9 --warmup 30 --forward-hold 0.1 --sweep nodes=24,96,384
+    --load 0.9 --warmup 30 --sweep nodes=24,96,384
 ```
+
+### Percentiles and request length
+
+Delay and completion time also have their spread over a run's requests, for
+box plots: `min_*`, `p25_*`, `p50_*`, `p75_*`, `p95_*`, `p99_*` and `max_*`.
+
+`delay_short`, `delay_medium`, `delay_long` and the same for
+`completion_time` are means over the shortest half of the requests, the next
+40% and the longest tenth. A request's length is its runtime on the fastest
+GPU type that can serve it, and the cuts come from all of a seed's requests,
+so every design groups them alike.
 
 ### Paired differences
 
@@ -185,7 +196,7 @@ with the cluster. `latency` can be swept too.
 `--forward-hold SECONDS` makes a node keep a job it cannot place for that
 long before forwarding it (`--forward-jitter` varies it). Without it, an
 unplaceable job circulates continuously, and nearly all messages are
-`ForwardJob` and its ack. The default is 0; use 0.1 for scaling experiments.
+`ForwardJob` and its ack. The default is 0.1; 0 forwards at once.
 
 ### Cell designs: no node holds the whole cluster
 
@@ -201,7 +212,7 @@ are opt-in: the default `--designs` leaves them out.
 python -m experiments.sweep --out results/cells --trace trace.tsv --load 0.9 \
     --designs gossip sampling beehive cells-gossip cells-sampling cells-beehive \
     --placement backfill --membership static --seeds 5 \
-    --forward-hold 0.1 --sweep nodes=24,96,384
+    --sweep nodes=24,96,384
 ```
 
 Inside a cell everyone is a neighbor (`--cell-topology full`, the default),
@@ -302,6 +313,20 @@ second), GPU utilization (busy GPU-seconds over capacity GPU-seconds during
 the makespan), rejected reservations, network messages and encoded traffic
 bytes. Percentile columns add p95 delay and completion time. Runs are
 deterministic: the same code and arguments produce the same metrics.
+
+## `report_data.py`
+
+The data behind the report, all with SWIM: tune every configuration at 400 and
+1600 nodes (5 seeds), pick each family's lowest mean completion time, score the
+picks on 30 new seeds, repeat the peer picks with nodes crashing and returning,
+and run the 1600-node picks at 3200 nodes. Its docstring has the stages and
+output files. Build the release binary first; the run keeps its own copy, with
+the commit and any uncommitted changes in `build.txt`.
+
+```sh
+python -m experiments.report_data results/report_data --trace trace.tsv
+python -m experiments.report_data results/report_data --collect
+```
 
 ## `compare_cloud.py`
 

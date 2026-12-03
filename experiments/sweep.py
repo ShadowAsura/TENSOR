@@ -147,7 +147,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="extra seconds per status record a received message carries "
         "(default 0.000005, measured on AWS; 0 for none)")
     add("--forward-hold", type=float,
-        help="seconds a node keeps a job it cannot place before forwarding it")
+        help="seconds a node keeps a job it cannot place before forwarding it "
+        "(default 0.1; 0 for none)")
     add("--forward-jitter", type=float,
         help="fraction (0-1) by which each hold varies, uniformly")
     add("--time-limit", type=float)

@@ -19,7 +19,7 @@ use crate::runtime::sim::{ServiceModel, Simulator};
 use crate::topology;
 use crate::types::{GpuGroup, NodeSpec};
 use crate::util::{FxMap, FxSet};
-use crate::workloads::{ingress_order, load_trace, Arrivals, Replay, FLEET, FLEET_NODE_GPUS};
+use crate::workloads::{ingress_order, load_trace, Arrivals, Replay, Submission, FLEET, FLEET_NODE_GPUS};
 
 pub const DESIGNS: [&str; 6] = ["centralized", "global-gossip", "gossip", "periodic", "sampling", "beehive"];
 /// Each runs its base design (the name after "cells-") inside linked cells.
@@ -179,7 +179,7 @@ impl Default for Setup {
             cell_hops: None,
             cell_topology: "full".into(),
             inner_radius: 1,
-            forward_hold: 0.0,
+            forward_hold: 0.1,
             forward_jitter: 0.0,
             // Measured on AWS; see "Node service time" in experiments/README.md.
             service_event: 0.0003,
@@ -546,9 +546,29 @@ pub struct Row {
     /// Completed jobs the delay and completion times cover.
     pub measured: usize,
     pub delay: f64,
+    pub min_delay: f64,
+    pub p25_delay: f64,
+    pub p50_delay: f64,
+    pub p75_delay: f64,
     pub p95_delay: f64,
+    pub p99_delay: f64,
+    pub max_delay: f64,
     pub completion_time: f64,
+    pub min_completion_time: f64,
+    pub p25_completion_time: f64,
+    pub p50_completion_time: f64,
+    pub p75_completion_time: f64,
     pub p95_completion_time: f64,
+    pub p99_completion_time: f64,
+    pub max_completion_time: f64,
+    /// Means by request length (see [`length_groups`]); None for a group with
+    /// no measured job.
+    pub delay_short: Option<f64>,
+    pub delay_medium: Option<f64>,
+    pub delay_long: Option<f64>,
+    pub completion_time_short: Option<f64>,
+    pub completion_time_medium: Option<f64>,
+    pub completion_time_long: Option<f64>,
     pub makespan: f64,
     pub throughput: f64,
     pub utilization: f64,
@@ -573,7 +593,7 @@ pub struct Row {
 }
 
 /// The columns of `rows.csv` (experiments/stats.py `ROW_FIELDS`).
-pub const ROW_FIELDS: [&str; 55] = [
+pub const ROW_FIELDS: [&str; 73] = [
     "case_index",
     "design",
     "placement",
@@ -610,9 +630,27 @@ pub const ROW_FIELDS: [&str; 55] = [
     "lost",
     "interrupted",
     "delay",
+    "min_delay",
+    "p25_delay",
+    "p50_delay",
+    "p75_delay",
     "p95_delay",
+    "p99_delay",
+    "max_delay",
     "completion_time",
+    "min_completion_time",
+    "p25_completion_time",
+    "p50_completion_time",
+    "p75_completion_time",
     "p95_completion_time",
+    "p99_completion_time",
+    "max_completion_time",
+    "delay_short",
+    "delay_medium",
+    "delay_long",
+    "completion_time_short",
+    "completion_time_medium",
+    "completion_time_long",
     "makespan",
     "throughput",
     "utilization",
@@ -667,6 +705,21 @@ pub fn rows_to_csv(rows: &[Row]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Each job's length group: 0 (short, the shortest half), 1 (medium, up to the
+/// 90th percentile) or 2 (long, the top tenth). A job's length is its runtime
+/// on the fastest GPU type that can serve it. The cuts come from the whole
+/// workload, so every design run on a seed groups its jobs alike.
+fn length_groups(workload: &[Submission]) -> FxMap<JobId, usize> {
+    let length = |s: &Submission| s.job.runtime_by_gpu.iter().map(|&(_, t)| t).fold(f64::INFINITY, f64::min);
+    let lengths: Vec<f64> = workload.iter().map(length).collect();
+    let (half, tail) = (percentile(&lengths, 50.0), percentile(&lengths, 90.0));
+    workload
+        .iter()
+        .zip(&lengths)
+        .map(|(s, &t)| (s.job.job_id, usize::from(t > half) + usize::from(t > tail)))
+        .collect()
 }
 
 /// Run one seeded workload once and return flat metrics plus traffic by type.
@@ -762,6 +815,15 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
     // To when the job first ran, not when its scheduler heard that it had.
     let delays: Vec<f64> = measured.iter().map(|j| result.first_starts[j] - arrivals[j]).collect();
     let completion_times: Vec<f64> = measured.iter().map(|j| completed[j] - arrivals[j]).collect();
+    let groups = length_groups(&workload);
+    let by_length = |values: &[f64]| -> [Option<f64>; 3] {
+        std::array::from_fn(|group| {
+            let of: Vec<f64> = measured.iter().zip(values).filter(|(j, _)| groups[j] == group).map(|(_, &v)| v).collect();
+            (!of.is_empty()).then(|| mean(&of))
+        })
+    };
+    let [delay_short, delay_medium, delay_long] = by_length(&delays);
+    let [completion_time_short, completion_time_medium, completion_time_long] = by_length(&completion_times);
     let first_arrival = kept.iter().map(|j| arrivals[j]).fold(f64::INFINITY, f64::min);
     let makespan = result.end_time - first_arrival;
     let busy_gpu_seconds: f64 = result.executions.iter().map(|e| e.gpu_count as f64 * (e.end - e.start)).sum();
@@ -828,9 +890,27 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
         completed: completed.len(),
         measured: measured.len(),
         delay: mean(&delays),
+        min_delay: percentile(&delays, 0.0),
+        p25_delay: percentile(&delays, 25.0),
+        p50_delay: percentile(&delays, 50.0),
+        p75_delay: percentile(&delays, 75.0),
         p95_delay: percentile(&delays, 95.0),
+        p99_delay: percentile(&delays, 99.0),
+        max_delay: percentile(&delays, 100.0),
         completion_time: mean(&completion_times),
+        min_completion_time: percentile(&completion_times, 0.0),
+        p25_completion_time: percentile(&completion_times, 25.0),
+        p50_completion_time: percentile(&completion_times, 50.0),
+        p75_completion_time: percentile(&completion_times, 75.0),
         p95_completion_time: percentile(&completion_times, 95.0),
+        p99_completion_time: percentile(&completion_times, 99.0),
+        max_completion_time: percentile(&completion_times, 100.0),
+        delay_short,
+        delay_medium,
+        delay_long,
+        completion_time_short,
+        completion_time_medium,
+        completion_time_long,
         makespan,
         throughput,
         utilization,
@@ -1023,14 +1103,32 @@ pub struct Summary {
     pub means: BTreeMap<&'static str, f64>,
 }
 
-pub const SUMMARY_METRICS: [&str; 23] = [
+pub const SUMMARY_METRICS: [&str; 41] = [
     "completed",
     "lost",
     "interrupted",
     "delay",
+    "min_delay",
+    "p25_delay",
+    "p50_delay",
+    "p75_delay",
     "p95_delay",
+    "p99_delay",
+    "max_delay",
     "completion_time",
+    "min_completion_time",
+    "p25_completion_time",
+    "p50_completion_time",
+    "p75_completion_time",
     "p95_completion_time",
+    "p99_completion_time",
+    "max_completion_time",
+    "delay_short",
+    "delay_medium",
+    "delay_long",
+    "completion_time_short",
+    "completion_time_medium",
+    "completion_time_long",
     "makespan",
     "throughput",
     "utilization",
