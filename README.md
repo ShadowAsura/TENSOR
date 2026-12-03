@@ -19,6 +19,13 @@ needs physical GPUs.
 | `beehive` | Try local GPUs, then reserve on sampled neighbors and route jobs through the neighborhood. |
 | `sampling` | No standing view. For each placement round, a scheduler probes `sample_size - 1` random neighbors (Sparrow-style). |
 
+Every message goes to one node. IP multicast (as Navigator uses, in hardware)
+would cut `periodic`'s send traffic to one copy per interval instead of one per
+neighbor, but not its receive load, since every node still receives and
+processes every status. It would need a UDP path beside the HTTP API and a
+network that carries multicast, and is not implemented. The simulator charges
+no CPU for sending, so it would not change simulated delays or node load.
+
 The peer-to-peer designs (all but centralized) run a worker and a scheduler
 on every node, with neighborhoods from a ring with seeded shortcuts, a
 full mesh, or [cells](#cells). A node's neighbors are the nodes it sends to

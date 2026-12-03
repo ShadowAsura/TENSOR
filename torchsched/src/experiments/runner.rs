@@ -7,6 +7,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::experiments::timeline::{Sampler, Timeline};
 use crate::clusters::{
     RumorOptions,
     self, BeehiveOptions, CellTopology, CentralizedMembership, CentralizedOptions, ForwardingSpec, Layout,
@@ -789,6 +790,16 @@ fn length_groups(workload: &[Submission]) -> FxMap<JobId, usize> {
 /// a crashed scheduler are counted in `lost` instead of raising. Delay and
 /// completion time then cover the jobs that completed.
 pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<Row, String> {
+    simulate_sampled(case, seed, scenario, None)
+}
+
+/// [`simulate`], writing the run's state to `timeline` as it goes.
+pub fn simulate_sampled(
+    case: &Case,
+    seed: u64,
+    scenario: Option<&Scenario>,
+    timeline: Option<&Timeline>,
+) -> Result<Row, String> {
     case.setup.validate()?;
     let setup = &case.setup;
     let service = (setup.service_event != 0.0 || setup.service_status != 0.0)
@@ -832,7 +843,21 @@ pub fn simulate(case: &Case, seed: u64, scenario: Option<&Scenario>) -> Result<R
     let last_arrival = workload.last().expect("a workload has jobs").at;
     let full = replay.arrivals == Arrivals::Full;
     sim.busy_window = (setup.warmup, last_arrival);
-    sim.run(Some(setup.time_limit + if full { last_arrival } else { 0.0 }), true);
+    let limit = setup.time_limit + if full { last_arrival } else { 0.0 };
+    match timeline {
+        None => {
+            sim.run(Some(limit), true);
+        }
+        Some(timeline) => {
+            let value = case.value.map_or(String::new(), |v| v.as_f64().to_string());
+            let prefix = format!(
+                "{},{},{},{},{value},{seed}",
+                case.design, case.placement, case.membership, case.sweep
+            );
+            let jobs = workload.iter().map(|s| (s.at, s.job.job_id)).collect();
+            Sampler::new(timeline, prefix, jobs).run(&mut sim, limit)?;
+        }
+    }
     let result = &sim.result;
 
     let mut completed: FxMap<JobId, f64> = FxMap::default();
@@ -1162,6 +1187,18 @@ pub fn run_cases(
     processes: usize,
     scenario: Option<&Scenario>,
 ) -> Result<Vec<Row>, String> {
+    run_cases_sampled(cases, first_seed, seed_count, processes, scenario, None)
+}
+
+/// [`run_cases`], writing every run's state to `timeline` as it goes.
+pub fn run_cases_sampled(
+    cases: &[Case],
+    first_seed: u64,
+    seed_count: usize,
+    processes: usize,
+    scenario: Option<&Scenario>,
+    timeline: Option<&Timeline>,
+) -> Result<Vec<Row>, String> {
     if seed_count < 1 {
         return Err("seed_count must be positive".into());
     }
@@ -1182,7 +1219,7 @@ pub fn run_cases(
         tasks
             .par_iter()
             .map(|(i, case, seed)| {
-                let mut row = simulate(case, *seed, scenario)?;
+                let mut row = simulate_sampled(case, *seed, scenario, timeline)?;
                 row.case_index = *i;
                 Ok(row)
             })

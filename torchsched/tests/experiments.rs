@@ -4,6 +4,7 @@ mod common;
 
 use common::trace_file;
 use torch::experiments::runner::*;
+use torch::experiments::timeline::{Timeline, TIMELINE_FIELDS};
 use torch::runtime::sim::Simulator;
 use torch::scenarios::from_json;
 
@@ -350,6 +351,60 @@ fn overloaded_runs_are_reported_when_asked_for() {
     assert!(row.lost > 0 && row.never_started > 0);
     let (early, late) = (row.delay_early.unwrap(), row.delay_late.unwrap());
     assert!(early > 1.0 && late > 0.0);
+}
+
+/// The timeline's lines as column-to-text maps.
+fn timeline_lines(path: &std::path::Path) -> Vec<std::collections::BTreeMap<&'static str, String>> {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut lines = text.lines();
+    assert_eq!(lines.next().unwrap(), TIMELINE_FIELDS.join(","));
+    lines
+        .map(|line| {
+            let values: Vec<&str> = line.split(',').collect();
+            assert_eq!(values.len(), TIMELINE_FIELDS.len(), "{line}");
+            TIMELINE_FIELDS.iter().copied().zip(values.iter().map(|v| v.to_string())).collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_timeline_changes_no_result_and_adds_up_to_it() {
+    let path = std::env::temp_dir().join(format!("torch-timeline-{}.csv", std::process::id()));
+    for (design, membership) in [("centralized", "dynamic"), ("gossip", "dynamic"), ("periodic", "static")] {
+        let case = one(&tiny(), design, membership);
+        let plain = simulate(&case, 3, None).unwrap();
+        let timeline = Timeline::create(&path, 2.0).unwrap();
+        let sampled = simulate_sampled(&case, 3, None, Some(&timeline)).unwrap();
+        assert_eq!(plain.to_json(), sampled.to_json(), "{design}");
+        let lines = timeline_lines(&path);
+        let number = |line: usize, name: &str| lines[line][name].parse::<f64>().unwrap();
+        let sum = |name: &str| (0..lines.len()).map(|i| number(i, name)).sum::<f64>();
+        let last = lines.len() - 1;
+        assert_eq!(sum("started") as usize, plain.jobs);
+        assert_eq!(sum("completed") as usize, plain.completed);
+        assert_eq!(sum("rejected") as usize, plain.rejected);
+        assert_eq!(sum("messages") as u64, plain.messages);
+        assert_eq!(sum("traffic_bytes") as u64, plain.traffic_bytes);
+        assert_eq!(number(last, "arrived_total") as usize, plain.jobs);
+        assert_eq!(number(last, "waiting"), 0.0);
+        assert!((sum("seconds") - number(last, "time")).abs() < 1e-6);
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_timeline_shows_a_run_falling_behind() {
+    let path = std::env::temp_dir().join(format!("torch-behind-{}.csv", std::process::id()));
+    let slow = Setup { service_event: 1.0, time_limit: 20.0, allow_unfinished: true, ..tiny() };
+    let timeline = Timeline::create(&path, 4.0).unwrap();
+    let row = simulate_sampled(&one(&slow, "centralized", "static"), 0, None, Some(&timeline)).unwrap();
+    let lines = timeline_lines(&path);
+    assert_eq!(lines.len(), 5);
+    let last = lines.last().unwrap();
+    assert!(last["waiting"].parse::<usize>().unwrap() > 0);
+    assert!(last["arrived_total"].parse::<usize>().unwrap() == row.jobs);
+    assert!(lines.iter().any(|l| l["max_node_busy"].parse::<f64>().unwrap() > 0.9));
+    std::fs::remove_file(&path).unwrap();
 }
 
 #[test]

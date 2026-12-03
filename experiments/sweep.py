@@ -152,6 +152,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--forward-jitter", type=float,
         help="fraction (0-1) by which each hold varies, uniformly")
     add("--time-limit", type=float)
+    add("--sample-interval", type=float,
+        help="also write timeline.csv: each run's state every so many simulated seconds")
     add("--allow-unfinished", action="store_true", default=None,
         help="report overloaded runs instead of failing (use with --time-limit)")
     add("--flat-topology", choices=("full", "ring"),
@@ -493,6 +495,9 @@ def main() -> None:
     started = time.perf_counter()
     with tempfile.TemporaryDirectory() as work:
         rows = run_sweep(binary, binary_arguments(args), Path(work))
+        if args.sample_interval:
+            args.out.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(Path(work) / "timeline.csv", args.out / "timeline.csv")
     summaries = summarize(rows)
     config = build_config(args, rows)
     if args.compare_to and args.compare_to not in config["designs"]:
