@@ -62,9 +62,9 @@ certificate and `out/cluster.json` no longer match; replace the VM with
 `terraform apply -replace='aws_instance.node["<id>"]'`. Destroy the cluster
 when done.
 
-The workers are those `torch-sweep` simulates for 12 nodes (3 T4, 3 A10G,
-2 L40S, 2 A100, 1 H100, 1 B200). For another size, regenerate the list and
-check the quota below:
+By default there are 32 VMs: the coordinator and the 31 workers `torch-sweep`
+simulates for 31 nodes (8 T4, 8 A10G, 6 L40S, 5 A100, 3 H100, 1 B200). For
+another size, regenerate the list and check the quota below:
 
 ```sh
 torchsched/target/release/torch-tools cluster --nodes 24 > deploy/aws/workers.json
@@ -73,11 +73,12 @@ torchsched/target/release/torch-tools cluster --nodes 24 > deploy/aws/workers.js
 ## Cells or flat
 
 Design options come from [deploy/cluster-cells.json](../cluster-cells.json),
-so the peer-to-peer designs run in [cells](../../README.md#cells): 2 cells,
-with 2 contacts into each linked cell. For the flat ring, apply with
-`-var cluster_file=../cluster.json`. The number of cells is the file's
-`cells` and does not grow with `workers.json`, so for a larger cluster edit it
-(or point `cluster_file` at a copy). Changing the file replaces every VM.
+so the peer-to-peer designs run in [cells](../../README.md#cells), with 2
+contacts into each linked cell. The number of cells is the `cells` Terraform
+variable (default 4, about 8 of the 31 workers each, though hashing makes them
+uneven), not the file's count, which suits the Docker demo. It does not grow
+with `workers.json`, so for another size set it too. For the flat ring, apply
+with `-var cluster_file=../cluster.json`. Changing either replaces every VM.
 Centralized is the same either way.
 
 ## Prerequisites
@@ -90,10 +91,10 @@ Centralized is the same either way.
   passphrase fails with "Permission denied". Pass it to Terraform with
   `-var ssh_public_key_path=~/.ssh/torch_aws.pub` and to the tools with
   `--key ~/.ssh/torch_aws` (changing the key later replaces every VM).
-* vCPU quota: the default `t3.small` has 2 vCPUs, and new accounts often
-  allow 32 on-demand vCPUs in total, which is 16 VMs. The default 12 workers
-  plus the coordinator is 13 VMs. Request more quota, or use `t3.micro`
-  (also 2 vCPUs, so no help) or fewer nodes, if you hit the limit.
+* vCPU quota: new accounts often allow 32 on-demand vCPUs in total. The
+  default 32 VMs are `t2.small` (1 vCPU each), so they use all of it: nothing
+  else can run in the region beside them. The `t3` types have 2 vCPUs, which
+  would need a quota of 64.
 
 ## Run
 

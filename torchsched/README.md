@@ -99,7 +99,7 @@ torch-tools membership KIND < cluster.json
   `torch-sweep` generates for the workers of the config on stdin; each `job`
   is a `POST /jobs` body, ids `job-1`, `job-2`, ...
 * `cluster` prints `{"workers": [...]}`, `torch-sweep`'s cluster of `N` nodes
-  (`deploy/aws/workers.json` is the 12-node one).
+  (`deploy/aws/workers.json` is the 31-node one).
 * `ingress` prints `{"ingress": [node, ...]}`, the seeded order in which
   `torch-sweep` and the demo hand jobs to nodes.
 * `membership` rewrites a cluster config (stdin) for `static`, `swim` or

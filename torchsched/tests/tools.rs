@@ -80,7 +80,7 @@ fn workload_is_the_one_torch_sweep_generates_for_the_same_cluster() {
 fn the_aws_worker_list_is_up_to_date() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/aws/workers.json");
     let committed: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    assert_eq!(committed, ok(&["cluster", "--nodes", "12"]), "regenerate: torch-tools cluster --nodes 12");
+    assert_eq!(committed, ok(&["cluster", "--nodes", "31"]), "regenerate: torch-tools cluster --nodes 31");
 }
 
 #[test]
