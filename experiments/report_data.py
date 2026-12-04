@@ -28,6 +28,8 @@ priority:
 5. rings: gossip and cells with ring neighbors at 400 nodes, next to the picks
    on the score's seeds.
 6. The remaining churn seeds.
+7. Flat periodic at 800 nodes: its tuning, score and churn. It takes far longer
+   to simulate than everything else, so it goes after all of the above.
 
 The stages share one queue. A run starts as soon as what it depends on is done
 (a score needs only its own family's tuning at that size and load), and when
@@ -85,6 +87,8 @@ OVERLOAD = {"centralized": (120, 40, 240, 5), "periodic": (30, 10, 40, 2)}
 OVERLOAD_REFERENCE = "cells-periodic-fastest-i0.5-c32"
 OVERLOAD_AT_ONCE = 4  # a 3200-node flat run takes several gigabytes
 RING_NODES = 400
+# (size, family) that waits for everything else: by far the slowest to simulate.
+LAST = (800, "periodic")
 COLLECT_EVERY = 600  # wall-clock seconds between joins of the rows so far
 # Configurations that did poorly at every smaller size are tried up to here, and
 # above it only if one of them was picked.
@@ -454,20 +458,24 @@ def plan(out: Path, picks: Picks, options) -> list[tuple]:
     early = lambda nodes: seeds if nodes < sizes[-1] else min(seeds, EARLY_CHURN_SEEDS)
     planned = []
 
-    def add(priority, title, jobs):
+    def add(priority, title, jobs, of=None):
+        """`of` is the (size, family) the jobs belong to."""
+        if of == LAST:
+            priority = (9, *priority)  # in the same order among themselves
         planned.extend((priority, title, directory, args) for directory, args in jobs)
 
     for rank, nodes in enumerate(sizes):
         # The slowest configurations first.
         for case in sorted(configurations_at(nodes, picks.smaller(nodes)), key=lambda c: -c[3]):
             for load in loads:
-                add((0, rank, 0), f"tune {nodes}", tune_jobs(nodes, load, case))
+                add((0, rank, 0), f"tune {nodes}", tune_jobs(nodes, load, case), of=(nodes, case[1]))
     for (nodes, load, family), name in picks.chosen.items():
         rank = sizes.index(nodes)
-        add((0, rank, 1), f"score {nodes}", score_jobs("score", nodes, load, name, seeds))
+        of = (nodes, family)
+        add((0, rank, 1), f"score {nodes}", score_jobs("score", nodes, load, name, seeds), of=of)
         if family != "centralized":
-            add((2,), "churn", churn_jobs(out, nodes, load, name, 0, early(nodes)))
-            add((5,), "remaining churn", churn_jobs(out, nodes, load, name, early(nodes), seeds))
+            add((2,), "churn", churn_jobs(out, nodes, load, name, 0, early(nodes)), of=of)
+            add((5,), "remaining churn", churn_jobs(out, nodes, load, name, early(nodes), seeds), of=of)
         if nodes == sizes[-1] and load in large_loads and family not in OVERLOAD:
             for size in large:
                 add((3,), "large", score_jobs("large", size, load, name, options.large_seeds))
