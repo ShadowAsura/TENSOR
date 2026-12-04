@@ -367,7 +367,9 @@ deterministic: the same code and arguments produce the same metrics.
 The data behind the report, all with SWIM. At 200, 400 and 800 nodes it tunes every
 configuration (5 seeds), picks each family's lowest mean completion time and
 scores the picks on 30 new seeds. At 800 nodes it leaves out the settings that
-did poorly at the smaller sizes, unless one was picked there. At 1600 and 3200 nodes it runs the 800-node
+did poorly at the smaller sizes, unless one was picked there. It also scores
+the best 32-node cell configurations at every size, for curves with the cell
+size fixed. At 1600 and 3200 nodes it runs the 800-node
 picks, and shows where `centralized` and flat `periodic` stop keeping up. It
 also repeats the peer picks with nodes crashing and returning, and compares
 ring neighbors with full ones at 400 nodes. Its docstring has the stages,

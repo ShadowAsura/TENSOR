@@ -13,18 +13,21 @@ priority:
 1. tune and score, at 200, 400 and then 800 nodes. Tune: every configuration on
    5 seeds. Pick: for each size, load and family (a design, flat or in cells),
    the configuration with the lowest mean completion time (`picks.csv`). Score:
-   the picks on 30 new seeds. These are the numbers to report.
+   the picks on 30 new seeds. These are the numbers to report. Each cell
+   design's best 32-node configuration (`cells-X-32` in `picks.csv`) is scored
+   too, for curves across cluster sizes with the cell size fixed.
 2. overload: centralized and flat periodic (at every interval) at 1600 and
    3200 nodes, where they cannot keep up. Runs are cut off soon after the last
    arrival, so read `max_node_busy`, `never_started` and the growth from
    `delay_early` to `delay_late`; completion times cover only finished jobs.
-   Compare flat periodic with the cell run of the same short window.
+   Flat gossip (not expected to saturate) and 32-node cells run over the same
+   short window and seeds, and the cells also over centralized's (`-long`).
 3. churn: the peer designs' picks again on the score's seeds, with 1%, 5% and
    10% of the nodes crashing once and returning 60 s later. Centralized is left
    out: its coordinator would never be among them. All seeds at 200 and 400
    nodes and, in this pass, 10 at 800.
-4. large: the other families' 800-node picks at 1600 and 3200 nodes on 10
-   seeds, without tuning there.
+4. large: the other families' 800-node picks, the 32-node ones included, at
+   1600 and 3200 nodes on 10 seeds, without tuning there.
 5. rings: gossip and cells with ring neighbors at 400 nodes, next to the picks
    on the score's seeds.
 6. The remaining churn seeds.
@@ -84,9 +87,12 @@ SAMPLE, OVERLOAD_SAMPLE = 2, 1
 # (duration, warmup, time limit, seeds) where a design cannot keep up: centralized
 # is cheap to simulate; flat periodic sends n * (n - 1) messages every interval.
 OVERLOAD = {"centralized": (120, 40, 240, 5), "periodic": (30, 10, 40, 2)}
-OVERLOAD_REFERENCE = "cells-periodic-fastest-i0.5-c32"
+OVERLOAD_REFERENCES = ("cells-periodic-fastest-i0.5-c32", "cells-gossip-fastest-d0.01-c32")
 OVERLOAD_AT_ONCE = 4  # a 3200-node flat run takes several gigabytes
 RING_NODES = 400
+# Cells of this size are also scored at every size (family `cells-X-32`: the
+# best tuned configuration among those), for curves with the cell size fixed.
+FIXED_CELL = 32
 # (size, family) that waits for everything else: by far the slowest to simulate.
 LAST = (800, "periodic")
 COLLECT_EVERY = 600  # wall-clock seconds between joins of the rows so far
@@ -206,11 +212,14 @@ def overload_jobs(sizes, loads):
         ]
 
     cases = {
-        "centralized": [("centralized", args["centralized"])],
+        "centralized": [("centralized", args["centralized"])]
+        # Cells over the same window and seeds, under names of their own.
+        + [(f"{name}-long", args[name]) for name in OVERLOAD_REFERENCES],
         "periodic": [periodic("periodic-fastest", i) for i in INTERVALS]
+        + [(f"gossip-fastest-d{d}", args[f"gossip-fastest-d{d}"]) for d in RUMOR_DELAYS]
         # The same short window in cells, which keep up: the cluster is still
         # filling then, so delay grows from early to late in any design.
-        + [(OVERLOAD_REFERENCE, args[OVERLOAD_REFERENCE])],
+        + [(name, args[name]) for name in OVERLOAD_REFERENCES],
     }
     for nodes in sizes:
         for load in loads:
@@ -287,15 +296,20 @@ class Picks:
         self.chosen: dict[tuple, str] = {}
         self.table: dict[tuple, dict] = {}
         self.decided: set[tuple] = set()  # also those with nothing to pick
-        self.families = list(dict.fromkeys(family for _, family, _, _ in configurations()))
+        families = list(dict.fromkeys(family for _, family, _, _ in configurations()))
+        self.families = families + [f"{f}-{FIXED_CELL}" for f in families if f.startswith("cells-")]
 
     def smaller(self, nodes: int) -> set[str]:
-        return {name for (picked_at, _, _), name in self.chosen.items() if picked_at < nodes}
+        return {
+            name for (picked_at, _, family), name in self.chosen.items()
+            if picked_at < nodes and not family.endswith(f"-{FIXED_CELL}")
+        }
 
     def waits_for_smaller(self, nodes: int, family: str) -> bool:
         """
         Whether which configurations are tuned still depends on a smaller size.
         """
+        family = family.removesuffix(f"-{FIXED_CELL}")
         if nodes <= WEAK_UP_TO or not any(f == family and weak(a) for _, f, a, _ in configurations()):
             return False
         return any(
@@ -315,7 +329,10 @@ class Picks:
             self.write()
 
     def decide(self, nodes: int, load: float, family: str) -> bool:
-        cases = [c for c in configurations_at(nodes, self.smaller(nodes)) if c[1] == family]
+        of = family.removesuffix(f"-{FIXED_CELL}")
+        cases = [c for c in configurations_at(nodes, self.smaller(nodes)) if c[1] == of]
+        if of != family:
+            cases = [c for c in cases if c[2][c[2].index("--cell-size") + 1] == str(FIXED_CELL)]
         jobs = [(case[0], [d for d, _ in tune_jobs(nodes, load, case)]) for case in cases]
         if not all((self.out / d).exists() for _, groups in jobs for d in groups):
             return False
@@ -473,7 +490,7 @@ def plan(out: Path, picks: Picks, options) -> list[tuple]:
         rank = sizes.index(nodes)
         of = (nodes, family)
         add((0, rank, 1), f"score {nodes}", score_jobs("score", nodes, load, name, seeds), of=of)
-        if family != "centralized":
+        if family != "centralized" and not family.endswith(f"-{FIXED_CELL}"):
             add((2,), "churn", churn_jobs(out, nodes, load, name, 0, early(nodes)), of=of)
             add((5,), "remaining churn", churn_jobs(out, nodes, load, name, early(nodes), seeds), of=of)
         if nodes == sizes[-1] and load in large_loads and family not in OVERLOAD:
@@ -483,7 +500,11 @@ def plan(out: Path, picks: Picks, options) -> list[tuple]:
             add((4,), "rings", ring_jobs(load, family, name, nodes, seeds))
     if large:
         add((1,), "overload", overload_jobs(large, large_loads))
-    return sorted(planned, key=lambda task: task[0])
+    # A fixed-size pick is often the pick too: the same runs, listed once.
+    once: dict[str, tuple] = {}
+    for task in sorted(planned, key=lambda task: task[0]):
+        once.setdefault(task[2], task)
+    return list(once.values())
 
 
 def run_all(binary: Path, out: Path, picks: Picks, options) -> None:
