@@ -17,7 +17,7 @@ needs physical GPUs.
 | Student | Responsible for |
 | --- | --- |
 | Eliot Hall | Simulator optimization, deployment, SWIM membership, and running the final experiments |
-| Sriram Loganathan | Initial simulator prototype, initial experiment setup, and the dissemination components |
+| Sriram Loganathan | Initial simulator prototype, initial experiment setup, the dissemination components, and security |
 | Noah Ruderman | Placement strategies (including Beehive) and job forwarding |
 
 ## Designs
