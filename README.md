@@ -12,6 +12,14 @@ experiments and as one HTTP process per node for deployments.
 All compute is simulated: jobs run for their given runtime, so nothing
 needs physical GPUs.
 
+## Division of work
+
+| Student | Responsible for |
+| --- | --- |
+| Eliot Hall | Simulator optimization, deployment, SWIM membership, and running the final experiments |
+| Sriram Loganathan | Initial simulator prototype, initial experiment setup, and the dissemination components |
+| Noah Ruderman | Placement strategies (including Beehive) and job forwarding |
+
 ## Designs
 
 | Design | How schedulers learn about free capacity |
@@ -247,27 +255,95 @@ clocks or global randomness.
 
 ## Setup
 
-Rust (stable) builds and tests everything that runs simulations or nodes:
+**Prerequisites**
+
+- Git
+- Rust (stable, with `cargo`), which builds and tests everything that runs
+  simulations or nodes
+- Python 3.11 or newer, for the reporting and deployment scripts
+- Docker with Compose, only to [deploy](#deploy) a cluster
+
+Run every command from the repository root.
+
+1. Get the code:
+
+   ```sh
+   git clone https://github.com/ShadowAsura/TORCH.git
+   cd TORCH
+   ```
+
+2. Compile the Rust crate:
+
+   ```sh
+   cargo build --release --manifest-path tensorsched/Cargo.toml
+   ```
+
+3. Create a Python environment and install the dependencies (`httpx`, and
+   `pytest` for the tests). The later `python` commands assume it is active.
+
+   ```sh
+   python3 -m venv .venv
+   source .venv/bin/activate
+   python -m pip install -r requirements.txt
+   ```
+
+4. Run the tests:
+
+   ```sh
+   cargo test --release --manifest-path tensorsched/Cargo.toml
+   python -m pytest -q
+   ```
+
+5. Check the build with a small example that needs no data:
+
+   ```sh
+   cargo run --release --manifest-path tensorsched/Cargo.toml --example simulate
+   ```
+
+6. Prepare the workload, needed for experiments and the deployment demo.
+   Download `trace.jsonl` (7 GB) from the
+   [Swiss AI serving trace](https://huggingface.co/datasets/eth-easl/swissai-serving-trace),
+   which is not part of this repository, then convert it:
+
+   ```sh
+   python -m experiments.prepare_trace trace.jsonl trace.tsv
+   ```
+
+7. Run an experiment, which writes its report to `results/baseline/index.html`:
+
+   ```sh
+   python -m experiments.sweep --out results/baseline --trace trace.tsv --load 0.9
+   ```
+
+## Generating the report data
+
+`experiments/report_data.py` generates all of the simulation data for our
+report in one run, after steps 2 and 6 above:
 
 ```sh
-cargo build --release --manifest-path tensorsched/Cargo.toml
-cargo test --release --manifest-path tensorsched/Cargo.toml
+python -m experiments.report_data results/report --trace trace.tsv
 ```
 
-The reporting and deployment scripts are Python 3.11 or newer, with the
-standard library plus `httpx` (and `pytest` for their tests):
+It tunes every design, scores the best configurations on new seeds, and runs
+the overload, churn, large-cluster and ring comparisons. The results are CSV
+files in `results/report/`.
 
-```sh
-python -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -m pytest -q
-```
+- The full run is large and uses every core. `--parallel` limits how many
+  configurations run at once.
+- On Linux, a new run waits until 15 GB of memory is available.
+- It saves each finished configuration, so running the same command again
+  continues where it stopped.
+- `python -m experiments.report_data results/report --collect` joins the
+  results finished so far.
+- `--nodes`, `--large-nodes`, `--loads`, `--large-loads`, `--score-seeds` and
+  `--large-seeds` make the run smaller.
+
+See [experiments/README.md](experiments/README.md#report_datapy) for details.
 
 ## Simulate
 
-`tensorsched/examples/simulate.rs` builds a six-node gossip cluster and runs a
-few hand-made jobs (`cargo run --release --manifest-path tensorsched/Cargo.toml
---example simulate`):
+`tensorsched/examples/simulate.rs` (step 5 of [Setup](#setup)) builds a six-node
+gossip cluster and runs a few hand-made jobs:
 
 ```rust
 let nodes = clusters::gossip(&specs, layout, &options, Default::default())?;
@@ -418,16 +494,6 @@ To run the peer-to-peer designs in [cells](#cells), point `TENSOR_CLUSTER` at
 file to the demo with `--cluster`). It has the same nodes, so every scenario
 file works. A node's HTTP address map only has to list the nodes it talks to
 (see the limits under Cells); the Compose setup lists them all.
-
-## Status
-
-See [ROADMAP.md](ROADMAP.md) for what is done and what is next.
-
-The earlier SimPy simulator and HTTP prototype were replaced by a Python
-`torchsched` package (removed after commit `0abb0e6`), which was in turn
-replaced by the Rust implementation. The Python version is in the git
-history; the Rust one was checked against it on seeded workloads, with
-matching statistics over many seeds for every design.
 
 ## Beehive
 
