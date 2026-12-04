@@ -1,5 +1,5 @@
 """
-Turn a serving trace into the file `torch-sweep --trace` reads.
+Turn a serving trace into the file `tensor-sweep --trace` reads.
 
 The input is `trace.jsonl` of https://huggingface.co/datasets/eth-easl/swissai-serving-trace
 (not part of this repository; check its terms before sharing anything made

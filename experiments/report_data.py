@@ -44,7 +44,7 @@ jobs, delay, traffic, busiest node), joined at the end into
 `{stage}_timeline.csv`. A run
 cut off by `--limit` has no rows but keeps its timeline.
 
-Each configuration is one `torch-sweep` run on one thread, in groups of seeds,
+Each configuration is one `tensor-sweep` run on one thread, in groups of seeds,
 and a queue keeps every core busy. A finished one is saved at once, so running
 the command again continues where it stopped. The rows so far are joined into
 one CSV per stage every 10 minutes; `--collect` does it at any time, timelines
@@ -102,12 +102,12 @@ WEAK_UP_TO = 400
 STAGES = ("tune", "score", "overload", "churn", "large", "rings")
 
 ROOT = Path(__file__).resolve().parent.parent
-BUILT = ROOT / "torchsched" / "target" / "release" / "torch-sweep"
+BUILT = ROOT / "tensorsched" / "target" / "release" / "tensor-sweep"
 
 
 def configurations():
     """
-    (name, family, torch-sweep arguments, rough relative cost) of every case of
+    (name, family, tensor-sweep arguments, rough relative cost) of every case of
     one cluster. A family is what one pick is made among.
     """
 
@@ -576,7 +576,10 @@ def main() -> None:
             parser.error(f"seed counts must be multiples of {SEEDS_PER_RUN}")
     # A private copy, kept for the whole run: rebuilding the crate meanwhile
     # (or before resuming) must not mix two builds in the results.
-    binary = out / "torch-sweep"
+    binary = out / "tensor-sweep"
+    # A run started before the project was renamed keeps its own build.
+    if (out / "torch-sweep").exists():
+        binary = out / "torch-sweep"
     if not binary.exists():
         out.mkdir(parents=True, exist_ok=True)
         shutil.copy2(BUILT, binary)

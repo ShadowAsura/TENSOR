@@ -1,9 +1,9 @@
-# TORCH roadmap
+# TENSOR roadmap
 
 ## Done
 
 - **One implementation, two runtimes.** Every design is written once as
-  sans-I/O state machines in `torchsched`. It runs in a deterministic
+  sans-I/O state machines in `tensorsched`. It runs in a deterministic
   simulator and as one HTTP process per node, with a compact JSON message
   encoding.
 - **Workers.** GPU groups (a node can mix GPU types). Atomic two-phase
@@ -17,7 +17,7 @@
 - **Designs.** Centralized, gossip (on a ring or a full mesh), periodic,
   sampling, and the core Beehive adaptation.
 - **Rust implementation.** The nodes, the simulator and the HTTP runtime are
-  one Rust crate (`torchsched/`), about two orders of magnitude faster than
+  one Rust crate (`tensorsched/`), about two orders of magnitude faster than
   the Python version it replaced. It was checked against that version on
   seeded workloads: over 200 seeds for every design, with static and
   dynamic membership, and under crashes at 48 and 96 nodes, the metrics
@@ -35,11 +35,11 @@
   between nodes; worker heartbeats and incarnation checks to rerun jobs
   from crashed workers; restartable nodes (boot-time incarnations over
   HTTP); message loss and crash injection in the simulator; the three
-  demonstration scenarios (`torchsched/tests/scenarios/`); and `torch-sweep
+  demonstration scenarios (`tensorsched/tests/scenarios/`); and `tensor-sweep
   --scenario` to measure what faults cost. Faults are described
   by scenario files (crashes, random crashes, partitions, message loss) that
   run both in the simulator and in the Docker demo.
-- **Experiment runner and parameter sweeps.** `torch-sweep` (wrapped by `experiments/sweep.py`) runs
+- **Experiment runner and parameter sweeps.** `tensor-sweep` (wrapped by `experiments/sweep.py`) runs
   every design on the same seeded workloads, sweeps staleness, interval,
   sample size and radius one factor at a time, and writes raw rows,
   seed-level confidence intervals, an HTML report and SVG charts for delay,

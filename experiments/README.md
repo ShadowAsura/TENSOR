@@ -1,24 +1,24 @@
 # Experiments
 
 Python here is only the reporting layer (standard library only: no numpy or
-matplotlib). The simulations run in the Rust `torch-sweep` binary.
+matplotlib). The simulations run in the Rust `tensor-sweep` binary.
 
 | File | Role |
 | --- | --- |
-| `sweep.py` | driver: runs `torch-sweep`, then writes the report |
+| `sweep.py` | driver: runs `tensor-sweep`, then writes the report |
 | `stats.py` | confidence intervals, per-case summaries, column and metric tables |
 | `paired.py` | paired differences between designs, or between two runs |
 | `charts.py` | dependency-free SVG charts |
-| `compare_cloud.py` | cluster runs against `torch-sweep` simulations |
+| `compare_cloud.py` | cluster runs against `tensor-sweep` simulations |
 
 ## Building and finding the binary
 
 ```sh
-cargo build --release --manifest-path torchsched/Cargo.toml
+cargo build --release --manifest-path tensorsched/Cargo.toml
 ```
 
-The driver looks for `torch-sweep` in `$TORCH_BIN_DIR`, then
-`torchsched/target/release/`, then on `PATH`, and tells you to run the build
+The driver looks for `tensor-sweep` in `$TENSOR_BIN_DIR`, then
+`tensorsched/target/release/`, then on `PATH`, and tells you to run the build
 command above if it finds none. Everything the report needs about the cases
 (labels, swept values, which designs a sweep applied to) comes from the rows
 the binary writes; the driver deletes its temporary `rows.json` afterwards.
@@ -26,7 +26,7 @@ the binary writes; the driver deletes its temporary `rows.json` afterwards.
 ## `sweep.py`
 
 Runs every scheduling design on the same seeded workloads and writes a
-self-contained experiment report. Options are those of `torch-sweep --help`
+self-contained experiment report. Options are those of `tensor-sweep --help`
 and are passed to it unchanged; options you leave out keep its defaults.
 
 Every run needs `--trace FILE`, the prepared serving trace, and `--load`, the
@@ -249,7 +249,7 @@ unplaceable job circulates continuously, and nearly all messages are
 ### Cell designs: no node holds the whole cluster
 
 `cells-gossip`, `cells-periodic`, `cells-sampling` and `cells-beehive` run
-the same design inside cells (`"topology": "cells"`, see `torchsched/src/clusters/`): the
+the same design inside cells (`"topology": "cells"`, see `tensorsched/src/clusters/`): the
 cluster is split into `round(nodes / cell-size)` cells by hashing node ids,
 each cell has its own SWIM (when dynamic), and cells link
 in a ring with shortcuts through `--contacts` fixed contacts per linked
@@ -300,7 +300,7 @@ The report adds the busiest node's load: the share of the arrival period (from
 **Where the defaults come from.** We measured them on our AWS deployment on
 2026-12-02 and 2026-12-03, on `t3.micro` VMs (2 vCPUs, Xeon Platinum 8259CL).
 
-*Messages.* One `torch-node` container received `StatusPush` messages from a
+*Messages.* One `tensor-node` container received `StatusPush` messages from a
 second VM, each on a new TCP connection as between real nodes. The figures are
 the node process's CPU time divided by the messages it received.
 
@@ -390,7 +390,7 @@ python -m experiments.report_data results/report --collect
 
 Compares cluster runs (`python -m deploy.demo --results DIR`, one JSON per
 run) with simulated runs of the same design, seed, workload and number of
-nodes. The simulated side comes from `torch-sweep`, so build it first. It
+nodes. The simulated side comes from `tensor-sweep`, so build it first. It
 takes AWS runs; the Docker demo's one-node-per-type cluster has no simulated
 match.
 

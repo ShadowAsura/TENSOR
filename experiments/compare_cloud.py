@@ -12,7 +12,7 @@ For runs under faults, pass the same `--scenario` file the runs used.
 Use the round-trip time you measured between the VMs for `--latency` (the
 simulator's latency is one way, so half the round trip), the trace the demo
 used for `--trace`, and the cluster's `--forward-hold` (default 0.1 s). The
-simulated cluster is `torch-sweep`'s for the result files' node count, which
+simulated cluster is `tensor-sweep`'s for the result files' node count, which
 is what `deploy/aws` runs; the Docker demo's one-of-each cluster has no
 simulated match.
 """
@@ -47,18 +47,18 @@ METRICS = (
 
 def cell_arguments(design: str, nodes: int, cells: int, contacts: int) -> list[str]:
     """
-    `torch-sweep` arguments for a run in cells. The sweep takes a cell size
+    `tensor-sweep` arguments for a run in cells. The sweep takes a cell size
     and splits the cluster into `round(nodes / size)` cells.
     """
     for size in range(1, 2 * nodes + 1):
         if max(1, round(nodes / size)) == cells:
             return ["--designs", f"cells-{design}", "--cell-size", str(size), "--contacts", str(contacts)]
-    sys.exit(f"torch-sweep cannot split {nodes} nodes into {cells} cells")
+    sys.exit(f"tensor-sweep cannot split {nodes} nodes into {cells} cells")
 
 
 def simulate_runs(runs: list[dict], args: argparse.Namespace) -> dict[int, dict]:
     """
-    Simulated rows for `runs`, by index, from `torch-sweep` (same seed and cluster).
+    Simulated rows for `runs`, by index, from `tensor-sweep` (same seed and cluster).
     """
     binary = require_binary()
     groups: dict[tuple, list[int]] = defaultdict(list)
@@ -120,7 +120,7 @@ def main() -> None:
         parser.error(f"no result files in {args.results}")
 
     if any(run.get("backend") == "compose" for run in runs):
-        parser.error("Docker runs have one node per GPU type, which torch-sweep does not simulate")
+        parser.error("Docker runs have one node per GPU type, which tensor-sweep does not simulate")
     simulated = simulate_runs(runs, args)
     cloud: dict[str, list[dict]] = defaultdict(list)
     sim: dict[str, list[dict]] = defaultdict(list)

@@ -1,6 +1,6 @@
 # Sourced by up.sh and down.sh, from deploy/aws.
 
-key=${TORCH_SSH_KEY:-$HOME/.ssh/torch_aws}
+key=${TENSOR_SSH_KEY:-$HOME/.ssh/tensor_aws}
 
 # Terraform cannot read every kind of AWS CLI login, so hand it the CLI's
 # current credentials.

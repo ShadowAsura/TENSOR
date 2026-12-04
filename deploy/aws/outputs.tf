@@ -1,5 +1,5 @@
 output "ecr_repository_url" {
-  value = aws_ecr_repository.torch.repository_url
+  value = aws_ecr_repository.tensor.repository_url
 }
 
 output "cluster_file" {
