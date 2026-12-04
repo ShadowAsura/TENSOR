@@ -97,7 +97,7 @@ statically or dynamically:
 
 | Membership | Designs | How it works |
 | --- | --- | --- |
-| `static` (default) | all | A fixed node list and layout, as in the legacy code. Job heartbeats detect crashed workers. |
+| `static` (default) | all | A fixed node list and layout. Job heartbeats detect crashed workers. |
 | `swim` | peer-to-peer | SWIM failure detection: random probes, indirect probes through other members, suspicion that a live node can refute, and updates piggybacked on probes. Nodes join through introducers and can leave gracefully. |
 | `registry` | centralized | Workers register with the coordinator and renew a lease; a lapsed lease marks the worker dead. |
 
@@ -214,9 +214,9 @@ mesh and load 0.9 (5 seeds, 120 s of arrivals):
 Gossip keeps a member record and a status per node. Sampling keeps no worker
 status; its records are the list of nodes it can sample from. At 384 nodes
 `cells-gossip` sent 103 MB against 3.1 GB for `gossip` and waited less (mean
-delay 0.07 s against 0.13 s), but completion took twice as long (6.3 s
+delay 0.06 s against 0.12 s), but completion took twice as long (6.3 s
 against 3.1 s): with `fastest` placement, a node that sees only 8 others
-finds a fast GPU less often. See [experiments/README.md](experiments/README.md)
+finds a fast GPU less often. See [experiments/README.md](experiments/README.md#cell-designs-no-node-holds-the-whole-cluster)
 to rerun these and to compare larger cells.
 
 **Limits.**
@@ -244,7 +244,7 @@ to rerun these and to compare larger cells.
 | Path | Contents |
 | --- | --- |
 | `tensorsched/` | The Rust crate: every design as message-driven nodes, the deterministic simulator, and the HTTP node. See [tensorsched/README.md](tensorsched/README.md) for the module map |
-| `tensorsched/src/bin/` | `tensor-sweep` (run seeded experiments) and `tensor-node` (one node as an HTTP service, what the Docker image runs) |
+| `tensorsched/src/bin/` | `tensor-sweep` (run seeded experiments), `tensor-node` (one node as an HTTP service, what the Docker image runs) and `tensor-tools` (scenarios and workloads for the deployment scripts) |
 | `experiments/` | Python reporting on top of `tensor-sweep`: summaries, charts and the HTML report |
 | `deploy/` | Docker image, one cluster config and Compose file for every design, an end-to-end demo, and Terraform for AWS |
 
@@ -414,8 +414,8 @@ The demo needs the prepared serving trace
 ([experiments/README.md](experiments/README.md#the-workload)). It submits a
 seeded workload from it, waits for every job to complete,
 checks that every GPU is released and no message failed, and prints
-per-job placements and the traffic. Set `TENSOR_DESIGN` to `periodic` or
-`sampling` instead, or for `centralized` also set
+per-job placements and the traffic. Set `TENSOR_DESIGN` to `periodic`,
+`sampling` or `beehive` instead, or for `centralized` also set
 `COMPOSE_PROFILES=centralized` so the coordinator starts. Every design
 runs on the same six workers, one per GPU type (T4, A10G, L40S, A100, H100,
 B200), each declaring 8 GPUs.

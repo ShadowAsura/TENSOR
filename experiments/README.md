@@ -6,6 +6,8 @@ matplotlib). The simulations run in the Rust `tensor-sweep` binary.
 | File | Role |
 | --- | --- |
 | `sweep.py` | driver: runs `tensor-sweep`, then writes the report |
+| `report_data.py` | generates the simulation data for our report |
+| `prepare_trace.py` | converts the serving trace to the file `tensor-sweep` reads |
 | `stats.py` | confidence intervals, per-case summaries, column and metric tables |
 | `paired.py` | paired differences between designs, or between two runs |
 | `charts.py` | dependency-free SVG charts |
@@ -74,6 +76,28 @@ solver has no search limit and is slow on large clusters. For example:
 python -m experiments.sweep --designs centralized gossip --placement all \
     --trace trace.tsv --load 0.9 --out results/sia
 ```
+
+### Output
+
+The output directory contains:
+
+| File | Contents |
+| --- | --- |
+| `results.json` | full configuration, every per-seed row, summaries and traffic by message type |
+| `rows.csv` | one row per case and seed |
+| `summary.csv` | means and 95% confidence intervals over seeds |
+| `paired.csv` | paired differences from the reference design, when there is one |
+| `index.html` | report tables with the generated charts |
+| `charts/` | dependency-free SVG bar charts for the baseline, traffic composition, and line charts for sweeps |
+
+Metrics are mean scheduling delay (submission until the job first runs on a
+worker, not until its scheduler hears that it has), mean job
+completion time (submission to first completion), makespan (first
+submission to last completion), throughput (completions per makespan
+second), GPU utilization (busy GPU-seconds over capacity GPU-seconds during
+the makespan), rejected reservations, network messages and encoded traffic
+bytes. Percentile columns add p95 delay and completion time. Runs are
+deterministic: the same code and arguments produce the same metrics.
 
 ### The workload
 
@@ -256,10 +280,12 @@ in a ring with shortcuts through `--contacts` fixed contacts per linked
 cell. A job that fits nowhere in its cell moves on to another cell. They
 are opt-in: the default `--designs` leaves them out.
 
+This reruns the [table in the main README](../README.md#cells):
+
 ```sh
 python -m experiments.sweep --out results/cells --trace trace.tsv --load 0.9 \
-    --designs gossip sampling beehive cells-gossip cells-sampling cells-beehive \
-    --placement backfill --membership static --seeds 5 \
+    --designs gossip sampling cells-gossip cells-sampling \
+    --placement fastest --membership static --seeds 5 \
     --sweep nodes=24,96,384
 ```
 
@@ -341,26 +367,6 @@ At 100 messages per second and above, the `t3.micro`'s connection tracking
 table filled (`nf_conntrack: table full` in the kernel log) and dropped up to
 1% of messages, because every message opens a connection. The simulator does
 not model this.
-
-The output directory contains:
-
-| File | Contents |
-| --- | --- |
-| `results.json` | full configuration, every per-seed row, summaries and traffic by message type |
-| `rows.csv` | one row per case and seed |
-| `summary.csv` | means and 95% confidence intervals over seeds |
-| `paired.csv` | paired differences from the reference design, when there is one |
-| `index.html` | report tables with the generated charts |
-| `charts/` | dependency-free SVG bar charts for the baseline, traffic composition, and line charts for sweeps |
-
-Metrics are mean scheduling delay (submission until the job first runs on a
-worker, not until its scheduler hears that it has), mean job
-completion time (submission to first completion), makespan (first
-submission to last completion), throughput (completions per makespan
-second), GPU utilization (busy GPU-seconds over capacity GPU-seconds during
-the makespan), rejected reservations, network messages and encoded traffic
-bytes. Percentile columns add p95 delay and completion time. Runs are
-deterministic: the same code and arguments produce the same metrics.
 
 ## `report_data.py`
 

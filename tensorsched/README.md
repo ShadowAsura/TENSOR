@@ -25,7 +25,7 @@ an HTTP runtime that runs one node per process.
 ```sh
 cd tensorsched
 cargo build --release                       # tensor-sweep, tensor-node, tensor-tools
-cargo build --release --no-default-features # simulator and tensor-sweep only
+cargo build --release --no-default-features # without tensor-node
 ```
 
 The `http` feature (on by default) adds `tensor-node` and its dependencies
@@ -33,9 +33,12 @@ The `http` feature (on by default) adds `tensor-node` and its dependencies
 
 ## `tensor-sweep`: simulate
 
+From the repository root, with the
+[prepared trace](../experiments/README.md#the-workload):
+
 ```sh
-cargo run --release --bin tensor-sweep -- --out results/baseline \
-    --trace trace.tsv --load 0.9 --designs gossip beehive --seeds 30
+cargo run --release --manifest-path tensorsched/Cargo.toml --bin tensor-sweep -- \
+    --out results/baseline --trace trace.tsv --load 0.9 --designs gossip beehive --seeds 30
 ```
 
 Run it with `--help` for every option (designs, placement, membership,
@@ -43,9 +46,12 @@ sweeps, fault scenarios).
 
 ## `tensor-node`: one node as an HTTP service
 
+From the repository root, after building:
+
 ```sh
 export TENSOR_AUTH_TOKEN=$(openssl rand -hex 32)
-tensor-node --cluster deploy/cluster.json --design gossip --node t4-1 --port 8101
+tensorsched/target/release/tensor-node --cluster deploy/cluster.json \
+    --design gossip --node t4-1 --port 8101
 ```
 
 Flags: `--cluster`,
@@ -83,7 +89,7 @@ stdout; errors go to stderr with exit code 1 (2 for bad usage).
 
 ```sh
 tensor-tools scenario FILE [--seed N] [--nodes a,b,c] [--horizon SECONDS]
-tensor-tools workload --trace FILE --load F [--duration S] [--seed N] < cluster.json
+tensor-tools workload --trace FILE --load F [--duration S] [--seed N] [--parallel-speedup F] < cluster.json
 tensor-tools cluster [--nodes N]
 tensor-tools ingress [--seed N] --nodes a,b,c
 tensor-tools membership KIND < cluster.json

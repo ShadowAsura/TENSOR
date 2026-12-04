@@ -1,7 +1,7 @@
 //! TENSOR: decentralized GPU-job scheduling designs as message-driven state
 //! machines, plus a fast deterministic simulator.
 //! The Rust implementation behind the experiments and the HTTP node runtime;
-//! see `rust/README.md`.
+//! see `tensorsched/README.md`.
 
 pub mod beehive;
 pub mod clusters;
