@@ -35,7 +35,7 @@ use std::rc::Rc;
 use serde_json::{Map, Value};
 
 use crate::clusters::{
-    self, Addresses, BeehiveOptions, CellTopology, CentralizedMembership, CentralizedOptions, DisseminationSpec, ForwardingSpec,
+    self, Addresses, BeehiveOptions, CellTopology, CentralizedMembership, CentralizedOptions, DisseminationSpec, ForwardingSpec, RumorOptions,
     Layout, PeerOptions, PlacementKind, SwimSetup, TopologyKind,
 };
 use crate::interfaces::NodeSet;
@@ -216,10 +216,18 @@ pub fn from_config(config: &Value, include_joiners: bool) -> Result<Vec<Node>> {
     peer.lease_seconds = lease_seconds;
     peer.addresses = addresses;
     let dissemination = match design.as_str() {
-        "gossip" => DisseminationSpec::Gossip {
-            interval: required(options, "interval")?,
-            max_staleness: required(options, "max_staleness")?,
-        },
+        "gossip" => {
+            let defaults = RumorOptions::default();
+            let rumor = RumorOptions {
+                fanout: uint(options, "fanout", defaults.fanout as u64)? as usize,
+                delay: float(options, "rumor_delay", defaults.delay)?,
+                sync_interval: float(options, "sync_interval", defaults.sync_interval)?,
+            };
+            if rumor.fanout < 1 || rumor.delay < 0.0 || rumor.sync_interval <= 0.0 {
+                return Err("gossip needs fanout >= 1, rumor_delay >= 0 and sync_interval > 0".into());
+            }
+            DisseminationSpec::Gossip(rumor)
+        }
         "periodic" => DisseminationSpec::Periodic {
             interval: required(options, "interval")?,
             max_staleness: required(options, "max_staleness")?,
@@ -670,7 +678,7 @@ mod tests {
         assert!(err(&|c| c["gossip"]["membership"] = json!({"kind": "static", "period": 1})).contains("no options"));
         assert!(err(&|c| c["gossip"]["membership"] = json!({"kind": "swim", "bogus": 1})).contains("unknown swim options"));
         assert!(err(&|c| c["gossip"]["membership"] = json!("raft")).contains("unknown membership"));
-        assert!(err(&|c| { c["gossip"].as_object_mut().unwrap().remove("interval"); }).contains("interval"));
+        assert!(err(&|c| c["gossip"]["fanout"] = json!(0)).contains("fanout"));
         assert!(err(&|c| c["joiners"] = json!([worker("l40-1", "L40")])).contains("both workers and joiners"));
         assert!(err(&|c| c["workers"][0]["gpus"][0]["count"] = json!(0)).contains("positive"));
         assert!(err(&|c| c["workers"][0]["gpus"][0]["extra"] = json!(1)).contains("unknown field"));

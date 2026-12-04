@@ -90,7 +90,7 @@ fn nodes_for(c: &Config) -> Vec<torch::node::Node> {
     let forwarding = ForwardingSpec::Cells { cells: CELLS, seed: seed(), hops, hold: 0.0, jitter: 0.0 };
     let opts = PeerOptions::new(PlacementKind::Strict, Some(forwarding), 0.25, seed());
     match c.design {
-        "gossip" => clusters::gossip(&specs, layout, &opts, 0.5, 3.0),
+        "gossip" => clusters::gossip(&specs, layout, &opts, Default::default()),
         "periodic" => clusters::periodic(&specs, layout, &opts, 0.5, 3.0),
         "sampling" => clusters::sampling(&specs, layout, &opts, 3, 1.0),
         "beehive" => clusters::beehive(

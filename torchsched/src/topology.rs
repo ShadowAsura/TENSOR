@@ -1,7 +1,7 @@
 //! Neighborhood layouts.
 //!
-//! [`StableRing`] and [`FullMesh`] are [`TopologyPolicy`]s that each node
-//! applies to its own live member set, so they follow churn.
+//! [`StableRing`], [`SmallWorld`] and [`FullMesh`] are [`TopologyPolicy`]s that
+//! each node applies to its own live member set, so they follow churn.
 //! [`ring_with_shortcuts`] and [`full_mesh`] lay out a fixed list once.
 //!
 //! [`cell_of`] and [`cell_links`] split a cluster into a fixed number of
@@ -11,6 +11,7 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use crate::interfaces::{NodeSet, TopologyPolicy};
 use crate::types::ids::NodeId;
@@ -205,6 +206,100 @@ impl TopologyPolicy for StableRing {
                 out.insert(order[other]);
             }
         }
+        out
+    }
+}
+
+/// Beehive's small world (Watts-Strogatz). Members sit on a ring in
+/// [`ring_order`]; each has an edge to the `reach` members after it (so
+/// K = 2 * `reach` neighbors on average), and each of those edges is, with
+/// probability `rewire`, moved to a random member instead. Links are
+/// symmetric. Which edges move, and where to, depends on hashes of the ids,
+/// so every node computes the same graph and churn moves few links.
+pub struct SmallWorld {
+    pub reach: usize,
+    pub rewire: f64,
+    pub seed: u64,
+}
+
+/// The last graph computed on this thread: nodes with the same view share it.
+type Graph = Rc<FxMap<NodeId, Vec<NodeId>>>;
+thread_local!(static GRAPH: RefCell<Option<((u64, usize, u64, usize, u64), Graph)>> = const { RefCell::new(None) });
+
+impl SmallWorld {
+    pub fn new(reach: usize, rewire: f64, seed: u64) -> Result<SmallWorld, String> {
+        if reach < 1 {
+            return Err("a small world needs at least one neighbor on each side".into());
+        }
+        if !(0.0..=1.0).contains(&rewire) {
+            return Err("the rewiring probability must be between 0 and 1".into());
+        }
+        Ok(SmallWorld { reach, rewire, seed })
+    }
+
+    /// Every member's neighbors.
+    pub fn graph(&self, members: impl IntoIterator<Item = NodeId>) -> FxMap<NodeId, Vec<NodeId>> {
+        let order = ring_order(members, self.seed);
+        let points: Vec<u64> = order.iter().map(|&n| stable_hash(self.seed, n)).collect();
+        let count = order.len();
+        let reach = self.reach.min(count.saturating_sub(1));
+        let salt = hash_combine(self.seed, hash_str("rewire"));
+        let threshold = (self.rewire * u64::MAX as f64) as u64;
+        let mut edges: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); count];
+        for i in 0..count {
+            let mut out: Vec<usize> = Vec::with_capacity(reach);
+            for offset in 1..=reach {
+                let draw = hash_combine(hash_combine(salt, order[i].hash()), offset as u64);
+                let mut to = (i + offset) % count;
+                if self.rewire > 0.0 && draw <= threshold {
+                    let point = hash_combine(draw, salt);
+                    let start = points.partition_point(|&p| p < point) % count;
+                    // The first member from there that is not already linked.
+                    to = (0..count)
+                        .map(|step| (start + step) % count)
+                        .find(|&t| t != i && !out.contains(&t) && ring_dist(i, t, count) > reach)
+                        .unwrap_or(to);
+                }
+                out.push(to);
+            }
+            for to in out {
+                if to != i {
+                    edges[i].insert(to);
+                    edges[to].insert(i);
+                }
+            }
+        }
+        edges.into_iter().enumerate().map(|(i, peers)| (order[i], peers.into_iter().map(|p| order[p]).collect())).collect()
+    }
+}
+
+impl TopologyPolicy for SmallWorld {
+    fn name(&self) -> &'static str {
+        "small-world"
+    }
+
+    fn neighbors(&self, node_id: NodeId, live: &NodeSet) -> NodeSet {
+        let (mut sum, mut mix, mut count) = (0u64, 0u64, 0usize);
+        for &n in live.iter().chain((!live.contains(&node_id)).then_some(&node_id)) {
+            let h = stable_hash(self.seed, n);
+            sum = sum.wrapping_add(h);
+            mix ^= h.rotate_left(29).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            count += 1;
+        }
+        let key = (self.seed, self.reach, self.rewire.to_bits(), count, sum ^ mix.rotate_left(1));
+        let graph = GRAPH.with(|cached| {
+            let mut cached = cached.borrow_mut();
+            match &*cached {
+                Some((k, graph)) if *k == key => graph.clone(),
+                _ => {
+                    let graph = Rc::new(self.graph(live.iter().copied().chain(std::iter::once(node_id))));
+                    *cached = Some((key, graph.clone()));
+                    graph
+                }
+            }
+        });
+        let mut out = ord_set();
+        out.extend(graph[&node_id].iter().copied());
         out
     }
 }
@@ -726,5 +821,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn small_world_rewires_a_share_of_the_ring_and_stays_symmetric() {
+        let members: Vec<NodeId> = (0..400).map(|i| NodeId::new(&format!("w{i}"))).collect();
+        let order = ring_order(members.iter().copied(), 7);
+        let long_share = |rewire: f64| {
+            let world = SmallWorld::new(5, rewire, 7).unwrap();
+            let graph = world.graph(members.iter().copied());
+            let at: FxMap<NodeId, usize> = order.iter().enumerate().map(|(i, &n)| (n, i)).collect();
+            let (mut long, mut all) = (0, 0);
+            for (&n, peers) in &graph {
+                assert!(!peers.contains(&n));
+                for p in peers {
+                    assert!(graph[p].contains(&n));
+                    long += usize::from(ring_dist(at[&n], at[p], 400) > 5);
+                    all += 1;
+                }
+            }
+            let live: NodeSet = members.iter().copied().collect();
+            let mut mine: Vec<NodeId> = world.neighbors(members[3], &live).into_iter().collect();
+            let mut want = graph[&members[3]].clone();
+            mine.sort_by_key(|n| n.name());
+            want.sort_by_key(|n| n.name());
+            assert_eq!(mine, want);
+            assert!((9.5..=10.0).contains(&(all as f64 / 400.0)), "degree {}", all as f64 / 400.0);
+            long as f64 / all as f64
+        };
+        assert_eq!(long_share(0.0), 0.0);
+        assert!((0.07..0.13).contains(&long_share(0.1)));
+        assert!((0.25..0.35).contains(&long_share(0.3)));
     }
 }

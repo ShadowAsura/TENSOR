@@ -24,9 +24,7 @@ fn crash_cluster(names: &[&str], forwarding: bool) -> Simulator {
     let nodes = clusters::gossip(
         &specs,
         static_layout(topology::full_mesh(&ids)),
-        &options(PlacementKind::Backfill, fwd, 0),
-        0.5,
-        3.0,
+        &options(PlacementKind::Backfill, fwd, 0), Default::default(),
     )
     .unwrap();
     Simulator::new(nodes, 0.02, 0, None)
@@ -44,8 +42,8 @@ fn long(name: &str, runtime: f64) -> Arc<Job> {
 fn job_on_a_crashed_worker_is_rerun_elsewhere() {
     let mut sim = crash_cluster(&["a", "b", "c"], true);
     sim.submit(long("j1", 10.0), 1.0, id("a")); // runs on a
-    sim.submit(long("j2", 10.0), 1.0, id("a")); // runs on b
-    sim.crash(id("b"), 2.0, None);
+    sim.submit(long("j2", 10.0), 1.0, id("a")); // runs on c
+    sim.crash(id("c"), 2.0, None);
     sim.run(Some(100.0), true);
     let result = &sim.result;
 
@@ -53,16 +51,16 @@ fn job_on_a_crashed_worker_is_rerun_elsewhere() {
     assert_eq!(interrupted.len(), 1);
     match &interrupted[0].metric {
         Metric::JobInterrupted { job_id, worker, reason } => {
-            assert_eq!((job_id.name(), worker.name(), reason.as_ref()), ("j2", "b", "no heartbeat"));
+            assert_eq!((job_id.name(), worker.name(), reason.as_ref()), ("j2", "c", "no heartbeat"));
         }
         _ => unreachable!(),
     }
     assert!(4.0 < interrupted[0].time && interrupted[0].time < 4.2, "{}", interrupted[0].time);
-    assert_eq!(started_on(result, "j2"), vec![id("b"), id("c")]);
+    assert_eq!(started_on(result, "j2"), vec![id("c"), id("b")]);
     assert_eq!(completed(result), job_ids(["j1".to_string(), "j2".to_string()]));
     let lost_runs: Vec<_> = result.executions.iter().filter(|e| e.interrupted).collect();
     assert_eq!(lost_runs.len(), 1);
-    assert_eq!((lost_runs[0].node_id, lost_runs[0].job_id, lost_runs[0].end), (id("b"), JobId::new("j2"), 2.0));
+    assert_eq!((lost_runs[0].node_id, lost_runs[0].job_id, lost_runs[0].end), (id("c"), JobId::new("j2"), 2.0));
     assert!(result.lost_jobs.is_empty());
     assert_eq!(result.dropped.get(MsgKind::Heartbeat), 0);
 }
@@ -169,9 +167,7 @@ fn lossy_run(seed: u64, probability: f64) -> (Vec<(Arc<Job>, f64)>, SimResult) {
             PlacementKind::Backfill,
             Some(ForwardingSpec::Ring { order: Some(ids.clone()), seed: 0, hold: 0.0, jitter: 0.0 }),
             seed,
-        ),
-        0.5,
-        3.0,
+        ), Default::default(),
     )
     .unwrap();
     let mut sim = Simulator::new(nodes, 0.02, seed, None);
@@ -237,7 +233,7 @@ fn swim_membership() -> clusters::MembershipFactory {
 fn swim_spec() -> clusters::PeerSpec {
     clusters::PeerSpec {
         membership: swim_membership(),
-        dissemination: clusters::DisseminationSpec::Gossip { interval: 0.5, max_staleness: 3.0 },
+        dissemination: clusters::DisseminationSpec::Gossip(Default::default()),
         placement: PlacementKind::Backfill,
         forwarding: Some(ForwardingSpec::Ring { order: None, seed: SEED, hold: 0.0, jitter: 0.0 }),
         retry_interval: 0.25,
@@ -259,7 +255,7 @@ fn swim_sim() -> Simulator {
         lease_seconds: 30.0,
         addresses: Default::default(),
     };
-    let nodes = clusters::gossip(&specs, Layout::Dynamic(swim_membership()), &opts, 0.5, 3.0).unwrap();
+    let nodes = clusters::gossip(&specs, Layout::Dynamic(swim_membership()), &opts, Default::default()).unwrap();
     Simulator::new(nodes, 0.02, 0, None)
 }
 

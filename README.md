@@ -14,21 +14,34 @@ needs physical GPUs.
 | Design | How schedulers learn about free capacity |
 | --- | --- |
 | `centralized` | Workers report to one coordinator, which schedules every job from a complete view. |
-| `gossip` | Every interval, each node sends its own status plus every fresh record it knows to one random neighbor. Nodes keep records only about their neighbors. On a full mesh this is "global gossip", OpenTela-style. |
+| `gossip` | A node keeps a record of every node. When it learns of a change (its own, or a newer record from a peer), it passes it to `fanout` random neighbors (default 3) after `rumor_delay` (default 10 ms). Every `sync_interval` (default 30 s) it also sends its whole view to one neighbor, which repairs what was missed. |
 | `periodic` | Every interval, each node sends only its own status to every neighbor (Navigator-style bounded staleness). |
 | `beehive` | Try local GPUs, then reserve on sampled neighbors and route jobs through the neighborhood. |
 | `sampling` | No standing view. For each placement round, a scheduler probes `sample_size - 1` random neighbors (Sparrow-style). |
 
+Every message goes to one node. IP multicast (as Navigator uses, in hardware)
+would cut `periodic`'s send traffic to one copy per interval instead of one per
+neighbor, but not its receive load, since every node still receives and
+processes every status. It would need a UDP path beside the HTTP API and a
+network that carries multicast, and is not implemented. The simulator charges
+no CPU for sending, so it would not change simulated delays or node load.
+
 The peer-to-peer designs (all but centralized) run a worker and a scheduler
 on every node, with neighborhoods from a ring with seeded shortcuts, a
-full mesh, or [cells](#cells). In all of them:
+full mesh, or [cells](#cells). A node's neighbors are the nodes it sends to
+and forwards to. Its gossip or periodic records cover whoever it hears about:
+with gossip, the whole cluster (or cell) even on a ring, which only changes
+the path news takes; with periodic, only its neighbors. In the experiment
+runner the flat designs use a full mesh by default, except Beehive, which
+uses a small world (a ring of `beehive_k` neighbors with a share `rewire` of
+the edges moved to random nodes). In all of them:
 
 - Workers own their GPUs. A reservation is granted or rejected atomically
   at the worker, so stale views can cause rejections but never overbooking.
   A rejection carries the worker's current status, which corrects a
   scheduler's standing view at once.
-- For designs with standing views, records older than the staleness limit
-  count as unknown.
+- With periodic, records older than the staleness limit count as unknown.
+  Gossip records are replaced by newer ones and dropped with their node.
 - An unplaceable job is forwarded to another scheduler, and waiting jobs
   retry on an interval. Beehive chooses a neighbor; other designs follow
   the ring.
@@ -161,7 +174,7 @@ With SWIM, cells also handle churn:
   joiners are not allowed.
 
 ```json
-"gossip": {
+"periodic": {
   "topology": "cells", "cells": 12, "contacts": 5, "cell_hops": 0,
   "interval": 0.5, "max_staleness": 3.0, "retry_interval": 0.25,
   "membership": {"kind": "swim", "introducers": ["w1", "w2", "w3"]}
@@ -178,24 +191,22 @@ The SWIM options `directory_size`,
 node's records about other nodes at the end of a run (membership records,
 links, the worker statuses that gossip and periodic keep, and the SWIM join
 directory). In the
-simulator, with static membership, cells of about 8 nodes, 5 contacts, and
-load scaled with the cluster (5 seeds):
+simulator, with static membership, cells of about 8 nodes, 5 contacts, a full
+mesh and load 0.9 (5 seeds, 120 s of arrivals):
 
-| Nodes | gossip (ring) | cells-gossip | sampling | cells-sampling |
+| Nodes | gossip | cells-gossip | sampling | cells-sampling |
 | --- | --- | --- | --- | --- |
-| 24 | 27 | 26 | 24 | 18 |
-| 96 | 99 | 34 | 96 | 26 |
-| 384 | 387 | 34 | 384 | 26 |
+| 24 | 47 | 26 | 24 | 18 |
+| 96 | 191 | 34 | 96 | 26 |
+| 384 | 767 | 34 | 384 | 26 |
 
-Sampling keeps no worker status; its records are the list of nodes it can
-sample from, which any random sampler needs. Cells shrink that list to the
-cell plus contacts. Scheduling delay and utilization of the cell designs
-matched or slightly beat the flat ones at every size, within the noise of 5
-seeds. With SWIM, contact maintenance adds about 4% to 15% more messages and
-1% to 4% more bytes when nothing fails. When a fifth of the nodes crash for good, it cut
-mean scheduling delay by 4% to 9%. See
-[experiments/README.md](experiments/README.md) to rerun these with the
-`cells-*` designs.
+Gossip keeps a member record and a status per node. Sampling keeps no worker
+status; its records are the list of nodes it can sample from. At 384 nodes
+`cells-gossip` sent 103 MB against 3.1 GB for `gossip` and waited less (mean
+delay 0.07 s against 0.13 s), but completion took twice as long (6.3 s
+against 3.1 s): with `fastest` placement, a node that sees only 8 others
+finds a fast GPU less often. See [experiments/README.md](experiments/README.md)
+to rerun these and to compare larger cells.
 
 **Limits.**
 - The join directory holds up to `directory_size` nodes per cell it has heard
@@ -256,7 +267,7 @@ few hand-made jobs (`cargo run --release --manifest-path torchsched/Cargo.toml
 --example simulate`):
 
 ```rust
-let nodes = clusters::gossip(&specs, layout, &options, 0.5, 3.0)?;
+let nodes = clusters::gossip(&specs, layout, &options, Default::default())?;
 let mut sim = Simulator::new(nodes, 0.02, 0, None);
 sim.submit(Arc::new(job), at, node); // for each job
 let result = sim.run(Some(10_000.0), true);
@@ -433,4 +444,7 @@ two neighbors, a one-second probe timeout, 5 ms route wait, 20 hops, and
 0.25 s retry. The experiment runner includes it in design comparisons under its own placement
 label; strict FIFO and backfill settings do not apply to it.
 Job priorities, preemption, and the paper's CMS and dispatcher are not
-implemented. Fault recovery retains TORCH's at-least-once semantics.
+implemented, and the next hop is a random unvisited neighbor. SWIM stands in
+for the CMS, which also resubmits tasks: here a job lost with its node stays
+lost. In the experiment runner, flat Beehive's overlay is the small world set
+by `beehive_k` (default 20) and `rewire` (default 0.1). Fault recovery retains TORCH's at-least-once semantics.

@@ -62,7 +62,7 @@ fn workers(ids: &[NodeId]) -> Vec<torch::types::NodeSpec> {
 }
 
 fn gossip_nodes(ids: &[NodeId], layout: Layout, cells: usize, seed: u64) -> Vec<torch::node::Node> {
-    clusters::gossip(&workers(ids), layout, &peer_options(cells, seed), 0.5, 3.0).unwrap()
+    clusters::gossip(&workers(ids), layout, &peer_options(cells, seed), Default::default()).unwrap()
 }
 
 fn swim_nodes(ids: &[NodeId], cells: usize, seed: u64, contacts: usize) -> Vec<torch::node::Node> {
@@ -311,7 +311,7 @@ fn joining(initial: &[NodeId], contacts: usize) -> (Simulator, clusters::NodeBui
     let nodes = gossip_nodes(initial, Layout::Dynamic(make()), JCELLS, JSEED);
     let build = clusters::peer_node(PeerSpec {
         membership: make(),
-        dissemination: DisseminationSpec::Gossip { interval: 0.5, max_staleness: 3.0 },
+        dissemination: DisseminationSpec::Gossip(Default::default()),
         placement: PlacementKind::Backfill,
         forwarding: Some(forwarding(JCELLS, JSEED)),
         retry_interval: 0.25,

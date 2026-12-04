@@ -73,7 +73,7 @@ variable "cluster_file" {
 variable "workers_file" {
   description = <<-EOT
     The workers, one VM each, as written by `torch-tools cluster --nodes N`
-    (relative to this folder). The committed file has 12 nodes.
+    (relative to this folder). The committed file has 31 nodes.
   EOT
   type        = string
   default     = "workers.json"
@@ -83,11 +83,21 @@ variable "instance_type" {
   description = <<-EOT
     VM type. Jobs are simulated, so the nodes only need CPU and a little memory;
     the declared GPUs are part of the cluster config, not the hardware. Mind the
-    account's vCPU quota: new accounts often allow about 32 vCPUs, which is 16 of
-    these 2-vCPU VMs.
+    account's vCPU quota: new accounts often allow about 32 vCPUs, and the
+    default 32 VMs of this 1-vCPU type use all 32.
   EOT
   type        = string
-  default     = "t3.small"
+  default     = "t2.small"
+}
+
+variable "cells" {
+  description = <<-EOT
+    The number of cells, for designs that cluster_file runs in cells. It
+    replaces the file's own count, which suits the six-node Docker demo. The
+    default gives the 31 workers cells of about 8, the sweeps' default size.
+  EOT
+  type        = number
+  default     = 4
 }
 
 variable "forward_hold" {

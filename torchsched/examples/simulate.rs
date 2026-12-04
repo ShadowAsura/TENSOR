@@ -24,7 +24,7 @@ fn main() -> Result<(), String> {
         members: None,
         links: None,
     };
-    let nodes = clusters::gossip(&specs, layout, &options, 0.5, 3.0)?;
+    let nodes = clusters::gossip(&specs, layout, &options, Default::default())?;
 
     let mut sim = Simulator::new(nodes, 0.02, 0, None);
     // 50 one-GPU jobs, one every third of a second, faster on faster GPUs.

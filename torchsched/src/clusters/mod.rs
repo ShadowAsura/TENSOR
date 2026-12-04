@@ -18,6 +18,7 @@ use crate::interfaces::{
 };
 use crate::dissemination::centralized::CentralizedDissemination;
 use crate::dissemination::gossip::GossipDissemination;
+pub use crate::dissemination::gossip::RumorOptions;
 use crate::dissemination::periodic::PeriodicDissemination;
 use crate::dissemination::sampling::SamplingDissemination;
 use crate::forwarding::cells::{ring_in_cells, DEFAULT_CELL_HOPS};
@@ -33,7 +34,7 @@ use crate::placement::first_fit::FirstFit;
 use crate::placement::sia::SiaPlacement;
 use crate::scheduler::{Scheduler, SchedulerConfig};
 use crate::topology::{
-    cell_groups, cell_links, cell_of, node_contacts, ring_order, ring_with_shortcuts, FullMesh, StableRing,
+    cell_groups, cell_links, cell_of, node_contacts, ring_order, ring_with_shortcuts, FullMesh, SmallWorld, StableRing,
 };
 use crate::types::NodeSpec;
 use crate::util::{ord_set, FxSet, OrdMap, Rng};
@@ -173,7 +174,7 @@ impl ForwardingSpec {
 
 #[derive(Clone, Debug)]
 pub enum DisseminationSpec {
-    Gossip { interval: f64, max_staleness: f64 },
+    Gossip(RumorOptions),
     Periodic { interval: f64, max_staleness: f64 },
     Sampling { sample_size: usize, probe_timeout: f64 },
     Centralized { coordinator: NodeId },
@@ -182,9 +183,7 @@ pub enum DisseminationSpec {
 impl DisseminationSpec {
     pub fn make(&self, info: &NodeInfo) -> Box<dyn DisseminationRole> {
         match self {
-            DisseminationSpec::Gossip { interval, max_staleness } => {
-                Box::new(GossipDissemination::new(info, *interval, *max_staleness))
-            }
+            DisseminationSpec::Gossip(options) => Box::new(GossipDissemination::new(info, *options)),
             DisseminationSpec::Periodic { interval, max_staleness } => {
                 Box::new(PeriodicDissemination::new(info, *interval, *max_staleness))
             }
@@ -589,18 +588,17 @@ pub fn peer_to_peer(
     Ok((nodes, build))
 }
 
-/// Every node gossips its view of the cluster with its neighbors. Jobs may
-/// be submitted to any node, which places them using its own view. A job
-/// no node in a scheduler's view has room for is handed to the next
-/// scheduler chosen by `options.forwarding`.
+/// Every node keeps a view of the whole cluster (or its cell) and passes news
+/// of changes to random neighbors. Jobs may be submitted to any node, which
+/// places them using its own view. A job no node in a scheduler's view has
+/// room for is handed to the next scheduler chosen by `options.forwarding`.
 pub fn gossip(
     workers: &[NodeSpec],
     layout: Layout,
     options: &PeerOptions,
-    interval: f64,
-    max_staleness: f64,
+    rumor: RumorOptions,
 ) -> Result<Vec<Node>, String> {
-    Ok(peer_to_peer(workers, layout, options, DisseminationSpec::Gossip { interval, max_staleness }, None)?.0)
+    Ok(peer_to_peer(workers, layout, options, DisseminationSpec::Gossip(rumor), None)?.0)
 }
 
 /// Like [`gossip`], but every `interval` seconds each node sends only its
@@ -657,6 +655,8 @@ pub fn beehive(
 pub enum TopologyKind {
     FullMesh,
     StableRing { radius: usize, seed: u64 },
+    /// Beehive's rewired ring: `reach` neighbors on each side before rewiring.
+    SmallWorld { reach: usize, rewire: f64, seed: u64 },
 }
 
 impl TopologyKind {
@@ -664,6 +664,7 @@ impl TopologyKind {
         Ok(match self {
             TopologyKind::FullMesh => Box::new(FullMesh),
             TopologyKind::StableRing { radius, seed } => Box::new(StableRing::new(radius, seed)?),
+            TopologyKind::SmallWorld { reach, rewire, seed } => Box::new(SmallWorld::new(reach, rewire, seed)?),
         })
     }
 }

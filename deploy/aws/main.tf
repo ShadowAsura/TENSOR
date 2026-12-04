@@ -15,14 +15,19 @@ locals {
   private_ips = { for i, id in local.node_ids : id => cidrhost(aws_subnet.cluster.cidr_block, 10 + i) }
   addresses   = { for id, ip in local.private_ips : id => "http://${ip}:8000" }
 
-  # Design options come from var.cluster_file; the hold is set here.
+  # Design options come from var.cluster_file; the hold and the number of
+  # cells are set here.
   design_options = {
-    for name in ["gossip", "periodic", "sampling"] :
-    name => merge(local.base[name], { forward_hold = var.forward_hold })
+    for name in ["gossip", "periodic", "sampling", "beehive"] :
+    name => merge(
+      local.base[name],
+      { for k, v in { forward_hold = var.forward_hold } : k => v if name != "beehive" },
+      { for k, v in { cells = var.cells } : k => v if try(local.base[name].topology, "") == "cells" },
+    )
   }
 
   cluster = merge(
-    { for k, v in local.base : k => v if !contains(["workers", "joiners", "addresses", "published", "gossip", "periodic", "sampling"], k) },
+    { for k, v in local.base : k => v if !contains(["workers", "joiners", "addresses", "published", "gossip", "periodic", "sampling", "beehive"], k) },
     local.design_options,
     { workers = local.workers, addresses = local.addresses },
   )

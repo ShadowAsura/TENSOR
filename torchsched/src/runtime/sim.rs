@@ -275,6 +275,21 @@ impl Simulator {
         self.schedule(at, node_id, Item::Crash { restart_at }, None);
     }
 
+    /// Submitted jobs not yet completed, failed or lost.
+    pub fn unfinished_jobs(&self) -> usize {
+        self.unfinished.len()
+    }
+
+    /// Whether no event is left to process.
+    pub fn idle(&self) -> bool {
+        self.pq.is_empty()
+    }
+
+    /// GPUs held by the jobs running now.
+    pub fn gpus_in_use(&self) -> u64 {
+        self.running.values().map(|&(_, _, gpus, _)| u64::from(gpus)).sum()
+    }
+
     /// Process events until none remain or the next one is after `until`.
     /// With `until_jobs_done` also stop once every submitted job completed
     /// or failed (periodic protocols never run out of events).

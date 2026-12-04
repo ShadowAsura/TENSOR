@@ -17,9 +17,7 @@ fn gossip_sim(specs: &[NodeSpec], losses: Vec<MessageLoss>) -> Simulator {
     let nodes = clusters::gossip(
         specs,
         static_layout(torch::topology::full_mesh(&ids)),
-        &options(PlacementKind::Backfill, fwd, 0),
-        0.5,
-        3.0,
+        &options(PlacementKind::Backfill, fwd, 0), Default::default(),
     )
     .unwrap();
     let mut sim = Simulator::new(nodes, 0.02, 0, None);
@@ -111,7 +109,8 @@ fn lost_status_messages_are_bridged_by_forwarding() {
     assert_eq!(sim.nodes[&id("a")].dissemination.view_len(), 0);
     assert!(sim.result.dropped.get(MsgKind::StatusPush) > 0);
 
-    sim.run(Some(8.0), false);
+    // Rumors are not repeated: the next full sync brings what was lost.
+    sim.run(Some(100.0), false);
     assert_eq!(sim.nodes[&id("a")].dissemination.view_len(), 2); // b and c
 }
 
@@ -162,8 +161,8 @@ fn simulator_applies_crashes_like_direct_calls() {
 fn a_partitioned_worker_keeps_running_and_the_job_runs_twice() {
     let mut sim = abc_a100();
     sim.submit(job("j0", 1, 40.0, &[("A100", 30.0)]), 1.0, id("a")); // fills a
-    sim.submit(job("j1", 1, 40.0, &[("A100", 10.0)]), 2.0, id("a")); // runs on b
-    let p = Partition::new([id("b")], 4.0, Some(20.0)).unwrap();
+    sim.submit(job("j1", 1, 40.0, &[("A100", 10.0)]), 2.0, id("a")); // runs on c
+    let p = Partition::new([id("c")], 4.0, Some(20.0)).unwrap();
     sim.apply(&Scenario::new(vec![], None, vec![p], vec![], vec![], vec![]).unwrap(), None, 2.0).unwrap();
     sim.run(Some(100.0), true);
     let r = &sim.result;
@@ -171,11 +170,11 @@ fn a_partitioned_worker_keeps_running_and_the_job_runs_twice() {
     let interrupted = observed(r, |m| matches!(m, Metric::JobInterrupted { .. }));
     assert_eq!(interrupted.len(), 1);
     assert!(matches!(&interrupted[0].metric, Metric::JobInterrupted { job_id, worker, .. }
-        if job_id.name() == "j1" && *worker == id("b")));
+        if job_id.name() == "j1" && *worker == id("c")));
     let started = started_on(r, "j1");
-    assert_eq!(started.iter().filter(|w| **w == id("b")).count(), 1);
     assert_eq!(started.iter().filter(|w| **w == id("c")).count(), 1);
-    // b was cut off, not crashed: its run finished too, so j1 ran twice.
+    assert_eq!(started.iter().filter(|w| **w == id("b")).count(), 1);
+    // c was cut off, not crashed: its run finished too, so j1 ran twice.
     let mut runs: Vec<(&str, bool)> =
         r.executions.iter().filter(|e| e.job_id.name() == "j1").map(|e| (e.node_id.name(), e.interrupted)).collect();
     runs.sort();

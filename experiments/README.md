@@ -40,10 +40,22 @@ python -m experiments.sweep --out results/sweeps --trace trace.tsv --load 0.9 --
     --sweep sample-size=2,3,4 --sweep radius=1,2,3
 ```
 
-The default compares centralized, global gossip, ring gossip, periodic,
-sampling and Beehive. The first five use `fastest` placement (backfill, taking
-the group with room that runs the job fastest); Beehive uses its own
-local-first scheduling strategy. Each runs on static and dynamic membership. Every case uses the
+The default compares centralized, gossip, periodic, sampling and Beehive. The
+first four use `fastest` placement (backfill, taking the group with room that
+runs the job fastest); Beehive uses its own local-first scheduling strategy.
+Each runs on static and dynamic membership.
+
+**Who sees whom.** Flat designs use a full mesh: gossip and periodic keep every
+node's status, and sampling probes any node. `--flat-topology ring` (with
+`--radius`) limits whom they send to instead, which for periodic and sampling
+also limits what they see. Flat Beehive uses a small world: a ring of
+`--beehive-k` neighbors (default 20) with a share `--rewire` (default 0.1) of
+the edges moved to random nodes. `--fanout` (3), `--rumor-delay` (0.01 s) and
+`--sync-interval` (30 s) set gossip. `--probe-count` (2) is the number of other
+nodes Beehive asks for a reservation; sampling's `--sample-size` counts the
+sampling node itself, so it asks one node fewer.
+
+Every case uses the
 same workload for a given seed: centralized jobs enter through the
 coordinator, while peer-to-peer jobs enter round-robin over the workers in a
 seeded random order (the Docker demo uses the same order).
@@ -133,8 +145,10 @@ one line per design and membership.
 
 Each `--sweep` is one factor at a time: only that parameter changes while
 the rest stay at their baseline values. Parameters apply only where they
-mean something: interval and staleness to gossip/periodic designs, sample
-size to sampling, and radius to ring-topology designs. Repeat `--sweep` for
+mean something: interval and staleness to periodic designs, fanout,
+rumor-delay and sync-interval to gossip ones, sample size to sampling,
+beehive-k and rewire to flat Beehive, probe-count to Beehive, and radius to designs with a ring (flat
+ones with `--flat-topology ring`, and between cells). Repeat `--sweep` for
 several parameters. Values equal to the baseline are not rerun.
 
 ### Target load and warm-up
@@ -156,6 +170,40 @@ python -m experiments.sweep --out results/load --trace trace.tsv \
     --designs centralized gossip cells-gossip --placement backfill \
     --load 0.9 --warmup 30 --sweep nodes=24,96,384
 ```
+
+### Overloaded runs
+
+By default a run in which some job never finishes is an error.
+`--allow-unfinished` reports it instead, usually with `--time-limit`.
+`completed` and `never_started` count the jobs, and `delay_early`,
+`delay_middle` and `delay_late` are the mean delay of the jobs arriving in
+each third of the measured window (a job that never started counts as having
+waited until the end of the run). A design that cannot keep up shows delay
+growing from the first third to the last; `max_node_busy` shows whether a
+node is the bottleneck. When jobs are unfinished, completion times cover only
+the finished ones.
+
+### Over simulated time
+
+`--sample-interval SECONDS` also writes `timeline.csv`, one line per run and
+interval of simulated time, as the run goes: a run that is killed keeps what it
+had written. Sampling only pauses the simulator, so results are the same with
+or without it.
+
+| Column | Meaning |
+| --- | --- |
+| `time`, `seconds` | end and length of the interval (the last one ends with the run) |
+| `arrived_total`, `completed_total`, `lost_total` | jobs so far |
+| `waiting` | jobs that arrived, were not lost and have not started yet |
+| `gpus_in_use` | GPUs held by running jobs at `time` |
+| `started`, `delay` | jobs that first started in the interval, and their mean delay |
+| `completed`, `completion_time` | the same for jobs that finished |
+| `rejected` | reservations rejected in the interval |
+| `messages`, `traffic_bytes` | sent in the interval |
+| `max_node_busy`, `mean_node_busy` | share of the interval spent handling messages |
+
+Warm-up does not apply: every job counts. `delay` covers only jobs that
+started, so read it with `waiting`, which grows when a design falls behind.
 
 ### Percentiles and request length
 
@@ -316,17 +364,27 @@ deterministic: the same code and arguments produce the same metrics.
 
 ## `report_data.py`
 
-The data behind the report, all with SWIM: tune every configuration at 400 and
-1600 nodes (5 seeds), pick each family's lowest mean completion time, score the
-picks on 30 new seeds, repeat the peer picks with nodes crashing and returning,
-and run the 1600-node picks at 3200 nodes. Its docstring has the stages and
-output files. Build the release binary first; the run keeps its own copy, with
-the commit and any uncommitted changes in `build.txt`.
+The data behind the report, all with SWIM. At 200, 400 and 800 nodes it tunes every
+configuration (5 seeds), picks each family's lowest mean completion time and
+scores the picks on 30 new seeds. At 800 nodes it leaves out the settings that
+did poorly at the smaller sizes, unless one was picked there. It also scores
+the best 32-node cell configurations at every size, for curves with the cell
+size fixed. At 1600 and 3200 nodes it runs the 800-node
+picks, and shows where `centralized` and flat `periodic` stop keeping up. It
+also repeats the peer picks with nodes crashing and returning, and compares
+ring neighbors with full ones at 400 nodes. Its docstring has the stages,
+their order and the output files. Build the release binary first; the run keeps
+its own copy, with the commit and any uncommitted changes in `build.txt`. Each
+stage also gets a `{stage}_timeline.csv` ([over simulated time](#over-simulated-time)). All
+stages share one queue, so a score starts as soon as its own tuning is done.
 
 ```sh
-python -m experiments.report_data results/report_data --trace trace.tsv
-python -m experiments.report_data results/report_data --collect
+python -m experiments.report_data results/report --trace trace.tsv
+python -m experiments.report_data results/report --collect
 ```
+
+`--nodes`, `--large-nodes`, `--loads`, `--large-loads`, `--score-seeds` and
+`--large-seeds` make the run smaller.
 
 ## `compare_cloud.py`
 
