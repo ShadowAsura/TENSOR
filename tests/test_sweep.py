@@ -1,6 +1,6 @@
 """
 Tests for the experiment report: statistics, summaries, output files, and the
-driver around the Rust `torch-sweep` binary (skipped when it is not built).
+driver around the Rust `tensor-sweep` binary (skipped when it is not built).
 """
 
 import csv
@@ -147,7 +147,7 @@ def test_write_outputs_creates_machine_readable_results_and_report(tmp_path):
     assert "centralized" not in (charts / "sweep_interval_backfill_delay.svg").read_text()
 
 
-@pytest.mark.skipif(find_binary() is None, reason="torch-sweep is not built")
+@pytest.mark.skipif(find_binary() is None, reason="tensor-sweep is not built")
 def test_driver_runs_the_real_binary_on_a_tiny_sweep(tmp_path):
     out = tmp_path / "out"
     trace = tmp_path / "trace.tsv"  # made up: 8B, 32B and 70B requests a second apart

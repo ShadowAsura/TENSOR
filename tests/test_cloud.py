@@ -48,8 +48,8 @@ def test_kill_and_restart_target_the_nodes_container():
     control.kill("w1")
     control.restart("w1")
     assert remote_commands(run) == [
-        ("ec2-user@10.0.0.1", "sudo docker kill torch"),
-        ("ec2-user@10.0.0.1", "sudo docker start torch"),
+        ("ec2-user@10.0.0.1", "sudo docker kill tensor"),
+        ("ec2-user@10.0.0.1", "sudo docker start tensor"),
     ]
     assert run.calls[0][0] == "ssh"
     assert ["-i", "id"] == run.calls[0][run.calls[0].index("-i") : run.calls[0].index("-i") + 2]
@@ -60,7 +60,7 @@ def test_launch_runs_chosen_nodes_and_clears_the_rest():
     control = SshControl(HOSTS, run=run)
     control.launch(
         ["w1", "w2"],
-        image="repo/torch:1",
+        image="repo/tensor:1",
         design="gossip",
         membership="swim",
         execution_scale=0.5,
@@ -68,21 +68,21 @@ def test_launch_runs_chosen_nodes_and_clears_the_rest():
     by_host = dict(remote_commands(run))
     for host, node in (("ec2-user@10.0.0.1", "w1"), ("ec2-user@10.0.0.2", "w2")):
         command = by_host[host]
-        assert "docker run -d --name torch --network host" in command
+        assert "docker run -d --name tensor --network host" in command
         assert f"--node={node}" in command
         assert "--design=gossip" in command
         assert "--membership=swim" in command
         assert "--execution-scale=0.5" in command
         assert "--allow-fault-injection" in command
-        assert "repo/torch:1" in command
+        assert "repo/tensor:1" in command
     # The coordinator is not part of this design: nothing runs there.
     assert "docker run" not in by_host["ec2-user@10.0.0.9"]
-    assert "docker rm -f torch" in by_host["ec2-user@10.0.0.9"]
+    assert "docker rm -f tensor" in by_host["ec2-user@10.0.0.9"]
 
 
 def test_launch_pulls_the_image_before_replacing_the_container():
     run = FakeRun()
-    image = "123456789012.dkr.ecr.us-west-2.amazonaws.com/torch:latest"
+    image = "123456789012.dkr.ecr.us-west-2.amazonaws.com/tensor:latest"
     SshControl({"w1": "h"}, run=run).launch(["w1"], image=image, design="gossip")
     command = run.calls[0][-1]
     login = command.index("aws ecr get-login-password --region us-west-2")
@@ -94,8 +94,8 @@ def test_launch_pulls_the_image_before_replacing_the_container():
 
 def test_launch_does_not_log_in_to_other_registries():
     run = FakeRun()
-    SshControl({"w1": "h"}, run=run).launch(["w1"], image="repo/torch:1", design="gossip")
-    assert run.calls[0][-1].startswith("sudo docker pull -q repo/torch:1 ")
+    SshControl({"w1": "h"}, run=run).launch(["w1"], image="repo/tensor:1", design="gossip")
+    assert run.calls[0][-1].startswith("sudo docker pull -q repo/tensor:1 ")
 
 
 def test_launch_sends_the_bearer_token_on_stdin_only():
@@ -103,7 +103,7 @@ def test_launch_sends_the_bearer_token_on_stdin_only():
     control = SshControl(HOSTS, run=run)
     control.launch(
         ["w1"],
-        image="repo/torch:1",
+        image="repo/tensor:1",
         design="gossip",
         auth_token="0123456789abcdef",
     )
@@ -111,7 +111,7 @@ def test_launch_sends_the_bearer_token_on_stdin_only():
     assert "cat | sudo docker run" in command
     assert "--env-file /dev/stdin" in command
     # Only the node being launched gets the token, and never in an argument.
-    assert run.inputs == {"ec2-user@10.0.0.1": "TORCH_AUTH_TOKEN=0123456789abcdef\n"}
+    assert run.inputs == {"ec2-user@10.0.0.1": "TENSOR_AUTH_TOKEN=0123456789abcdef\n"}
     assert not any("0123456789abcdef" in argument for call in run.calls for argument in call)
 
 
@@ -124,18 +124,18 @@ def test_launch_sends_the_admin_token_on_stdin_too():
         auth_token="0123456789abcdef",
         admin_token="fedcba9876543210",
     )
-    assert run.inputs == {"h": "TORCH_AUTH_TOKEN=0123456789abcdef\nTORCH_ADMIN_TOKEN=fedcba9876543210\n"}
+    assert run.inputs == {"h": "TENSOR_AUTH_TOKEN=0123456789abcdef\nTENSOR_ADMIN_TOKEN=fedcba9876543210\n"}
     assert not any("fedcba9876543210" in argument for call in run.calls for argument in call)
 
 
 def test_a_public_cluster_does_not_launch_without_an_admin_token(tmp_path, monkeypatch, capsys):
     config = tmp_path / "cluster.json"
     config.write_text(json.dumps({"ssh": {"w1": "h"}, "public_api": True}))
-    monkeypatch.setenv("TORCH_AUTH_TOKEN", "0123456789abcdef")
-    monkeypatch.delenv("TORCH_ADMIN_TOKEN", raising=False)
+    monkeypatch.setenv("TENSOR_AUTH_TOKEN", "0123456789abcdef")
+    monkeypatch.delenv("TENSOR_ADMIN_TOKEN", raising=False)
     with pytest.raises(SystemExit):
         main(["--config", str(config), "launch", "--design", "gossip"])
-    assert "set TORCH_ADMIN_TOKEN" in capsys.readouterr().err
+    assert "set TENSOR_ADMIN_TOKEN" in capsys.readouterr().err
 
 
 def test_launch_timeout_is_reported_without_the_command():
@@ -248,13 +248,13 @@ def test_percentile_interpolates_without_mutating():
 
 
 def test_find_tool_prefers_the_env_dir_and_explains_a_missing_build(tmp_path, monkeypatch):
-    tool = tmp_path / "torch-tools"
+    tool = tmp_path / "tensor-tools"
     tool.write_text("#!/bin/sh\n")
     tool.chmod(0o755)
-    monkeypatch.setenv("TORCH_BIN_DIR", str(tmp_path))
+    monkeypatch.setenv("TENSOR_BIN_DIR", str(tmp_path))
     assert find_tool() == str(tool)
-    with pytest.raises(ToolError, match="cargo build --release --manifest-path torchsched/Cargo.toml"):
-        find_tool("torch-no-such-tool")
+    with pytest.raises(ToolError, match="cargo build --release --manifest-path tensorsched/Cargo.toml"):
+        find_tool("tensor-no-such-tool")
 
 
 def test_injected_losses_move_scenario_times_to_the_wall_clock():
@@ -264,7 +264,7 @@ def test_injected_losses_move_scenario_times_to_the_wall_clock():
         sent[url] = json
         return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
 
-    # the shape `torch-tools scenario` prints: `end` only when the loss ends
+    # the shape `tensor-tools scenario` prints: `end` only when the loss ends
     scenario = Scenario(
         losses=[
             {"probability": 0.05, "start": 0.0},

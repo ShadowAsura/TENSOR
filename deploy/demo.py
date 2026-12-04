@@ -1,5 +1,5 @@
 """
-Submit a seeded workload to a running TORCH cluster and check the results.
+Submit a seeded workload to a running TENSOR cluster and check the results.
 
 Start a cluster first (see compose.yaml in this folder), then run from the
 repository root with the same design:
@@ -8,13 +8,13 @@ repository root with the same design:
     python -m deploy.demo --cluster deploy/cluster.json --trace trace.tsv --design gossip \\
         --load 0.9 --duration 40 --seed 3
 
-The jobs are `torch-sweep`'s: requests drawn from the serving trace with
+The jobs are `tensor-sweep`'s: requests drawn from the serving trace with
 Poisson arrivals, offering `--load` to this cluster's GPUs for `--duration`
 workload seconds. The trace is not in the repository; see
 experiments/README.md for how to download and prepare it.
 
 Jobs are submitted at their workload arrival times multiplied by
-`--execution-scale` (keep it equal to the cluster's TORCH_EXECUTION_SCALE).
+`--execution-scale` (keep it equal to the cluster's TENSOR_EXECUTION_SCALE).
 The demo waits until every job completes, checks that every GPU is free
 again and that no message failed while it ran, and prints per-job results
 and the traffic it caused. Counters are compared with a snapshot taken just
@@ -24,7 +24,7 @@ schedulers remember finished jobs and would ignore reused ids, so the demo
 can run again on the same cluster. It exits nonzero if any check fails.
 
 `--scenario FILE` injects the faults a scenario file describes (the format
-is that of `torchsched/src/scenarios.rs`; examples are in deploy/scenarios). Its times are
+is that of `tensorsched/src/scenarios.rs`; examples are in deploy/scenarios). Its times are
 workload seconds, scaled by `--execution-scale` like arrivals, and random
 crashes are picked with `--seed`:
 
@@ -49,7 +49,7 @@ crashes are picked with `--seed`:
   one of the config's `joiners`, with the same GPUs). A leave asks the
   node to leave (`POST /leave`); jobs it still holds once it has left are
   reported as lost with it. Both need dynamic membership: start the
-  cluster with TORCH_MEMBERSHIP=swim (or registry for centralized) and
+  cluster with TENSOR_MEMBERSHIP=swim (or registry for centralized) and
   pass the same `--membership` here.
 
 Jobs are submitted only to nodes the scenario never crashes, cuts off,
@@ -61,7 +61,7 @@ restarts become `docker kill` and `docker start` over SSH, and message
 losses and leaves work as before. Partitions and joins need Compose.
 
 `--results FILE` writes the run's metrics as JSON, named like the rows
-`torch-sweep` writes, so a cluster run lines up with a simulated one.
+`tensor-sweep` writes, so a cluster run lines up with a simulated one.
 Use `--execution-scale 1` for that: times are wall-clock seconds, so a
 scaled run is not comparable with the simulator.
 Jobs a crashed node's scheduler held (forwarded to it) are lost with it, as
@@ -70,11 +70,11 @@ failures. Failed sends are expected with crashes and partitions, as are
 dropped messages with losses; both are reported.
 
 The seeded workload, scenario parsing and validation, and random crashes
-come from `torch-tools`, a binary of the Rust crate, so the demo and the
+come from `tensor-tools`, a binary of the Rust crate, so the demo and the
 simulator share one implementation. Build it once from the repository root
-(or point TORCH_BIN_DIR at a directory holding it):
+(or point TENSOR_BIN_DIR at a directory holding it):
 
-    cargo build --release --manifest-path torchsched/Cargo.toml
+    cargo build --release --manifest-path tensorsched/Cargo.toml
 
 The demo needs only httpx and the standard library.
 """
@@ -102,7 +102,7 @@ SEND_TIMEOUT = 5.0  # HttpRuntime's default request timeout
 LEAVE_GRACE = 2.0  # HttpRuntime's default leave grace
 
 
-BUILD_HINT = "cargo build --release --manifest-path torchsched/Cargo.toml"
+BUILD_HINT = "cargo build --release --manifest-path tensorsched/Cargo.toml"
 
 
 def percentile(values: Sequence[float], percent: float) -> float:
@@ -121,19 +121,19 @@ def percentile(values: Sequence[float], percent: float) -> float:
 
 class ToolError(Exception):
     """
-    A `torch-tools` binary that is missing, or that rejected its input.
+    A `tensor-tools` binary that is missing, or that rejected its input.
     """
 
 
-def find_tool(name: str = "torch-tools") -> str:
+def find_tool(name: str = "tensor-tools") -> str:
     """
-    The path of a binary of the Rust crate: in $TORCH_BIN_DIR, else in
-    torchsched/target/release/, else on the PATH.
+    The path of a binary of the Rust crate: in $TENSOR_BIN_DIR, else in
+    tensorsched/target/release/, else on the PATH.
     """
     candidates = []
-    if os.environ.get("TORCH_BIN_DIR"):
-        candidates.append(Path(os.environ["TORCH_BIN_DIR"]) / name)
-    candidates.append(Path(__file__).resolve().parent.parent / "torchsched/target/release" / name)
+    if os.environ.get("TENSOR_BIN_DIR"):
+        candidates.append(Path(os.environ["TENSOR_BIN_DIR"]) / name)
+    candidates.append(Path(__file__).resolve().parent.parent / "tensorsched/target/release" / name)
     for path in candidates:
         if path.is_file() and os.access(path, os.X_OK):
             return str(path)
@@ -148,15 +148,15 @@ def find_tool(name: str = "torch-tools") -> str:
 
 def run_tool(*args: str, stdin: str | None = None) -> dict:
     """
-    Run `torch-tools` and return its JSON output. A failure raises ToolError
+    Run `tensor-tools` and return its JSON output. A failure raises ToolError
     with the tool's own message.
     """
     done = subprocess.run(
         [find_tool(), *args], input=stdin, capture_output=True, text=True, check=False
     )
     if done.returncode != 0:
-        message = done.stderr.strip().removeprefix("torch-tools: error: ").split("\n\n")[0]
-        raise ToolError(message or f"torch-tools exited with {done.returncode}")
+        message = done.stderr.strip().removeprefix("tensor-tools: error: ").split("\n\n")[0]
+        raise ToolError(message or f"tensor-tools exited with {done.returncode}")
     return json.loads(done.stdout)
 
 
@@ -203,7 +203,7 @@ class Leave:
 @dataclass
 class Scenario:
     """
-    A resolved scenario, as `torch-tools scenario` prints it. `losses` are
+    A resolved scenario, as `tensor-tools scenario` prints it. `losses` are
     the `PUT /faults` entries, in scenario seconds.
     """
 
@@ -238,7 +238,7 @@ def load_workload(
     config: dict, trace: str, seed: int, load: float, duration: float, speedup: float
 ) -> list[Submission]:
     """
-    The jobs `torch-sweep` generates for a cluster with `config`'s workers.
+    The jobs `tensor-sweep` generates for a cluster with `config`'s workers.
     """
     data = run_tool(
         "workload", "--trace", trace, "--load", str(load), "--duration", str(duration),
@@ -250,7 +250,7 @@ def load_workload(
 
 def ingress_order(seed: int, nodes: list[str]) -> list[str]:
     """
-    The order jobs enter the nodes, the same seeded shuffle `torch-sweep` uses.
+    The order jobs enter the nodes, the same seeded shuffle `tensor-sweep` uses.
     """
     return run_tool("ingress", "--seed", str(seed), "--nodes", ",".join(nodes))["ingress"]
 
@@ -283,7 +283,7 @@ def new_client() -> httpx.Client:
     headers = {}
     # The demo injects faults and makes nodes leave, which takes the admin
     # token on clusters that have one.
-    if token := os.environ.get("TORCH_ADMIN_TOKEN") or os.environ.get("TORCH_AUTH_TOKEN"):
+    if token := os.environ.get("TENSOR_ADMIN_TOKEN") or os.environ.get("TENSOR_AUTH_TOKEN"):
         headers["Authorization"] = f"Bearer {token}"
     return httpx.Client(timeout=5, limits=httpx.Limits(max_keepalive_connections=0), headers=headers)
 
@@ -578,7 +578,7 @@ class ScenarioRunner:
         partition: Partition = self.scenario.partitions[index]
         own = None
         if len(partition.nodes) > 1:
-            own = f"torch-partition-{index}-{int(self._wall_start)}"
+            own = f"tensor-partition-{index}-{int(self._wall_start)}"
             self._docker("network", "create", own)
         self._active[index] = own
         for node_id in sorted(partition.nodes):
@@ -661,10 +661,10 @@ def main() -> None:
     parser.add_argument(
         "--membership",
         choices=("static", "swim", "registry"),
-        help="the membership the cluster runs (its TORCH_MEMBERSHIP)",
+        help="the membership the cluster runs (its TENSOR_MEMBERSHIP)",
     )
     parser.add_argument("--trace", required=True, help="the serving trace (experiments/prepare_trace.py)")
-    parser.add_argument("--load", type=float, default=0.9, help="offered load, as in torch-sweep")
+    parser.add_argument("--load", type=float, default=0.9, help="offered load, as in tensor-sweep")
     parser.add_argument("--duration", type=float, default=20.0, help="workload seconds of arrivals")
     parser.add_argument("--parallel-speedup", type=float, default=1.8)
     parser.add_argument("--seed", type=int, default=1)
@@ -886,7 +886,7 @@ def metrics_row(
     **meta,
 ) -> dict:
     """
-    One run's metrics, named like the rows `torch-sweep` writes.
+    One run's metrics, named like the rows `tensor-sweep` writes.
 
     Times come from the nodes' wall clocks, so keep them synchronized (NTP).
     Arrival is when the first node accepted the job. A job's run is its last

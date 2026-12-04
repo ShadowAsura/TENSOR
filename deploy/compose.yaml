@@ -1,42 +1,42 @@
-# TORCH cluster: one container per node, all from one image, for any design.
+# TENSOR cluster: one container per node, all from one image, for any design.
 # CPU only; jobs are simulated. Published ports bind to 127.0.0.1 only.
 # One worker per GPU type (T4, A10G, L40S, A100, H100, B200), 8 GPUs each.
 #
-#   export TORCH_DESIGN=gossip            # or periodic, sampling
-#   export TORCH_AUTH_TOKEN=$(openssl rand -hex 32)
+#   export TENSOR_DESIGN=gossip            # or periodic, sampling
+#   export TENSOR_AUTH_TOKEN=$(openssl rand -hex 32)
 #   docker compose -f deploy/compose.yaml up --build -d
-#   python -m deploy.demo --cluster deploy/cluster.json --design $TORCH_DESIGN --trace trace.tsv
+#   python -m deploy.demo --cluster deploy/cluster.json --design $TENSOR_DESIGN --trace trace.tsv
 #   docker compose -f deploy/compose.yaml down
 #
 # The centralized design also runs the coordinator, which is in the
 # `centralized` profile:
 #
-#   export TORCH_DESIGN=centralized COMPOSE_PROFILES=centralized
+#   export TENSOR_DESIGN=centralized COMPOSE_PROFILES=centralized
 #
 # The demo needs a trace file (see experiments/README.md), httpx and the
-# `torch-tools` binary, built once with
-#   cargo build --release --manifest-path torchsched/Cargo.toml
+# `tensor-tools` binary, built once with
+#   cargo build --release --manifest-path tensorsched/Cargo.toml
 #
-# TORCH_EXECUTION_SCALE (default 0.1) multiplies job runtimes.
+# TENSOR_EXECUTION_SCALE (default 0.1) multiplies job runtimes.
 #
-# TORCH_MEMBERSHIP (default static) picks membership: `swim` for the
+# TENSOR_MEMBERSHIP (default static) picks membership: `swim` for the
 # peer-to-peer designs, `registry` for centralized. Dynamic membership lets
 # nodes join and leave; `a100-2` is a joiner, in the `joiners` profile, so
 # it starts only when asked (the demo starts it for a scenario's join):
 #
-#   export TORCH_DESIGN=gossip TORCH_MEMBERSHIP=swim
+#   export TENSOR_DESIGN=gossip TENSOR_MEMBERSHIP=swim
 #   docker compose -f deploy/compose.yaml up --build -d
 #   python -m deploy.demo --cluster deploy/cluster.json --design gossip --trace trace.tsv \
 #       --membership swim --scenario deploy/scenarios/join-leave.json
 #   docker compose -f deploy/compose.yaml --profile joiners down
 #
-# TORCH_CLUSTER (default deploy/cluster.json) picks the cluster file. With
+# TENSOR_CLUSTER (default deploy/cluster.json) picks the cluster file. With
 # deploy/cluster-cells.json the peer-to-peer designs run in cells: each node
 # knows only its own cell and a few contacts in the cells it links to. Use
 # the same file for the demo:
 #
-#   export TORCH_DESIGN=gossip TORCH_MEMBERSHIP=swim \
-#          TORCH_CLUSTER=deploy/cluster-cells.json
+#   export TENSOR_DESIGN=gossip TENSOR_MEMBERSHIP=swim \
+#          TENSOR_CLUSTER=deploy/cluster-cells.json
 #   docker compose -f deploy/compose.yaml up --build -d
 #   python -m deploy.demo --cluster deploy/cluster-cells.json --design gossip --trace trace.tsv \
 #       --membership swim --scenario deploy/scenarios/join-leave.json
@@ -48,25 +48,25 @@
 # arrive.
 
 x-node: &node
-  image: torchsched:local
+  image: tensorsched:local
   pull_policy: never
   init: true
   entrypoint:
-    - torch-node
+    - tensor-node
     - --host=0.0.0.0
     - --port=8000
-    - --cluster=${TORCH_CLUSTER:-deploy/cluster.json}
-    - --design=${TORCH_DESIGN:?set TORCH_DESIGN to centralized, gossip, periodic, sampling or beehive}
-    - --execution-scale=${TORCH_EXECUTION_SCALE:-0.1}
-    - --membership=${TORCH_MEMBERSHIP:-static}
+    - --cluster=${TENSOR_CLUSTER:-deploy/cluster.json}
+    - --design=${TENSOR_DESIGN:?set TENSOR_DESIGN to centralized, gossip, periodic, sampling or beehive}
+    - --execution-scale=${TENSOR_EXECUTION_SCALE:-0.1}
+    - --membership=${TENSOR_MEMBERSHIP:-static}
     # The demo's scenarios drop messages through PUT /faults. Ports bind to
     # 127.0.0.1 only, but drop this flag for anything beyond a local demo.
     - --allow-fault-injection
   environment:
-    TORCH_AUTH_TOKEN: ${TORCH_AUTH_TOKEN:?set TORCH_AUTH_TOKEN to a long random token}
-    TORCH_ADMIN_TOKEN: ${TORCH_ADMIN_TOKEN:-}
+    TENSOR_AUTH_TOKEN: ${TENSOR_AUTH_TOKEN:?set TENSOR_AUTH_TOKEN to a long random token}
+    TENSOR_ADMIN_TOKEN: ${TENSOR_ADMIN_TOKEN:-}
   healthcheck:
-    test: ["CMD", "torch-node", "--healthcheck", "--port=8000"]
+    test: ["CMD", "tensor-node", "--healthcheck", "--port=8000"]
     interval: 2s
     timeout: 3s
     start_period: 10s

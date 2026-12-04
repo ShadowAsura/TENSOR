@@ -1,9 +1,9 @@
 """
 Run every scheduling design on paired seeded workloads and sweep protocol parameters.
 
-This is the reporting front end for the Rust `torch-sweep` binary, which runs
+This is the reporting front end for the Rust `tensor-sweep` binary, which runs
 the simulations (build it with `cargo build --release --manifest-path
-torchsched/Cargo.toml`). The default run compares every design with "fastest"
+tensorsched/Cargo.toml`). The default run compares every design with "fastest"
 placement, on static and dynamic membership (SWIM for peer-to-peer
 designs, the registry for centralized), on the same seeds. `--sweep` varies one
 parameter at a time while every other setting stays at its baseline; repeat it
@@ -17,7 +17,7 @@ for several parameters:
 The output directory gets raw per-seed rows, per-case summary statistics, an
 HTML report, and dependency-free SVG charts. Runs are deterministic: the same
 arguments and code produce the same metrics. Options not given here keep the
-binary's defaults (see `torch-sweep --help`).
+binary's defaults (see `tensor-sweep --help`).
 """
 
 from __future__ import annotations
@@ -53,20 +53,20 @@ from experiments.stats import (
 )
 
 ROOT = Path(__file__).resolve().parent.parent
-BUILD_HINT = "cargo build --release --manifest-path torchsched/Cargo.toml"
+BUILD_HINT = "cargo build --release --manifest-path tensorsched/Cargo.toml"
 BOTH_PLACEMENTS = ("strict", "backfill")
 ALL_PLACEMENTS = ("strict", "backfill", "sia", "fastest", "random")
 MEMBERSHIPS = ("static", "dynamic")
 
 
-def find_binary(name: str = "torch-sweep") -> Path | None:
+def find_binary(name: str = "tensor-sweep") -> Path | None:
     """
-    The binary in $TORCH_BIN_DIR, else torchsched/target/release, else on PATH.
+    The binary in $TENSOR_BIN_DIR, else tensorsched/target/release, else on PATH.
     """
     candidates = []
-    if os.environ.get("TORCH_BIN_DIR"):
-        candidates.append(Path(os.environ["TORCH_BIN_DIR"]) / name)
-    candidates.append(ROOT / "torchsched" / "target" / "release" / name)
+    if os.environ.get("TENSOR_BIN_DIR"):
+        candidates.append(Path(os.environ["TENSOR_BIN_DIR"]) / name)
+    candidates.append(ROOT / "tensorsched" / "target" / "release" / name)
     for path in candidates:
         if path.is_file() and os.access(path, os.X_OK):
             return path
@@ -74,19 +74,19 @@ def find_binary(name: str = "torch-sweep") -> Path | None:
     return Path(found) if found else None
 
 
-def require_binary(name: str = "torch-sweep") -> Path:
+def require_binary(name: str = "tensor-sweep") -> Path:
     path = find_binary(name)
     if path is None:
         sys.exit(
-            f"error: {name} not found (looked in $TORCH_BIN_DIR, "
-            f"torchsched/target/release and PATH).\nBuild it with:\n  {BUILD_HINT}"
+            f"error: {name} not found (looked in $TENSOR_BIN_DIR, "
+            f"tensorsched/target/release and PATH).\nBuild it with:\n  {BUILD_HINT}"
         )
     return path
 
 
 def run_sweep(binary: Path, arguments: list[str], work: Path) -> list[dict]:
     """
-    Run `torch-sweep` into `work` and return the rows it wrote.
+    Run `tensor-sweep` into `work` and return the rows it wrote.
     """
     result = subprocess.run(
         [str(binary), "--out", str(work), *arguments],
@@ -103,7 +103,7 @@ def run_sweep(binary: Path, arguments: list[str], work: Path) -> list[dict]:
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     """
-    The options of `torch-sweep`; those given are passed on unchanged.
+    The options of `tensor-sweep`; those given are passed on unchanged.
     """
     add = parser.add_argument
     add("--designs", nargs="+", help="designs to compare (default: every design but "
@@ -179,7 +179,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 def binary_arguments(args: argparse.Namespace) -> list[str]:
     """
-    The command line for `torch-sweep` (everything but --out).
+    The command line for `tensor-sweep` (everything but --out).
     """
     out: list[str] = []
     if args.designs:
@@ -428,7 +428,7 @@ def write_html_report(
             f"<pre>{escape(format_table(paired))}</pre>"
         )
     html = f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>TORCH experiment sweep</title>
+<html><head><meta charset="utf-8"><title>TENSOR experiment sweep</title>
 <style>
 body {{ font-family: system-ui, sans-serif; margin: 2rem; color: #111827; }}
 table {{ border-collapse: collapse; margin: 1rem 0 2rem; font-size: 0.9rem; }}
@@ -437,7 +437,7 @@ th:nth-child(-n+3), td:nth-child(-n+3) {{ text-align: left; }}
 figure {{ margin: 1.5rem 0; }} img {{ max-width: 820px; width: 100%; border: 1px solid #e5e7eb; }}
 figcaption {{ color: #6b7280; font-size: 0.85rem; margin-top: 0.25rem; }}
 </style></head><body>
-<h1>TORCH experiment sweep</h1>
+<h1>TENSOR experiment sweep</h1>
 <p>Means over seeds; raw rows and confidence intervals are in <code>results.json</code>.</p>
 <h2>Configuration</h2><ul>{config_items}</ul>
 <h2>Baseline comparison</h2>{table(baseline)}

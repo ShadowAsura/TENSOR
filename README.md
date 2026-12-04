@@ -1,9 +1,12 @@
-# TORCH
+# TENSOR
 
-TORCH studies decentralized scheduling of GPU jobs on heterogeneous
+**T**opology-aware **E**ventually-consistent **N**eighborhood **S**cheduling
+for **O**rchestrated **R**esources.
+
+TENSOR studies decentralized scheduling of GPU jobs on heterogeneous
 clusters, and what different amounts of consistency cost. Every scheduling
 design is written once, as message-driven state machines in the
-`torchsched` Rust crate. The same nodes run in a deterministic simulator for
+`tensorsched` Rust crate. The same nodes run in a deterministic simulator for
 experiments and as one HTTP process per node for deployments.
 
 All compute is simulated: jobs run for their given runtime, so nothing
@@ -184,7 +187,7 @@ With SWIM, cells also handle churn:
 `radius` is the cell graph's ring (`inner_radius` is the one inside a cell).
 The SWIM options `directory_size`,
 `redirect_size`, `link_probe_every`, `link_misses`, `contact_retry` and
-`contact_retry_max` tune the above; see `torchsched/src/clusters/config.rs`.
+`contact_retry_max` tune the above; see `tensorsched/src/clusters/config.rs`.
 [deploy/cluster-cells.json](deploy/cluster-cells.json) is a working example.
 
 **What it holds and what it costs.** The experiment runner reports each
@@ -232,9 +235,9 @@ to rerun these and to compare larger cells.
 
 | Path | Contents |
 | --- | --- |
-| `torchsched/` | The Rust crate: every design as message-driven nodes, the deterministic simulator, and the HTTP node. See [torchsched/README.md](torchsched/README.md) for the module map |
-| `torchsched/src/bin/` | `torch-sweep` (run seeded experiments) and `torch-node` (one node as an HTTP service, what the Docker image runs) |
-| `experiments/` | Python reporting on top of `torch-sweep`: summaries, charts and the HTML report |
+| `tensorsched/` | The Rust crate: every design as message-driven nodes, the deterministic simulator, and the HTTP node. See [tensorsched/README.md](tensorsched/README.md) for the module map |
+| `tensorsched/src/bin/` | `tensor-sweep` (run seeded experiments) and `tensor-node` (one node as an HTTP service, what the Docker image runs) |
+| `experiments/` | Python reporting on top of `tensor-sweep`: summaries, charts and the HTML report |
 | `deploy/` | Docker image, one cluster config and Compose file for every design, an end-to-end demo, and Terraform for AWS |
 
 The core has no I/O. A node takes one event at a time (`Node::handle(event,
@@ -247,8 +250,8 @@ clocks or global randomness.
 Rust (stable) builds and tests everything that runs simulations or nodes:
 
 ```sh
-cargo build --release --manifest-path torchsched/Cargo.toml
-cargo test --release --manifest-path torchsched/Cargo.toml
+cargo build --release --manifest-path tensorsched/Cargo.toml
+cargo test --release --manifest-path tensorsched/Cargo.toml
 ```
 
 The reporting and deployment scripts are Python 3.11 or newer, with the
@@ -262,8 +265,8 @@ python -m venv .venv
 
 ## Simulate
 
-`torchsched/examples/simulate.rs` builds a six-node gossip cluster and runs a
-few hand-made jobs (`cargo run --release --manifest-path torchsched/Cargo.toml
+`tensorsched/examples/simulate.rs` builds a six-node gossip cluster and runs a
+few hand-made jobs (`cargo run --release --manifest-path tensorsched/Cargo.toml
 --example simulate`):
 
 ```rust
@@ -277,13 +280,13 @@ let result = sim.run(Some(10_000.0), true);
 execution (worker, GPUs, start and end), and message counts and encoded
 bytes by message type. Runs are deterministic for a given seed.
 
-For experiments, `torch-sweep` runs every design on paired seeded workloads
+For experiments, `tensor-sweep` runs every design on paired seeded workloads
 and writes `rows.json` and `rows.csv`; `python -m experiments.sweep` wraps it
 and adds the summary, charts and HTML report. See
 [experiments/README.md](experiments/README.md).
 
 `Simulator` can also inject faults, described by a scenario
-(`torch::scenarios`, usually loaded from a JSON file):
+(`tensor::scenarios`, usually loaded from a JSON file):
 
 ```json
 {
@@ -312,22 +315,22 @@ and adds the summary, charts and HTML report. See
 so the Docker demo runs the same files (examples in `deploy/scenarios/`).
 
 For dynamic membership, pass `Layout::Dynamic(clusters::swim(SwimSetup::new(..))?)`
-instead of fixed neighborhoods; `torchsched/tests/cluster_membership.rs` has
+instead of fixed neighborhoods; `tensorsched/tests/cluster_membership.rs` has
 worked examples.
 
 ## Deploy
 
 `deploy/` has one cluster config and one Compose file for every design;
-`TORCH_DESIGN` picks the design. Every node is its own container, built
+`TENSOR_DESIGN` picks the design. Every node is its own container, built
 from one image. Published ports bind to 127.0.0.1 only. The HTTP API uses a
-shared bearer token: generate one in `TORCH_AUTH_TOKEN` before starting the
+shared bearer token: generate one in `TENSOR_AUTH_TOKEN` before starting the
 cluster; the same environment variable lets the demo authenticate. If the token contains shell-special characters such as `$`, quote it when exporting it.
 
 ```sh
-export TORCH_DESIGN=gossip
-export TORCH_AUTH_TOKEN=$(openssl rand -hex 32)
+export TENSOR_DESIGN=gossip
+export TENSOR_AUTH_TOKEN=$(openssl rand -hex 32)
 docker compose -f deploy/compose.yaml up --build -d
-python -m deploy.demo --cluster deploy/cluster.json --design $TORCH_DESIGN --trace trace.tsv
+python -m deploy.demo --cluster deploy/cluster.json --design $TENSOR_DESIGN --trace trace.tsv
 docker compose -f deploy/compose.yaml down
 ```
 
@@ -335,20 +338,20 @@ The demo needs the prepared serving trace
 ([experiments/README.md](experiments/README.md#the-workload)). It submits a
 seeded workload from it, waits for every job to complete,
 checks that every GPU is released and no message failed, and prints
-per-job placements and the traffic. Set `TORCH_DESIGN` to `periodic` or
+per-job placements and the traffic. Set `TENSOR_DESIGN` to `periodic` or
 `sampling` instead, or for `centralized` also set
 `COMPOSE_PROFILES=centralized` so the coordinator starts. Every design
 runs on the same six workers, one per GPU type (T4, A10G, L40S, A100, H100,
 B200), each declaring 8 GPUs.
 
-`TORCH_MEMBERSHIP` picks membership: `static` (the default), `swim` for
+`TENSOR_MEMBERSHIP` picks membership: `static` (the default), `swim` for
 the peer-to-peer designs, or `registry` for centralized. Pass the same
 value to the demo with `--membership`. With dynamic membership a seventh
 node, `a100-2`, can join; it is in the `joiners` profile, so it starts
 only when a scenario joins it:
 
 ```sh
-export TORCH_DESIGN=gossip TORCH_MEMBERSHIP=swim
+export TENSOR_DESIGN=gossip TENSOR_MEMBERSHIP=swim
 docker compose -f deploy/compose.yaml up --build -d
 python -m deploy.demo --cluster deploy/cluster.json --design gossip --membership swim \
     --trace trace.tsv --scenario deploy/scenarios/join-leave.json
@@ -359,7 +362,7 @@ To inject faults during the demo, give it a scenario file (see Simulate
 above); random crashes are picked with `--seed`:
 
 ```sh
-python -m deploy.demo --cluster deploy/cluster.json --design $TORCH_DESIGN \
+python -m deploy.demo --cluster deploy/cluster.json --design $TENSOR_DESIGN \
     --trace trace.tsv --duration 40 --scenario deploy/scenarios/everything.json
 ```
 
@@ -387,30 +390,30 @@ Each node serves `GET /health`, `POST /messages` (node-to-node),
 `GET /observations`, `GET /metrics` (including its membership view) and
 `POST /leave` (leave gracefully; stopping the process does the same), and with `--allow-fault-injection`
 (set in compose.yaml for the demo) `PUT /faults`. Every endpoint except
-`GET /health` requires `Authorization: Bearer $TORCH_AUTH_TOKEN`; node-to-node
+`GET /health` requires `Authorization: Bearer $TENSOR_AUTH_TOKEN`; node-to-node
 `/messages` requests carry the same token. If
-`TORCH_ADMIN_TOKEN` is also set, `/messages`, `/leave` and `/faults` require it
+`TENSOR_ADMIN_TOKEN` is also set, `/messages`, `/leave` and `/faults` require it
 instead, and nodes use it with each other. Tokens are compared in constant
 time, are read from the environment rather than cluster files, and are never
-written to metrics or observations. `torch-node` itself speaks plain HTTP, so
+written to metrics or observations. `tensor-node` itself speaks plain HTTP, so
 use it inside a trusted network or behind TLS; the [AWS deployment](deploy/aws/README.md#security)
 puts HTTPS in front of every node.
 
 To run a node outside Docker:
 
 ```sh
-export TORCH_AUTH_TOKEN=$(openssl rand -hex 32)
-cargo run --release --manifest-path torchsched/Cargo.toml --bin torch-node -- \
+export TENSOR_AUTH_TOKEN=$(openssl rand -hex 32)
+cargo run --release --manifest-path tensorsched/Cargo.toml --bin tensor-node -- \
     --cluster deploy/cluster.json --design gossip --node t4-1 --port 8000
 ```
 
-`torch-node` refuses to serve without a token unless given the explicit
+`tensor-node` refuses to serve without a token unless given the explicit
 `--allow-insecure-no-auth` escape hatch for local tests.
 
 This is also what the Docker image runs (see
-[torchsched/README.md](torchsched/README.md)).
+[tensorsched/README.md](tensorsched/README.md)).
 
-To run the peer-to-peer designs in [cells](#cells), point `TORCH_CLUSTER` at
+To run the peer-to-peer designs in [cells](#cells), point `TENSOR_CLUSTER` at
 [deploy/cluster-cells.json](deploy/cluster-cells.json) (and pass the same
 file to the demo with `--cluster`). It has the same nodes, so every scenario
 file works. A node's HTTP address map only has to list the nodes it talks to
@@ -436,7 +439,7 @@ before routing to a random live unvisited neighbor, up to `max_hops` per
 lap, then retry locally. In cells, the random walk runs for `cell_hops` hops
 and then goes on to other cells. Each node handles one placement attempt at a time,
 so a slow probe can delay other queued jobs at that node. The seeded ring-with-shortcuts topology and SWIM
-membership are TORCH's existing approximations of the paper's overlay.
+membership are TENSOR's existing approximations of the paper's overlay.
 
 Select it with `"design": "beehive"`; the section in
 [deploy/cluster.json](deploy/cluster.json) shows its settings. Defaults are
@@ -447,4 +450,4 @@ Job priorities, preemption, and the paper's CMS and dispatcher are not
 implemented, and the next hop is a random unvisited neighbor. SWIM stands in
 for the CMS, which also resubmits tasks: here a job lost with its node stays
 lost. In the experiment runner, flat Beehive's overlay is the small world set
-by `beehive_k` (default 20) and `rewire` (default 0.1). Fault recovery retains TORCH's at-least-once semantics.
+by `beehive_k` (default 20) and `rewire` (default 0.1). Fault recovery retains TENSOR's at-least-once semantics.

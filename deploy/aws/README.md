@@ -1,4 +1,4 @@
-# TORCH on AWS
+# TENSOR on AWS
 
 Runs the same nodes as the Docker demo on EC2 VMs, to check that the
 simulated behavior carries over to a real network, real clocks and real
@@ -6,10 +6,10 @@ failures. Terraform creates the VMs; `deploy/cloud.py` starts and stops the
 nodes over SSH, so one set of VMs runs every design; `deploy/demo.py` submits
 the simulator's jobs and writes metrics in the simulator's format. The
 demo needs the prepared serving trace on your machine (see
-[experiments/README.md](../../experiments/README.md#the-workload)), `httpx` and the `torch-tools` binary of the Rust crate; build it
+[experiments/README.md](../../experiments/README.md#the-workload)), `httpx` and the `tensor-tools` binary of the Rust crate; build it
 once from the repository root with
-`cargo build --release --manifest-path torchsched/Cargo.toml`
-(or set `TORCH_BIN_DIR` to a directory that holds it).
+`cargo build --release --manifest-path tensorsched/Cargo.toml`
+(or set `TENSOR_BIN_DIR` to a directory that holds it).
 
 **Jobs are still simulated.** A node sleeps for a job's runtime instead of
 using a GPU, and the VMs are small CPU instances that declare GPUs in the
@@ -37,8 +37,8 @@ performance.
 * **Plain HTTP inside.** Nodes talk to each other on port 8000 over private
   addresses, unencrypted. Anything inside the VPC is trusted.
 * **Two tokens.** Every request except `/health` needs one.
-  `TORCH_AUTH_TOKEN` is for users: submit jobs and read status and metrics.
-  `TORCH_ADMIN_TOKEN` also allows `/leave`, `/faults` and `/messages` (which
+  `TENSOR_AUTH_TOKEN` is for users: submit jobs and read status and metrics.
+  `TENSOR_ADMIN_TOKEN` also allows `/leave`, `/faults` and `/messages` (which
   nodes use with each other). Generate both before launching, and give users
   only the first. Without an admin token, the user token allows everything. To
   revoke a token, launch again with a new one.
@@ -54,7 +54,7 @@ is public), the user token and
 a node's `published` URL from `out/cluster.json`, but no SSH key:
 
 ```sh
-curl -H "Authorization: Bearer $TORCH_AUTH_TOKEN" https://<public IP>:8443/metrics
+curl -H "Authorization: Bearer $TENSOR_AUTH_TOKEN" https://<public IP>:8443/metrics
 ```
 
 A VM's public IP changes if you stop and start the instance, and its
@@ -62,12 +62,12 @@ certificate and `out/cluster.json` no longer match; replace the VM with
 `terraform apply -replace='aws_instance.node["<id>"]'`. Destroy the cluster
 when done.
 
-By default there are 32 VMs: the coordinator and the 31 workers `torch-sweep`
+By default there are 32 VMs: the coordinator and the 31 workers `tensor-sweep`
 simulates for 31 nodes (8 T4, 8 A10G, 6 L40S, 5 A100, 3 H100, 1 B200). For
 another size, regenerate the list and check the quota below:
 
 ```sh
-torchsched/target/release/torch-tools cluster --nodes 24 > deploy/aws/workers.json
+tensorsched/target/release/tensor-tools cluster --nodes 24 > deploy/aws/workers.json
 ```
 
 ## Cells or flat
@@ -86,11 +86,11 @@ Centralized is the same either way.
 * An AWS account and credentials in your environment (`aws sts get-caller-identity` works).
 * `terraform` >= 1.5, `docker` and the `aws` CLI on your machine.
 * A **passphrase-less** SSH key for this cluster:
-  `ssh-keygen -t ed25519 -N "" -f ~/.ssh/torch_aws`. `deploy.cloud` makes many
+  `ssh-keygen -t ed25519 -N "" -f ~/.ssh/tensor_aws`. `deploy.cloud` makes many
   parallel, non-interactive SSH connections, so a key that asks for a
   passphrase fails with "Permission denied". Pass it to Terraform with
-  `-var ssh_public_key_path=~/.ssh/torch_aws.pub` and to the tools with
-  `--key ~/.ssh/torch_aws` (changing the key later replaces every VM).
+  `-var ssh_public_key_path=~/.ssh/tensor_aws.pub` and to the tools with
+  `--key ~/.ssh/tensor_aws` (changing the key later replaces every VM).
 * vCPU quota: new accounts often allow 32 on-demand vCPUs in total. The
   default 32 VMs are `t2.small` (1 vCPU each), so they use all of it: nothing
   else can run in the region beside them. The `t3` types have 2 vCPUs, which
@@ -105,7 +105,7 @@ deploy/aws/up.sh      # Terraform, image push and launch (--design gossip)
 deploy/aws/down.sh    # destroy everything
 ```
 
-`up.sh` creates the SSH key (`~/.ssh/torch_aws`) and both tokens (in
+`up.sh` creates the SSH key (`~/.ssh/tensor_aws`) and both tokens (in
 `deploy/aws/out/`) if they are missing, and allows SSH from this machine's
 public IP. It passes its arguments to `deploy.cloud launch`, for example
 `up.sh --design centralized`. Put Terraform settings in
@@ -120,19 +120,19 @@ Do not change `region` while a cluster exists. To run the steps by hand
 instead:
 
 ```sh
-export TORCH_AUTH_TOKEN=$(openssl rand -hex 32)
-export TORCH_ADMIN_TOKEN=$(openssl rand -hex 32)
+export TENSOR_AUTH_TOKEN=$(openssl rand -hex 32)
+export TENSOR_ADMIN_TOKEN=$(openssl rand -hex 32)
 cd deploy/aws
 terraform init
 terraform apply -var operator_cidr="$(curl -s https://checkip.amazonaws.com)/32" \
-    -var ssh_public_key_path=~/.ssh/torch_aws.pub
+    -var ssh_public_key_path=~/.ssh/tensor_aws.pub
 ./push-image.sh          # VMs wait for the image, so apply and push in either order
 ```
 
 Launch a design and run a workload (from the repository root):
 
 ```sh
-CFG=deploy/aws/out/cluster.json KEY=~/.ssh/torch_aws
+CFG=deploy/aws/out/cluster.json KEY=~/.ssh/tensor_aws
 mkdir -p results/aws
 python -m deploy.cloud --config $CFG --key $KEY launch --design gossip
 python -m deploy.demo --backend ssh --ssh-key $KEY --cluster $CFG --design gossip \
@@ -142,7 +142,7 @@ python -m deploy.demo --backend ssh --ssh-key $KEY --cluster $CFG --design gossi
 
 `launch` pulls the latest pushed image, so after changing the code run
 `./push-image.sh` and then `launch` again. It waits for every VM to finish its setup first, including its
-certificate (if it times out, see `sudo docker logs torch-proxy` on the VM). Use
+certificate (if it times out, see `sudo docker logs tensor-proxy` on the VM). Use
 `--execution-scale 1` for anything you compare with the simulator: times are
 wall-clock seconds, so a scaled run is not comparable. Add
 `--membership swim` to both commands for dynamic membership.
@@ -175,7 +175,7 @@ containers). Finish with `python -m deploy.cloud ... stop` and then
 
 ## Comparing with the simulator
 
-`--results` writes the metrics named like the rows `torch-sweep` writes:
+`--results` writes the metrics named like the rows `tensor-sweep` writes:
 `delay`, `p95_delay`, `completion_time`, `p95_completion_time`, `makespan`,
 `throughput`, `utilization`, `rejected`, `retries`, `messages` and
 `traffic_bytes` (plus `lost`, the jobs a crashed node took with it).

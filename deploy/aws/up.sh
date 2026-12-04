@@ -5,8 +5,8 @@
 #
 # Terraform settings go in deploy/aws/out/run.tfvars (optional), which down.sh
 # reads too. operator_cidr defaults to this machine's public IP. The SSH key
-# ($TORCH_SSH_KEY, default ~/.ssh/torch_aws) and the tokens (out/token and
-# out/admin-token, unless TORCH_AUTH_TOKEN and TORCH_ADMIN_TOKEN are set) are
+# ($TENSOR_SSH_KEY, default ~/.ssh/tensor_aws) and the tokens (out/token and
+# out/admin-token, unless TENSOR_AUTH_TOKEN and TENSOR_ADMIN_TOKEN are set) are
 # created if missing. Terraform asks before it changes anything.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -19,9 +19,9 @@ token() { # file: print the token in it, creating one first if needed
   [ -s "$1" ] || (umask 077 && openssl rand -hex 32 >"$1")
   cat "$1"
 }
-TORCH_AUTH_TOKEN=${TORCH_AUTH_TOKEN:-$(token out/token)}
-TORCH_ADMIN_TOKEN=${TORCH_ADMIN_TOKEN:-$(token out/admin-token)}
-export TORCH_AUTH_TOKEN TORCH_ADMIN_TOKEN
+TENSOR_AUTH_TOKEN=${TENSOR_AUTH_TOKEN:-$(token out/token)}
+TENSOR_ADMIN_TOKEN=${TENSOR_ADMIN_TOKEN:-$(token out/admin-token)}
+export TENSOR_AUTH_TOKEN TENSOR_ADMIN_TOKEN
 
 terraform init -input=false
 terraform apply "${terraform_vars[@]}"

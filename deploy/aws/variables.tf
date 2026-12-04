@@ -35,7 +35,7 @@ variable "api_cidrs" {
 variable "public_api" {
   description = <<-EOT
     Open the HTTPS API (8443) to the whole internet. The tokens are then its only
-    protection, and `deploy.cloud launch` requires TORCH_ADMIN_TOKEN. SSH stays
+    protection, and `deploy.cloud launch` requires TENSOR_ADMIN_TOKEN. SSH stays
     restricted to `operator_cidr`.
   EOT
   type        = bool
@@ -72,7 +72,7 @@ variable "cluster_file" {
 
 variable "workers_file" {
   description = <<-EOT
-    The workers, one VM each, as written by `torch-tools cluster --nodes N`
+    The workers, one VM each, as written by `tensor-tools cluster --nodes N`
     (relative to this folder). The committed file has 31 nodes.
   EOT
   type        = string
@@ -109,5 +109,5 @@ variable "forward_hold" {
 variable "name" {
   description = "Prefix for resource names and tags."
   type        = string
-  default     = "torch"
+  default     = "tensor"
 }

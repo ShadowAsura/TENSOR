@@ -1,10 +1,10 @@
 """
-Run a TORCH cluster on VMs, controlled over SSH.
+Run a TENSOR cluster on VMs, controlled over SSH.
 
 `deploy/aws` creates the VMs and writes `deploy/aws/out/cluster.json`: the
 cluster config plus an `"ssh"` map (node id to `user@host`), a `"published"`
 map (the URLs this machine reaches the nodes at) and an `"image"`. Each VM
-has Docker, the image and `/etc/torch/cluster.json`. This module starts and
+has Docker, the image and `/etc/tensor/cluster.json`. This module starts and
 stops the node containers, so one set of VMs can run every design:
 
     python -m deploy.cloud --config deploy/aws/out/cluster.json launch --design gossip
@@ -14,7 +14,7 @@ stops the node containers, so one set of VMs can run every design:
 
 `deploy.demo --backend ssh` uses `SshControl` to crash and restart nodes.
 This module needs only the standard library; the image it starts holds the
-Rust `torch-node` binary (see torchsched/README.md).
+Rust `tensor-node` binary (see tensorsched/README.md).
 """
 
 from __future__ import annotations
@@ -31,8 +31,8 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-CONTAINER = "torch"
-CLUSTER_FILE = "/etc/torch/cluster.json"
+CONTAINER = "tensor"
+CLUSTER_FILE = "/etc/tensor/cluster.json"
 SSH_OPTIONS = (
     "-o", "StrictHostKeyChecking=no",
     "-o", "UserKnownHostsFile=/dev/null",
@@ -160,7 +160,7 @@ class SshControl:
         if unknown:
             raise ValueError(f"no ssh host for {sorted(unknown)}")
 
-        tokens = {"TORCH_AUTH_TOKEN": auth_token, "TORCH_ADMIN_TOKEN": admin_token}
+        tokens = {"TENSOR_AUTH_TOKEN": auth_token, "TENSOR_ADMIN_TOKEN": admin_token}
         environment = "".join(f"{name}={value}\n" for name, value in tokens.items() if value)
 
         def start(node: str) -> None:
@@ -216,7 +216,7 @@ class SshControl:
         while pending:
             for node in sorted(pending):
                 try:
-                    self.run(node, "test -f /etc/torch/ready")
+                    self.run(node, "test -f /etc/tensor/ready")
                     pending.discard(node)
                 except (subprocess.SubprocessError, OSError):
                     pass
@@ -271,20 +271,20 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("the config has no 'ssh' map; use the file deploy/aws writes")
     control = SshControl(config["ssh"], key=args.key)
     if args.command == "launch":
-        auth_token = os.environ.get("TORCH_AUTH_TOKEN")
+        auth_token = os.environ.get("TENSOR_AUTH_TOKEN")
         if not auth_token:
-            parser.error("set TORCH_AUTH_TOKEN to the cluster's bearer token before launch")
+            parser.error("set TENSOR_AUTH_TOKEN to the cluster's bearer token before launch")
         if len(auth_token) < 16 or any(c.isspace() for c in auth_token):
-            parser.error("TORCH_AUTH_TOKEN must be at least 16 characters and contain no whitespace")
-        admin_token = os.environ.get("TORCH_ADMIN_TOKEN")
+            parser.error("TENSOR_AUTH_TOKEN must be at least 16 characters and contain no whitespace")
+        admin_token = os.environ.get("TENSOR_ADMIN_TOKEN")
         if config.get("public_api") and not admin_token:
-            parser.error("this cluster's API is public: set TORCH_ADMIN_TOKEN before launch")
+            parser.error("this cluster's API is public: set TENSOR_ADMIN_TOKEN before launch")
         if admin_token and (
             len(admin_token) < 16 or any(c.isspace() for c in admin_token) or admin_token == auth_token
         ):
             parser.error(
-                "TORCH_ADMIN_TOKEN must be at least 16 characters, contain no whitespace "
-                "and differ from TORCH_AUTH_TOKEN"
+                "TENSOR_ADMIN_TOKEN must be at least 16 characters, contain no whitespace "
+                "and differ from TENSOR_AUTH_TOKEN"
             )
         if not args.no_wait:
             control.wait_ready()

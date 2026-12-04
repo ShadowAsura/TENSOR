@@ -1,5 +1,5 @@
 """
-Aggregation over the rows `torch-sweep` writes: confidence intervals, per-case
+Aggregation over the rows `tensor-sweep` writes: confidence intervals, per-case
 summaries, and the column tables the reports use.
 """
 

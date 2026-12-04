@@ -1,11 +1,11 @@
-# A TORCH cluster on EC2. Jobs are simulated, so the VMs are small CPU
+# A TENSOR cluster on EC2. Jobs are simulated, so the VMs are small CPU
 # instances that declare GPUs in the cluster config. Everything lives in one
 # VPC and one availability zone; use `deploy.cloud netem` to add network delay.
 
 locals {
   base = jsondecode(file("${path.module}/${var.cluster_file}"))
 
-  # The workers `torch-sweep` simulates, as `torch-tools cluster` lists them.
+  # The workers `tensor-sweep` simulates, as `tensor-tools cluster` lists them.
   workers = jsondecode(file("${path.module}/${var.workers_file}")).workers
 
   # The coordinator is a VM too, but only the centralized design runs it.
@@ -80,7 +80,7 @@ resource "aws_route_table_association" "cluster" {
 
 resource "aws_security_group" "node" {
   name_prefix = "${var.name}-"
-  description = "TORCH nodes: the operator and the cluster itself only"
+  description = "TENSOR nodes: the operator and the cluster itself only"
   vpc_id      = aws_vpc.cluster.id
 
   ingress {
@@ -126,7 +126,7 @@ resource "aws_security_group" "node" {
 # Image registry and VM identity
 # --------------------------------------------------------------------------
 
-resource "aws_ecr_repository" "torch" {
+resource "aws_ecr_repository" "tensor" {
   name         = var.name
   force_delete = true # `terraform destroy` removes the images too
 }
@@ -175,8 +175,8 @@ resource "aws_instance" "node" {
 
   user_data = templatefile("${path.module}/user_data.sh.tftpl", {
     cluster_gz_b64 = base64gzip(jsonencode(local.cluster))
-    registry       = split("/", aws_ecr_repository.torch.repository_url)[0]
-    image          = "${aws_ecr_repository.torch.repository_url}:latest"
+    registry       = split("/", aws_ecr_repository.tensor.repository_url)[0]
+    image          = "${aws_ecr_repository.tensor.repository_url}:latest"
     region         = var.region
     acme_directory = var.acme_directory
   })
@@ -200,7 +200,7 @@ resource "local_file" "cluster" {
   directory_permission = "0755"
   content = jsonencode(merge(local.cluster, {
     public_api = var.public_api
-    image      = "${aws_ecr_repository.torch.repository_url}:latest"
+    image      = "${aws_ecr_repository.tensor.repository_url}:latest"
     published  = { for id, i in aws_instance.node : id => "https://${i.public_ip}:8443" }
     ssh        = { for id, i in aws_instance.node : id => "ec2-user@${i.public_ip}" }
   }))

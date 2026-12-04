@@ -16,4 +16,4 @@ htmlcov/
 .idea/
 build/
 dist/
-torchsched/target/
+tensorsched/target/
