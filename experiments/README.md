@@ -51,7 +51,9 @@ node's status, and sampling probes any node. `--flat-topology ring` (with
 also limits what they see. Flat Beehive uses a small world: a ring of
 `--beehive-k` neighbors (default 20) with a share `--rewire` (default 0.1) of
 the edges moved to random nodes. `--fanout` (3), `--rumor-delay` (0.01 s) and
-`--sync-interval` (30 s) set gossip.
+`--sync-interval` (30 s) set gossip. `--probe-count` (2) is the number of other
+nodes Beehive asks for a reservation; sampling's `--sample-size` counts the
+sampling node itself, so it asks one node fewer.
 
 Every case uses the
 same workload for a given seed: centralized jobs enter through the
@@ -145,7 +147,7 @@ Each `--sweep` is one factor at a time: only that parameter changes while
 the rest stay at their baseline values. Parameters apply only where they
 mean something: interval and staleness to periodic designs, fanout,
 rumor-delay and sync-interval to gossip ones, sample size to sampling,
-beehive-k and rewire to flat Beehive, and radius to designs with a ring (flat
+beehive-k and rewire to flat Beehive, probe-count to Beehive, and radius to designs with a ring (flat
 ones with `--flat-topology ring`, and between cells). Repeat `--sweep` for
 several parameters. Values equal to the baseline are not rerun.
 
@@ -364,13 +366,15 @@ deterministic: the same code and arguments produce the same metrics.
 
 The data behind the report, all with SWIM. At 200, 400 and 800 nodes it tunes every
 configuration (5 seeds), picks each family's lowest mean completion time and
-scores the picks on 30 new seeds. At 1600 and 3200 nodes it runs the 800-node
+scores the picks on 30 new seeds. At 800 nodes it leaves out the settings that
+did poorly at the smaller sizes, unless one was picked there. At 1600 and 3200 nodes it runs the 800-node
 picks, and shows where `centralized` and flat `periodic` stop keeping up. It
 also repeats the peer picks with nodes crashing and returning, and compares
 ring neighbors with full ones at 400 nodes. Its docstring has the stages,
 their order and the output files. Build the release binary first; the run keeps
 its own copy, with the commit and any uncommitted changes in `build.txt`. Each
-stage also gets a `{stage}_timeline.csv` ([over simulated time](#over-simulated-time)).
+stage also gets a `{stage}_timeline.csv` ([over simulated time](#over-simulated-time)). All
+stages share one queue, so a score starts as soon as its own tuning is done.
 
 ```sh
 python -m experiments.report_data results/report --trace trace.tsv

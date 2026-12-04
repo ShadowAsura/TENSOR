@@ -66,6 +66,7 @@ pub fn sweep_parameter(name: &str) -> Option<&'static str> {
         "sync-interval" => "sync_interval",
         "beehive-k" => "beehive_k",
         "rewire" => "rewire",
+        "probe-count" => "probe_count",
         "forward-hold" => "forward_hold",
         "forward-jitter" => "forward_jitter",
         "nodes" => "nodes",
@@ -82,7 +83,7 @@ pub fn sweep_parameter(name: &str) -> Option<&'static str> {
 }
 
 pub fn is_integer_parameter(parameter: &str) -> bool {
-    matches!(parameter, "radius" | "fanout" | "beehive_k" | "sample_size" | "nodes" | "cell_size" | "contacts" | "cell_hops" | "inner_radius")
+    matches!(parameter, "radius" | "fanout" | "beehive_k" | "probe_count" | "sample_size" | "nodes" | "cell_size" | "contacts" | "cell_hops" | "inner_radius")
 }
 
 fn is_cell_design(d: &str) -> bool {
@@ -98,6 +99,7 @@ pub fn parameter_applies(parameter: &str, design: &str) -> bool {
         "fanout" | "rumor_delay" | "sync_interval" => base == "gossip",
         "sample_size" => base == "sampling",
         "beehive_k" | "rewire" => design == "beehive",
+        "probe_count" => base == "beehive",
         // The ring of cells, or the ring of a flat design with ring peers.
         "radius" => peer && design != "beehive" || design == "cells-beehive",
         "forward_hold" | "forward_jitter" => peer && base != "beehive",
@@ -162,6 +164,9 @@ pub struct Setup {
     /// probability that an edge is rewired.
     pub beehive_k: usize,
     pub rewire: f64,
+    /// Beehive: other nodes asked for a reservation when the local one fails.
+    /// (`sample_size` counts the sampling node itself; this does not.)
+    pub probe_count: usize,
     /// Report a run whose jobs did not all complete (an overloaded design)
     /// instead of failing.
     pub allow_unfinished: bool,
@@ -200,6 +205,7 @@ impl Default for Setup {
             sync_interval: RumorOptions::default().sync_interval,
             beehive_k: 20,
             rewire: 0.1,
+            probe_count: BeehiveOptions::default().probe_count,
             allow_unfinished: false,
         }
     }
@@ -287,6 +293,9 @@ impl Setup {
         }
         if self.beehive_k < 2 || self.beehive_k % 2 != 0 || !(0.0..=1.0).contains(&self.rewire) {
             return Err("beehive_k must be even and at least 2, and rewire between 0 and 1".into());
+        }
+        if self.probe_count < 1 {
+            return Err("probe_count must be at least 1".into());
         }
         Ok(())
     }
@@ -488,7 +497,12 @@ pub fn build_nodes(case: &Case, seed: u64) -> Result<Built, String> {
     let options = PeerOptions::new(placement, Some(forwarding), setup.retry_interval, seed);
     let dissemination = match base {
         "beehive" => {
-            let mut b = BeehiveOptions { retry_interval: setup.retry_interval, cell_seed: seed, ..Default::default() };
+            let mut b = BeehiveOptions {
+                probe_count: setup.probe_count,
+                retry_interval: setup.retry_interval,
+                cell_seed: seed,
+                ..Default::default()
+            };
             if celled {
                 b.cells = Some(cells);
                 b.cell_hops = hops;
@@ -584,6 +598,7 @@ pub struct Row {
     pub sync_interval: f64,
     pub beehive_k: usize,
     pub rewire: f64,
+    pub probe_count: usize,
     pub completed: usize,
     /// Completed jobs the delay and completion times cover.
     pub measured: usize,
@@ -644,7 +659,7 @@ pub struct Row {
 }
 
 /// The columns of `rows.csv` (experiments/stats.py `ROW_FIELDS`).
-pub const ROW_FIELDS: [&str; 83] = [
+pub const ROW_FIELDS: [&str; 84] = [
     "case_index",
     "design",
     "placement",
@@ -682,6 +697,7 @@ pub const ROW_FIELDS: [&str; 83] = [
     "sync_interval",
     "beehive_k",
     "rewire",
+    "probe_count",
     "completed",
     "measured",
     "lost",
@@ -999,6 +1015,7 @@ pub fn simulate_sampled(
         sync_interval: setup.sync_interval,
         beehive_k: setup.beehive_k,
         rewire: setup.rewire,
+        probe_count: setup.probe_count,
         completed: completed.len(),
         measured: measured.len(),
         delay: mean(&delays),
@@ -1067,6 +1084,7 @@ pub fn current_value(setup: &Setup, parameter: &str, design: &str) -> f64 {
         "sync_interval" => setup.sync_interval,
         "beehive_k" => setup.beehive_k as f64,
         "rewire" => setup.rewire,
+        "probe_count" => setup.probe_count as f64,
         "forward_hold" => setup.forward_hold,
         "forward_jitter" => setup.forward_jitter,
         "load" => setup.load,
@@ -1094,6 +1112,7 @@ pub fn vary(setup: &Setup, parameter: &str, value: f64) -> Setup {
         "sync_interval" => s.sync_interval = value,
         "beehive_k" => s.beehive_k = value as usize,
         "rewire" => s.rewire = value,
+        "probe_count" => s.probe_count = value as usize,
         "forward_hold" => s.forward_hold = value,
         "forward_jitter" => s.forward_jitter = value,
         "load" => s.load = value,

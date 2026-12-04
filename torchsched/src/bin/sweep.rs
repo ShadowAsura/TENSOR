@@ -38,6 +38,7 @@ const USAGE: &str = "usage: torch-sweep --out DIR [options]
   --flat-topology full|ring (default full): whom flat gossip, periodic and sampling
   send to; ring uses --radius. --fanout --rumor-delay --sync-interval set gossip,
   --beehive-k --rewire set flat Beehive's small world
+  --probe-count (default 2): other nodes Beehive asks for a reservation
   --allow-unfinished reports overloaded runs instead of failing (use with --time-limit)
   --sample-interval SECONDS also writes timeline.csv: each run's state every so many
   simulated seconds, as it goes (results are the same with or without it)
@@ -119,6 +120,7 @@ fn main() {
             "--sync-interval" => setup.sync_interval = parse(&flag, v),
             "--beehive-k" => setup.beehive_k = parse(&flag, v),
             "--rewire" => setup.rewire = parse(&flag, v),
+            "--probe-count" => setup.probe_count = parse(&flag, v),
             "--forward-jitter" => setup.forward_jitter = parse(&flag, v),
             "--service-event" => setup.service_event = parse(&flag, v),
             "--service-status" => setup.service_status = parse(&flag, v),

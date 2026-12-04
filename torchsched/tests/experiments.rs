@@ -408,6 +408,20 @@ fn a_timeline_shows_a_run_falling_behind() {
 }
 
 #[test]
+fn beehive_asks_as_many_nodes_as_its_probe_count() {
+    let setup = Setup { nodes: 24, load: 3.0, duration: 20.0, ..base() };
+    let probes = |count| {
+        let case = one(&Setup { probe_count: count, ..setup.clone() }, "beehive", "dynamic");
+        let row = simulate(&case, 1, None).unwrap();
+        assert_eq!(row.probe_count, count);
+        row.message_counts.get("ReserveRequest").copied().unwrap_or(0)
+    };
+    let (few, many) = (probes(1), probes(8));
+    assert!(few > 0 && many > few, "{few} {many}");
+    assert!(Setup { probe_count: 0, ..setup }.validate().is_err());
+}
+
+#[test]
 fn static_ring_is_hashed_not_grouped_by_gpu_type() {
     let setup = Setup { nodes: 24, ..base() };
     let case = one(&setup, "gossip", "static");

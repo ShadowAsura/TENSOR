@@ -61,6 +61,7 @@ SETTINGS = (
     "sync_interval",
     "beehive_k",
     "rewire",
+    "probe_count",
 )
 
 # Columns of rows.csv, in order (the Rust crate's `ROW_FIELDS` must match).

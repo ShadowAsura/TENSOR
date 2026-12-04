@@ -5,11 +5,14 @@ The data for the report, in one resumable run:
     python -m experiments.report_data results/report --collect
 
 All runs use SWIM (dynamic membership). Flat designs see the whole cluster,
-cells the whole cell. The stages, in order:
+cells the whole cell. Above 400 nodes some settings are not tuned (random
+placement for gossip and cells-periodic, and cells-periodic intervals of 2 and
+5 s), unless they were a pick at a smaller size. The stages, in order of
+priority:
 
-1. tune and score, at 200, 400 and then 800 nodes. Tune: every configuration on 5
-   seeds. Pick: for each load and family (a design, flat or in cells), the
-   configuration with the lowest mean completion time (`picks.csv`). Score:
+1. tune and score, at 200, 400 and then 800 nodes. Tune: every configuration on
+   5 seeds. Pick: for each size, load and family (a design, flat or in cells),
+   the configuration with the lowest mean completion time (`picks.csv`). Score:
    the picks on 30 new seeds. These are the numbers to report.
 2. overload: centralized and flat periodic (at every interval) at 1600 and
    3200 nodes, where they cannot keep up. Runs are cut off soon after the last
@@ -26,15 +29,21 @@ cells the whole cell. The stages, in order:
    on the score's seeds.
 6. The remaining churn seeds.
 
+The stages share one queue. A run starts as soon as what it depends on is done
+(a score needs only its own family's tuning at that size and load), and when
+several could start, the earlier stage goes first, so a slow run never leaves
+the other cores waiting.
+
 Every run also writes its state over simulated time (`timeline.csv`: waiting
-jobs, delay, traffic, busiest node), joined into `{stage}_timeline.csv`. A run
+jobs, delay, traffic, busiest node), joined at the end into
+`{stage}_timeline.csv`. A run
 cut off by `--limit` has no rows but keeps its timeline.
 
 Each configuration is one `torch-sweep` run on one thread, in groups of seeds,
 and a queue keeps every core busy. A finished one is saved at once, so running
-the command again continues where it stopped. `--collect` joins what has
-finished into one CSV per stage, and lists the runs that did not finish in
-`failed.txt`.
+the command again continues where it stopped. The rows so far are joined into
+one CSV per stage every 10 minutes; `--collect` does it at any time, timelines
+included, and lists the runs that did not finish in `failed.txt`.
 """
 
 from __future__ import annotations
@@ -46,7 +55,7 @@ import os
 import shutil
 import subprocess
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from statistics import mean
 
@@ -54,7 +63,9 @@ NODES = (200, 400, 800)  # multiples of 20 give the GPU mix exactly
 LARGE_NODES = (1600, 3200)
 LOADS = (0.9, 1.2, 1.4, 1.6)
 PLACEMENTS = ("fastest", "random")
-CELL_SIZES = (8, 16, 32)
+CELL_SIZES = (8, 16, 32, 64, 128)
+SAMPLE_SIZES = (2, 4, 8)  # sampling: the node itself and one fewer others
+PROBE_COUNTS = (2, 4, 8)  # beehive: other nodes asked
 INTERVALS = (0.5, 1, 2, 5)  # periodic
 STALENESS = 6  # periodic records expire after this many intervals
 RUMOR_DELAYS = (0.01, 0.1)  # gossip
@@ -62,6 +73,7 @@ SMALL_WORLDS = tuple((k, p) for k in (10, 20, 32) for p in (0.1, 0.3))  # flat b
 CHURN_PERCENT = (1, 5, 10)
 DOWNTIME = 60
 SEEDS_PER_RUN = 5
+TUNE_GROUPS = ((0, 2), (2, 3))  # (first seed, seeds): two runs at once per case
 SCORE_FIRST_SEED = 100  # apart from the tuning seeds, 0-4
 EARLY_CHURN_SEEDS = 10  # at the largest tuned size, before the large sizes
 DURATION, WARMUP = 120, 40
@@ -73,6 +85,10 @@ OVERLOAD = {"centralized": (120, 40, 240, 5), "periodic": (30, 10, 40, 2)}
 OVERLOAD_REFERENCE = "cells-periodic-fastest-i0.5-c32"
 OVERLOAD_AT_ONCE = 4  # a 3200-node flat run takes several gigabytes
 RING_NODES = 400
+COLLECT_EVERY = 600  # wall-clock seconds between joins of the rows so far
+# Configurations that did poorly at every smaller size are tried up to here, and
+# above it only if one of them was picked.
+WEAK_UP_TO = 400
 STAGES = ("tune", "score", "overload", "churn", "large", "rings")
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -107,14 +123,41 @@ def configurations():
                 "--max-staleness", str(STALENESS * interval),
             ]
             yield from both("periodic", f"{placement}-i{interval}", args, 300.0 / interval)
-    yield from both("sampling", "fastest", [], 20.0)
+    for size in SAMPLE_SIZES:
+        yield from both("sampling", f"fastest-s{size}", ["--sample-size", str(size)], 20.0)
     # Beehive places its own way. Only the flat design has a small world to tune.
-    for k, p in SMALL_WORLDS:
-        args = ["--designs", "beehive", "--beehive-k", str(k), "--rewire", str(p)]
-        yield f"beehive-k{k}-p{p}", "beehive", args, 20.0
-    for size in CELL_SIZES:
-        args = ["--designs", "cells-beehive", "--cell-size", str(size)]
-        yield f"cells-beehive-c{size}", "cells-beehive", args, 2.0
+    for probes in PROBE_COUNTS:
+        count = ["--probe-count", str(probes)]
+        for k, p in SMALL_WORLDS:
+            args = ["--designs", "beehive", "--beehive-k", str(k), "--rewire", str(p), *count]
+            yield f"beehive-k{k}-p{p}-q{probes}", "beehive", args, 20.0
+        for size in CELL_SIZES:
+            args = ["--designs", "cells-beehive", "--cell-size", str(size), *count]
+            yield f"cells-beehive-q{probes}-c{size}", "cells-beehive", args, 2.0
+
+
+def weak(args: list[str]) -> bool:
+    """
+    Whether a configuration is one that smaller sizes showed to do poorly. Flat
+    periodic keeps every placement and interval.
+    """
+    value = {flag: args[i + 1] for i, flag in enumerate(args[:-1]) if flag.startswith("--")}
+    design = value["--designs"]
+    random = value.get("--placement") == "random"
+    if design in ("gossip", "cells-gossip"):
+        return random
+    return design == "cells-periodic" and (random or float(value["--interval"]) >= 2)
+
+
+def configurations_at(nodes: int, picked=()):
+    """
+    The configurations tuned at a size; `picked` names those picked at smaller
+    ones, which stay in.
+    """
+    return [
+        case for case in configurations()
+        if nodes <= WEAK_UP_TO or case[0] in picked or not weak(case[2])
+    ]
 
 
 def arguments() -> dict[str, list[str]]:
@@ -133,27 +176,20 @@ def job(
     ]
 
 
-def tune_jobs(nodes: int, loads):
-    cases = sorted(configurations(), key=lambda case: -case[3])  # the slowest first
-    for name, _, args, _ in cases:
-        for load in loads:
-            yield job(f"tune/n{nodes}/load{load}/{name}", nodes, load, args, 0)
+def tune_jobs(nodes: int, load: float, case):
+    name, _, args, _ = case
+    for first_seed, seeds in TUNE_GROUPS:
+        yield job(f"tune/n{nodes}/load{load}/{name}", nodes, load, args, first_seed, seeds=seeds)
 
 
 def seed_groups(first: int, last: int):
     return range(SCORE_FIRST_SEED + first, SCORE_FIRST_SEED + last, SEEDS_PER_RUN)
 
 
-def score_jobs(stage: str, sizes, picks, source, seeds: int, skip=()):
-    """
-    The picks made at `source(nodes)` nodes, run at `nodes`.
-    """
-    args = arguments()
+def score_jobs(stage: str, nodes: int, load: float, name: str, seeds: int):
+    args = arguments()[name]
     for first_seed in seed_groups(0, seeds):
-        for nodes in sizes:
-            for (picked_at, load, family), name in picks.items():
-                if picked_at == source(nodes) and family not in skip:
-                    yield job(f"{stage}/n{nodes}/load{load}/{name}", nodes, load, args[name], first_seed)
+        yield job(f"{stage}/n{nodes}/load{load}/{name}", nodes, load, args, first_seed)
 
 
 def overload_jobs(sizes, loads):
@@ -183,16 +219,15 @@ def overload_jobs(sizes, loads):
                     )
 
 
-def churn_jobs(out: Path, sizes, picks, spans):
+def churn_jobs(out: Path, nodes: int, load: float, name: str, first: int, last: int):
     """
-    `spans(nodes)` is the (first, last) seed offsets to run at a size.
+    The seed offsets `first` to `last`, at every churn percentage.
     """
-    args = arguments()
-    for nodes in sizes:
-        first, last = spans(nodes)
-        for first_seed in seed_groups(first, last):
-            for percent in CHURN_PERCENT:
-                scenario = out / "scenarios" / f"n{nodes}-f{percent}.json"
+    args = arguments()[name]
+    for first_seed in seed_groups(first, last):
+        for percent in CHURN_PERCENT:
+            scenario = out / "scenarios" / f"n{nodes}-f{percent}.json"
+            if not scenario.exists():
                 scenario.parent.mkdir(parents=True, exist_ok=True)
                 crashes = {
                     "count": round(nodes * percent / 100),
@@ -201,35 +236,30 @@ def churn_jobs(out: Path, sizes, picks, spans):
                     "window": [WARMUP, DURATION - DOWNTIME],
                 }
                 scenario.write_text(json.dumps({"random_crashes": crashes}) + "\n")
-                for (picked_at, load, family), name in picks.items():
-                    if picked_at == nodes and family != "centralized":
-                        yield job(
-                            f"churn/f{percent}/n{nodes}/load{load}/{name}", nodes, load,
-                            args[name], first_seed, ["--scenario", str(scenario)],
-                        )
+            yield job(
+                f"churn/f{percent}/n{nodes}/load{load}/{name}", nodes, load,
+                args, first_seed, ["--scenario", str(scenario)],
+            )
 
 
-def ring_jobs(picks, nodes: int, seeds: int):
+def ring_jobs(load: float, family: str, name: str, nodes: int, seeds: int):
     """
-    The picks again with ring neighbors. A ring changes whom gossip sends to,
-    not what it sees; with periodic it also limits the view.
+    A pick again with ring neighbors. A ring changes whom gossip sends to, not
+    what it sees; with periodic it also limits the view.
     """
-    args = arguments()
+    if family == "gossip":
+        variants = [(f"ring{r}", ["--flat-topology", "ring", "--radius", str(r)]) for r in (1, 4)]
+    elif family == "cells-gossip":
+        # Each node still sees its whole cell, so no extra hop in it.
+        variants = [("ring1", ["--cell-topology", "ring", "--inner-radius", "1", "--cell-hops", "0"])]
+    elif family == "cells-periodic":
+        variants = [("ring1", ["--cell-topology", "ring", "--inner-radius", "1"])]
+    else:
+        return
+    args = arguments()[name]
     for first_seed in seed_groups(0, seeds):
-        for (picked_at, load, family), name in picks.items():
-            if picked_at != nodes:
-                continue
-            if family == "gossip":
-                variants = [(f"ring{r}", ["--flat-topology", "ring", "--radius", str(r)]) for r in (1, 4)]
-            elif family == "cells-gossip":
-                # Each node still sees its whole cell, so no extra hop in it.
-                variants = [("ring1", ["--cell-topology", "ring", "--inner-radius", "1", "--cell-hops", "0"])]
-            elif family == "cells-periodic":
-                variants = [("ring1", ["--cell-topology", "ring", "--inner-radius", "1"])]
-            else:
-                continue
-            for shape, extra in variants:
-                yield job(f"rings/n{nodes}/load{load}/{name}-{shape}", nodes, load, args[name], first_seed, extra)
+        for shape, extra in variants:
+            yield job(f"rings/n{nodes}/load{load}/{name}-{shape}", nodes, load, args, first_seed, extra)
 
 
 def finished_rows(directory: Path) -> list[dict]:
@@ -239,44 +269,80 @@ def finished_rows(directory: Path) -> list[dict]:
         return list(csv.DictReader(handle))
 
 
-def pick(out: Path, sizes, loads) -> dict:
+class Picks:
     """
-    {(nodes, load, family): configuration} by lowest mean completion time, also
-    written to picks.csv with what each pick costs. A configuration that left
-    jobs unfinished (not just lost) comes after every one that did not, since
-    its completion time leaves them out.
+    {(nodes, load, family): configuration} by lowest mean completion time, made
+    as soon as a family's tuning is done and also written to picks.csv with what
+    each pick costs. A configuration that left jobs unfinished (not just lost)
+    comes after every one that did not, since its completion time leaves them
+    out.
     """
-    picks, table = {}, []
-    for nodes in sizes:
-        for load in loads:
-            families: dict[str, list] = {}
-            for name, family, _, _ in configurations():
-                rows = finished_rows(out / f"tune/n{nodes}/load{load}/{name}/seeds0")
-                families.setdefault(family, []).append((name, rows))
-            for family, candidates in families.items():
-                done = []
-                for name, rows in candidates:
-                    if not rows or not all(r["completion_time"] for r in rows):
-                        continue
-                    left = sum(int(r["jobs"]) - int(r["completed"]) - int(r["lost"]) for r in rows)
-                    done.append((left > 0, mean(float(r["completion_time"]) for r in rows), name, rows, left))
-                if not done:
-                    print(f"no finished configuration of {family} at {nodes} nodes, load {load}")
-                    continue
-                _, completion, name, rows, left = min(done, key=lambda entry: entry[:3])
-                picks[nodes, load, family] = name
-                table.append({
-                    "nodes": nodes, "load": load, "family": family, "configuration": name,
-                    **{k: mean(float(r[k]) for r in rows) for k in ("completion_time", "delay", "traffic_bytes")},
-                    "unfinished_jobs": left,
-                    "candidates": len(candidates), "failed_candidates": len(candidates) - len(done),
-                })
-    if table:
-        with (out / "picks.csv").open("w", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(table[0]))
+
+    def __init__(self, out: Path, sizes, loads):
+        self.out, self.sizes, self.loads = out, sizes, loads
+        self.chosen: dict[tuple, str] = {}
+        self.table: dict[tuple, dict] = {}
+        self.decided: set[tuple] = set()  # also those with nothing to pick
+        self.families = list(dict.fromkeys(family for _, family, _, _ in configurations()))
+
+    def smaller(self, nodes: int) -> set[str]:
+        return {name for (picked_at, _, _), name in self.chosen.items() if picked_at < nodes}
+
+    def waits_for_smaller(self, nodes: int, family: str) -> bool:
+        """
+        Whether which configurations are tuned still depends on a smaller size.
+        """
+        if nodes <= WEAK_UP_TO or not any(f == family and weak(a) for _, f, a, _ in configurations()):
+            return False
+        return any(
+            (size, load, family) not in self.decided
+            for size in self.sizes if size < nodes
+            for load in self.loads
+        )
+
+    def update(self) -> None:
+        changed = False
+        for nodes in self.sizes:  # smallest first, which larger ones depend on
+            for load in self.loads:
+                for family in self.families:
+                    if (nodes, load, family) not in self.decided and not self.waits_for_smaller(nodes, family):
+                        changed |= self.decide(nodes, load, family)
+        if changed:
+            self.write()
+
+    def decide(self, nodes: int, load: float, family: str) -> bool:
+        cases = [c for c in configurations_at(nodes, self.smaller(nodes)) if c[1] == family]
+        jobs = [(case[0], [d for d, _ in tune_jobs(nodes, load, case)]) for case in cases]
+        if not all((self.out / d).exists() for _, groups in jobs for d in groups):
+            return False
+        self.decided.add((nodes, load, family))
+        done = []
+        for name, groups in jobs:
+            parts = [finished_rows(self.out / d) for d in groups]
+            rows = [r for part in parts for r in part]
+            if not all(parts) or not all(r["completion_time"] for r in rows):
+                continue
+            left = sum(int(r["jobs"]) - int(r["completed"]) - int(r["lost"]) for r in rows)
+            done.append((left > 0, mean(float(r["completion_time"]) for r in rows), name, rows, left))
+        if not done:
+            print(f"no finished configuration of {family} at {nodes} nodes, load {load}")
+            return False
+        _, _, name, rows, left = min(done, key=lambda entry: entry[:3])
+        self.chosen[nodes, load, family] = name
+        self.table[nodes, load, family] = {
+            "nodes": nodes, "load": load, "family": family, "configuration": name,
+            **{k: mean(float(r[k]) for r in rows) for k in ("completion_time", "delay", "traffic_bytes")},
+            "unfinished_jobs": left,
+            "candidates": len(cases), "failed_candidates": len(cases) - len(done),
+        }
+        return True
+
+    def write(self) -> None:
+        rows = [self.table[key] for key in sorted(self.table)]
+        with (self.out / "picks.csv").open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
             writer.writeheader()
-            writer.writerows(table)
-    return picks
+            writer.writerows(rows)
 
 
 def wait_for_memory(gigabytes: float = 15.0) -> None:
@@ -347,7 +413,7 @@ def collect_timelines(out: Path, stage: str) -> None:
             joined.writelines(f"{run_name},{line}" for line in lines[1:])
 
 
-def collect(out: Path) -> None:
+def collect(out: Path, timelines: bool = True) -> None:
     failed = [
         f"{marker.parent.relative_to(out)}: {marker.read_text().strip()}"
         for marker in sorted(out.glob("*/**/FAILED"))
@@ -370,28 +436,90 @@ def collect(out: Path) -> None:
             column = "churn_percent," if stage == "churn" else ""
             (out / f"{stage}.csv").write_text("\n".join([column + header, *rows]) + "\n")
             print(f"{len(rows)} rows in {out / f'{stage}.csv'}")
-    for stage in STAGES:
+    # Timelines are large: not joined while runs are being handed out.
+    for stage in STAGES if timelines else ():
         collect_timelines(out, stage)
     (out / "failed.txt").write_text("".join(line + "\n" for line in failed))
     print(f"{len(failed)} configurations did not finish")
 
 
-def run_stage(title: str, planned, binary: Path, out: Path, options, parallel: int) -> None:
-    planned = list(planned)
-    left = [(d, a) for d, a in planned if not (out / d).exists()]
-    print(f"== {time.strftime('%H:%M')} {title}: {len(left)} of {len(planned)} to run", flush=True)
-    pool = ThreadPoolExecutor(parallel)
-    futures = [pool.submit(run, binary, out, d, a, options.trace.resolve(), options.limit) for d, a in left]
+def plan(out: Path, picks: Picks, options) -> list[tuple]:
+    """
+    Every run whose dependencies are done, as (priority, title, directory,
+    arguments). Smaller priorities go first.
+    """
+    sizes, large = picks.sizes, sorted(options.large_nodes)
+    loads, large_loads = picks.loads, options.large_loads or picks.loads
+    seeds = options.score_seeds
+    early = lambda nodes: seeds if nodes < sizes[-1] else min(seeds, EARLY_CHURN_SEEDS)
+    planned = []
+
+    def add(priority, title, jobs):
+        planned.extend((priority, title, directory, args) for directory, args in jobs)
+
+    for rank, nodes in enumerate(sizes):
+        # The slowest configurations first.
+        for case in sorted(configurations_at(nodes, picks.smaller(nodes)), key=lambda c: -c[3]):
+            for load in loads:
+                add((0, rank, 0), f"tune {nodes}", tune_jobs(nodes, load, case))
+    for (nodes, load, family), name in picks.chosen.items():
+        rank = sizes.index(nodes)
+        add((0, rank, 1), f"score {nodes}", score_jobs("score", nodes, load, name, seeds))
+        if family != "centralized":
+            add((2,), "churn", churn_jobs(out, nodes, load, name, 0, early(nodes)))
+            add((5,), "remaining churn", churn_jobs(out, nodes, load, name, early(nodes), seeds))
+        if nodes == sizes[-1] and load in large_loads and family not in OVERLOAD:
+            for size in large:
+                add((3,), "large", score_jobs("large", size, load, name, options.large_seeds))
+        if nodes == RING_NODES:
+            add((4,), "rings", ring_jobs(load, family, name, nodes, seeds))
+    if large:
+        add((1,), "overload", overload_jobs(large, large_loads))
+    return sorted(planned, key=lambda task: task[0])
+
+
+def run_all(binary: Path, out: Path, picks: Picks, options) -> None:
+    pool = ThreadPoolExecutor(options.parallel)
+    running: dict = {}  # future -> (title, directory)
+    started: set[str] = set()  # a run stopped from outside waits for the next start
+    finished = 0
+    collected = time.time()
     try:
-        for finished, future in enumerate(as_completed(futures), 1):
-            print(f"[{finished}/{len(left)}] {time.strftime('%H:%M')} {future.result()}", flush=True)
+        while True:
+            picks.update()
+            planned = plan(out, picks, options)
+            overloaded = sum(title == "overload" for title, _ in running.values())
+            for _, title, directory, args in planned:
+                if len(running) >= options.parallel:
+                    break
+                if directory in started or (out / directory).exists():
+                    continue
+                if title == "overload":
+                    if overloaded >= OVERLOAD_AT_ONCE:
+                        continue
+                    overloaded += 1
+                started.add(directory)
+                future = pool.submit(run, binary, out, directory, args, options.trace.resolve(), options.limit)
+                running[future] = (title, directory)
+            if not running:
+                break
+            for future in wait(running, return_when=FIRST_COMPLETED).done:
+                title, _ = running.pop(future)
+                finished += 1
+                left = sum(not (out / d).exists() for _, _, d, _ in planned)
+                print(f"[{finished} done, {left} ready or running] {time.strftime('%H:%M')} {future.result()}", flush=True)
+            # Now and then, so that finished results can be read meanwhile.
+            if time.time() - collected > COLLECT_EVERY:
+                collect(out, timelines=False)
+                collected = time.time()
     except KeyboardInterrupt:
         print("stopping; run the same command again to continue", flush=True)
         pool.shutdown(wait=False, cancel_futures=True)
         raise
     pool.shutdown()
+    picks.update()
     collect(out)
-    if missing := [d for d, _ in planned if not (out / d).exists()]:
+    if missing := [d for _, _, d, _ in plan(out, picks, options) if not (out / d).exists()]:
         raise SystemExit(f"{len(missing)} runs were stopped; run the same command again")
 
 
@@ -426,32 +554,8 @@ def main() -> None:
         git = lambda *a: subprocess.run(["git", *a], cwd=ROOT, capture_output=True, text=True).stdout
         (out / "build.txt").write_text(git("rev-parse", "HEAD") + git("status", "--short") + git("diff"))
 
-    sizes, large = sorted(options.nodes), sorted(options.large_nodes)
-    loads = options.loads
-    large_loads = options.large_loads or loads
-    seeds = options.score_seeds
-    early = lambda nodes: seeds if nodes < sizes[-1] else min(seeds, EARLY_CHURN_SEEDS)
-    stage = lambda title, planned, at_once=options.parallel: run_stage(
-        title, planned, binary, out, options, min(at_once, options.parallel)
-    )
-
-    picks = {}
-    for count, nodes in enumerate(sizes, 1):
-        stage(f"tune at {nodes} nodes", tune_jobs(nodes, loads))
-        picks = pick(out, sizes[:count], loads)
-        at_size = {key: name for key, name in picks.items() if key[0] == nodes}
-        stage(f"score at {nodes} nodes", score_jobs("score", [nodes], at_size, lambda n: n, seeds))
-    if large:
-        stage("overload", overload_jobs(large, large_loads), OVERLOAD_AT_ONCE)
-    stage("churn", churn_jobs(out, sizes, picks, lambda nodes: (0, early(nodes))))
-    if large:
-        at_large = {key: name for key, name in picks.items() if key[1] in large_loads}
-        stage("large", score_jobs(
-            "large", large, at_large, lambda nodes: sizes[-1], options.large_seeds, skip=tuple(OVERLOAD),
-        ))
-    if RING_NODES in sizes:
-        stage("rings", ring_jobs(picks, RING_NODES, seeds))
-    stage("remaining churn", churn_jobs(out, sizes, picks, lambda nodes: (early(nodes), seeds)))
+    picks = Picks(out, sorted(options.nodes), options.loads)
+    run_all(binary, out, picks, options)
     print("== done")
 
 

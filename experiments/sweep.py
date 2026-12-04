@@ -164,6 +164,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="gossip: seconds between sends of the whole view (default 30)")
     add("--beehive-k", type=int, help="flat beehive: neighbors before rewiring (default 20)")
     add("--rewire", type=float, help="flat beehive: rewiring probability (default 0.1)")
+    add("--probe-count", type=int,
+        help="beehive: other nodes asked for a reservation (default 2)")
     add("--scenario", type=Path, metavar="FILE",
         help="inject this fault scenario (crashes, partitions, leaves; not joins) "
         "into every run")
